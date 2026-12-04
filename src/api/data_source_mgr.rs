@@ -1469,17 +1469,17 @@ pub(crate) fn schedule_link_sync(
 pub async fn connect_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, DataSourceError> {
     let store = state
         .data_sources
         .as_ref()
-        .ok_or_else(|| (StatusCode::NOT_IMPLEMENTED, "data sources disabled".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_IMPLEMENTED, "data sources disabled"))?;
     let mut record = store
         .get(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "data source not found".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
     let options = record.to_options();
     let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
     if let Err(error) = connector.load_credentials().await {
         let _ = store.append_sync_log(
             &id,
@@ -1496,7 +1496,7 @@ pub async fn connect_data_source(
             None,
             Some("connect"),
         );
-        return Err((
+        return Err(data_source_error(
             StatusCode::BAD_GATEWAY,
             format!("connect failed: {error:#}"),
         ));
@@ -1504,7 +1504,7 @@ pub async fn connect_data_source(
     record.connected = true;
     store
         .insert(record.clone())
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| data_source_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let _ = store.append_sync_log(
         &id,
         &record,
@@ -1530,18 +1530,18 @@ pub async fn connect_data_source(
 pub async fn disconnect_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, DataSourceError> {
     let store = state
         .data_sources
         .as_ref()
-        .ok_or_else(|| (StatusCode::NOT_IMPLEMENTED, "data sources disabled".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_IMPLEMENTED, "data sources disabled"))?;
     let mut record = store
         .get(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "data source not found".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
     record.connected = false;
     store
         .insert(record.clone())
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| data_source_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(
         serde_json::json!({ "code": 0, "data": record.redacted() }),
     ))
@@ -1552,21 +1552,20 @@ pub async fn disconnect_data_source(
 pub async fn list_data_source_files(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, DataSourceError> {
     let store = state
         .data_sources
         .as_ref()
-        .ok_or_else(|| (StatusCode::NOT_IMPLEMENTED, "data sources disabled".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_IMPLEMENTED, "data sources disabled"))?;
     let record = store
         .get(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "data source not found".into()))?;
+        .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
     let options = record.to_options();
     let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    let files = connector
-        .list_files()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("list failed: {error:#}")))?;
+        .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let files = connector.list_files().await.map_err(|error| {
+        data_source_error(StatusCode::BAD_GATEWAY, format!("list failed: {error:#}"))
+    })?;
     let preview: Vec<serde_json::Value> = files
         .iter()
         .take(record.max_items.max(1))

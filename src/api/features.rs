@@ -397,11 +397,12 @@ pub async fn create_chat_assistant(
 ) -> axum::response::Response {
     let name = body.name.unwrap_or_default().trim().to_string();
     if name.is_empty() {
-        // The guide answers an empty name with business code 101.
+        // Upstream `chat_api._validate_name` answers a missing/empty required name with
+        // `get_data_error_result` (code 102 on HTTP 200), not an HTTP 400.
         return crate::server::api_error_code(
-            axum::http::StatusCode::BAD_REQUEST,
-            crate::server::code::INVALID_ARGUMENT,
-            "Field: <name> - Message: <String should have at least 1 character> - Value: <>",
+            axum::http::StatusCode::OK,
+            crate::server::code::INVALID_OR_MISSING_DATA,
+            "`name` is required",
         );
     }
     let Some(store) = &state.chat_apps else {
@@ -582,10 +583,12 @@ async fn apply_chat_assistant_update(
     if let Some(name) = body.name.as_ref().map(|name| name.trim().to_string())
         && name.is_empty()
     {
+        // Upstream `chat_api.update_chat` validates an explicitly empty name through
+        // `_validate_name(required=True)` and answers code 102 on HTTP 200.
         return crate::server::api_error_code(
-            axum::http::StatusCode::BAD_REQUEST,
-            crate::server::code::INVALID_ARGUMENT,
-            "Field: <name> - Message: <String should have at least 1 character> - Value: <>",
+            axum::http::StatusCode::OK,
+            crate::server::code::INVALID_OR_MISSING_DATA,
+            "`name` is required",
         );
     }
     let name = body

@@ -16,11 +16,66 @@ use std::sync::Arc;
 
 
 
+/// How many chunks one embedding request may carry.
+///
+/// RAGFlow's OpenAI-compatible encoders call `_batched_encode` with a per-provider
+/// batch size (OpenAI 16, LocalAI 4, others 10+) instead of posting every chunk at
+/// once. Sending a whole 300-chunk document in one request is rejected by OpenAI
+/// (batch limit) and exceeds a local llama.cpp context, which then stalls the parse.
+/// `RAYRAG_EMBED_BATCH_SIZE` overrides the default; the value is clamped to 1..=256.
+pub fn embedding_batch_size() -> usize {
+    std::env::var("RAYRAG_EMBED_BATCH_SIZE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(8)
+        .min(256)
+}
+
 /// Embedding model trait.
 #[async_trait::async_trait]
 pub trait Embedder: Send + Sync {
     /// Generate embeddings for a batch of text chunks.
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// Embed a list of texts in provider-sized batches, preserving order.
+    ///
+    /// This is the same `_batched_encode` contract as RAGFlow: callers that hold
+    /// more than one provider batch (ingestion, the OpenAI-compatible proxy) go
+    /// through it instead of posting every input in one request.
+    async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_size = embedding_batch_size();
+        let batches = texts.len().div_ceil(batch_size);
+        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(batch_size).enumerate() {
+            let vectors = self.embed(batch).await.map_err(|error| {
+                anyhow::anyhow!(
+                    "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
+                    index + 1,
+                    batch.len()
+                )
+            })?;
+            if vectors.len() != batch.len() {
+                anyhow::bail!(
+                    "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
+                    vectors.len(),
+                    index + 1,
+                    batch.len()
+                );
+            }
+            tracing::debug!(
+                batch = index + 1,
+                batches,
+                texts = batch.len(),
+                "embedded batch"
+            );
+            embeddings.extend(vectors);
+        }
+        Ok(embeddings)
+    }
 
     /// Embed chunks in-place, setting their `embedding` field.
     async fn embed_chunks(&self, chunks: &mut [Chunk]) -> Result<()> {
@@ -28,7 +83,22 @@ pub trait Embedder: Send + Sync {
             return Ok(());
         }
         let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
-        let embeddings = self.embed(&texts).await?;
+        let batch_size = embedding_batch_size();
+        let batches = texts.len().div_ceil(batch_size);
+        let started = std::time::Instant::now();
+        tracing::info!(
+            chunks = texts.len(),
+            batch_size,
+            batches,
+            "embedding chunks"
+        );
+        let embeddings = self.embed_texts(&texts).await?;
+        tracing::info!(
+            chunks = chunks.len(),
+            batches,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "embedded chunks"
+        );
         let guidance = "Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.";
         if embeddings.len() != chunks.len() {
             anyhow::bail!(

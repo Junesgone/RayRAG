@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 .idea/
 *.swp
 *.swo
@@ -26,3 +25,7 @@ _tmp-*.mjs
 # Package build artefacts
 /build/
 /dist/
+
+# Developer signing material (fnOS developer certificate). The private key must
+# never be committed; the CSR and issued certificate only sign local .fpk builds.
+/fpk/cert/

@@ -108,6 +108,39 @@ fpk/
   build-fpk.sh          reproducible build: release binary + static UI + libzvec + PostgreSQL
 ```
 
+## Sign packages with a developer certificate
+
+App Store review only accepts packages signed with the certificate the fnOS developer
+platform issues for this app. Keep the private key on the build machine and never commit
+it (`fpk/cert/` is git-ignored).
+
+```bash
+mkdir -p fpk/cert && chmod 700 fpk/cert
+openssl req -new -newkey rsa:2048 -nodes \
+  -keyout fpk/cert/developer.key -out fpk/cert/developer.csr \
+  -subj "/CN=fnOS Development/O=fnOS/OU=P1"
+```
+
+Submit `fpk/cert/developer.csr` to the developer platform; it returns the signed
+`developer.crt`. Import the pair once, then every `fnpack build` signs automatically:
+
+```bash
+cd fpk/cert && fnpack cert import -key ./developer.key -crt ./developer.crt
+fnpack cert status   # shows the subject, issuer and expiry of the imported pair
+```
+
+`build-fpk.sh` passes `--nosign` unless you point it at the pair explicitly, so build
+the signed package with:
+
+```bash
+RAYRAG_FNPACK_KEY=fpk/cert/developer.key \
+RAYRAG_FNPACK_CERT=fpk/cert/developer.crt \
+  ./fpk/build-fpk.sh
+```
+
+Unsigned builds are still fine for sideloading and GitHub releases, but App Store
+review only accepts packages signed by the certificate issued for this app.
+
 ## Troubleshooting
 
 | Symptom | What to check |

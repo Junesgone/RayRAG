@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.2"
+version = "0.130.3"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -6816,6 +6816,7 @@ dependencies = [
 [[package]]
 name = "zvec-rust"
 version = "0.8.1"
+source = "git+https://github.com/zvec-ai/zvec-rust?tag=v0.8.1#668f8270d3023bda0f3ed2ba650a508dca78d648"
 dependencies = [
  "zvec-rust-sys",
 ]
@@ -6823,3 +6824,4 @@ dependencies = [
 [[package]]
 name = "zvec-rust-sys"
 version = "0.8.1"
+source = "git+https://github.com/zvec-ai/zvec-rust?tag=v0.8.1#668f8270d3023bda0f3ed2ba650a508dca78d648"

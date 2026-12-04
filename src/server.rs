@@ -1231,22 +1231,14 @@ async fn create_dataset(
     // omitted, and a ParserConfig-model-normalized object when it is supplied;
     // the marker lets the REST face reproduce both shapes.
     let parser_config_from_request = request.parser_config.is_some();
-    let mut parser_config = request.parser_config.clone().unwrap_or_else(|| {
-        json!({
-            "table_context_size": 0,
-            "image_context_size": 0,
-            "layout_recognize": "Docling",
-            "chunk_token_num": 512,
-            "delimiter": "\n",
-            "auto_keywords": 0,
-            "auto_questions": 0,
-            "html4excel": false,
-            "topn_tags": 3,
-            "parent_child": { "use_parent_child": false, "children_delimiter": "\n" },
-            "children_delimiter": "",
-            "llm_id": "",
-        })
-    });
+    // Upstream create_with_name always resolves parser_config through
+    // get_parser_config(chunk_method, request.parser_config): method defaults first,
+    // then the caller's overrides. Storing the request object alone silently dropped
+    // chunk_token_num/layout_recognize whenever a caller sent only nested settings.
+    let mut parser_config = crate::api::dataset_api::create_parser_config(
+        &chunk_method,
+        request.parser_config.as_ref(),
+    );
     if let Some(object) = parser_config.as_object_mut() {
         object.insert("chunk_method".into(), Value::String(chunk_method.clone()));
         if parser_config_from_request {
@@ -6365,6 +6357,53 @@ async fn user_info(
 
 // ── Router ─────────────────────────────────────────────────────
 
+/// Axum's built-in 4xx rejections answer with an empty or text/plain body: 405
+/// method-not-allowed, 415 unsupported media type, 400 invalid JSON syntax and
+/// 422 JSON-deserialization. A JSON client then sees a parse failure instead of
+/// the reason. API paths get the same `{code, message}` envelope every handler
+/// uses; non-API paths keep their original response.
+async fn normalize_api_error_response(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/v1/");
+    let response = next.run(req).await;
+    if !is_api {
+        return response;
+    }
+    let status = response.status();
+    // Any non-JSON 4xx from the HTTP layer is unreadable to a JSON client: method
+    // and media-type rejections are empty, an invalid JSON syntax is text/plain,
+    // and typed extractors answer 422 text/plain. Normalise the whole class.
+    if !status.is_client_error() {
+        return response;
+    }
+    let already_json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if already_json {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Response::from_parts(parts, Body::empty()),
+    };
+    let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = if detail.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("request rejected")
+            .to_string()
+    } else {
+        detail.chars().take(600).collect()
+    };
+    (
+        status,
+        Json(json!({ "code": status.as_u16(), "message": message })),
+    )
+        .into_response()
+}
+
 fn configure_cors(router: Router) -> Router {
     let Ok(origin) = std::env::var("RAYRAG_CORS_ORIGIN") else {
         return router;
@@ -8206,6 +8245,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             require_api_auth,
         ))
+        .layer(middleware::from_fn(normalize_api_error_response))
         .with_state(state);
     configure_cors(router)
 }

@@ -244,19 +244,13 @@ pub async fn ask(
     // The answer itself needs a chat model, resolved the same way the rest of RayRAG resolves one.
     // When none is reachable the stream says so in a frame rather than answering from nothing.
     let prompt = build_prompt(&question, &chunks);
-    let client = match state.tenant_models.resolve(
+    let tenant_model = match state.tenant_models.resolve(
         &state.providers,
         &auth.user_id,
         crate::api::tenant_models::ModelCapability::Chat,
         None,
     ) {
-        Ok(Some(model)) => model.llm_client(),
-        Ok(None) => {
-            let mut failure = error_frame("no chat model is configured for this account");
-            failure.push_str(&answer_frame("", reference.clone()));
-            failure.push_str(&done_frame());
-            return sse_response(failure);
-        }
+        Ok(model) => model,
         Err(error) => {
             let mut failure =
                 error_frame(&format!("the chat model could not be resolved: {error}"));
@@ -264,6 +258,16 @@ pub async fn ask(
             failure.push_str(&done_frame());
             return sse_response(failure);
         }
+    };
+    let tenant_client = tenant_model.as_ref().map(|model| model.llm_client());
+    // A deployment configured only through the environment (LLM_API_BASE / LLM_MODEL) has no
+    // tenant model row. The other answer paths fall back to that global client; this endpoint
+    // must do the same instead of telling the user no model exists.
+    let Some(client) = tenant_client.as_ref().or(state.llm.as_deref()) else {
+        let mut failure = error_frame("no chat model is configured for this account");
+        failure.push_str(&answer_frame("", reference.clone()));
+        failure.push_str(&done_frame());
+        return sse_response(failure);
     };
     let messages = vec![ChatMessage::new("user", prompt)];
     let answer = match client.chat_completion(&messages).await {

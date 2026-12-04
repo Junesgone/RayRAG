@@ -58,6 +58,10 @@ if [ -n "${RAYRAG_FNPACK_KEY:-}" ] || [ -n "${RAYRAG_FNPACK_CERT:-}" ]; then
     echo "build-fpk: set both RAYRAG_FNPACK_KEY and RAYRAG_FNPACK_CERT, or neither" >&2
     exit 1
   fi
+  # fnpack runs inside the staging directory, so hand it absolute paths; otherwise
+  # the relative paths documented in fpk/README.md only work from the repo root.
+  case "$RAYRAG_FNPACK_KEY" in /*) ;; *) RAYRAG_FNPACK_KEY="$ROOT/$RAYRAG_FNPACK_KEY" ;; esac
+  case "$RAYRAG_FNPACK_CERT" in /*) ;; *) RAYRAG_FNPACK_CERT="$ROOT/$RAYRAG_FNPACK_CERT" ;; esac
   FNPACK_BUILD_ARGS=(--key "$RAYRAG_FNPACK_KEY" --cert "$RAYRAG_FNPACK_CERT")
 fi
 

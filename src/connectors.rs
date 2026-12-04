@@ -1630,8 +1630,17 @@ impl WebDavConnector {
                     directory
                 );
             }
+            // The virtual root is a valid directory: WebDAV answers PROPFIND for
+            // "/" and users may explicitly sync from the root. Treating the empty
+            // string as "nothing to list" made a root-configured source return an
+            // empty file list with no error.
             let normalized = directory.trim_end_matches('/').to_string();
-            if normalized.is_empty() || !visited.insert(normalized.clone()) {
+            let normalized = if normalized.is_empty() {
+                "/".to_string()
+            } else {
+                normalized
+            };
+            if !visited.insert(normalized.clone()) {
                 continue;
             }
             if max_directories.is_some_and(|max| visited.len() > max) {

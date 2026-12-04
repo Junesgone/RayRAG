@@ -346,6 +346,11 @@ pub async fn create_search_app(
     let Some(store) = &state.search_apps else {
         return json(serde_json::json!({"code": 404, "message": "Search apps disabled"}));
     };
+    if req.name.trim().is_empty() {
+        // Upstream `search_api.create` uses `get_data_error_result`, i.e. code 102
+        // on HTTP 200 with this exact message.
+        return json(serde_json::json!({"code": 102, "message": "Search name can't be empty."}));
+    }
     match store.create(&auth.user_id, req) {
         Ok(app) => json(serde_json::json!({"code": 0, "message": "Created", "data": app})),
         Err(e) => (
@@ -429,10 +434,12 @@ pub async fn update_search_app(
     if let Some(name) = body.name {
         let name = name.trim().to_string();
         if name.is_empty() {
-            return Err((
-                axum::http::StatusCode::BAD_REQUEST,
-                "name is required".into(),
-            ));
+            // Upstream `search_api.update` answers `get_data_error_result` (code 102 on
+            // HTTP 200) with this exact message.
+            return Ok(Json(serde_json::json!({
+                "code": 102,
+                "message": "Search name can't be empty."
+            })));
         }
         if name != next.name {
             next.name = name;

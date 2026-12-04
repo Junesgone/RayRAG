@@ -204,6 +204,25 @@ pub async fn link_files_to_datasets(
     success(json!(true))
 }
 
+/// The blob name a linked workspace file gets inside the dataset upload directory.
+///
+/// Parsing dispatches on the stored file's extension, exactly like a normal upload
+/// (`persist_upload_field`), so a linked `notes.md` must be staged as
+/// `<doc-id>.md`; staging it as the bare doc id made the parser answer
+/// "Unsupported file type ... has no extension".
+fn linked_storage_name(doc_id: &str, original_name: &str) -> String {
+    let extension = std::path::Path::new(original_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension.is_empty() {
+        doc_id.to_string()
+    } else {
+        format!("{doc_id}.{extension}")
+    }
+}
+
 fn convert_files(
     state: &Arc<AppState>,
     owner_id: &str,
@@ -259,7 +278,8 @@ fn convert_files(
                 continue;
             }
             let doc_id = uuid::Uuid::new_v4().to_string();
-            let stored_path = upload_dir.join(&doc_id);
+            let storage_name = linked_storage_name(&doc_id, &record.name);
+            let stored_path = upload_dir.join(&storage_name);
             if let Some(parent) = stored_path.parent()
                 && let Err(error) = std::fs::create_dir_all(parent)
             {
@@ -274,7 +294,7 @@ fn convert_files(
             hasher.update(&bytes);
             let upload = PersistedUpload {
                 name: record.name.clone(),
-                storage_name: doc_id.clone(),
+                storage_name,
                 path: stored_path,
                 size: bytes.len(),
                 content_hash: format!("{:032x}", hasher.digest128()),

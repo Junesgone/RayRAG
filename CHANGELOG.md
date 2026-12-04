@@ -2,6 +2,92 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.3] - 2026-12-05
+
+Error-visibility, file-linking and RAGFlow validation-parity release: 30 fixes accumulated since v0.130.2, including the WebDAV root listing, linked-file parsing, search Ask model fallback and API error envelopes.
+
+### Settings entry point, dataset parser face, embedding batching
+
+- `/user-setting` now redirects to `/user-setting/model`, matching RAGFlow
+  v0.27.2 `routes.tsx`; it previously opened Data sources.
+- The dataset `parser_config` face keeps the nested `graphrag` and `raptor`
+  documents after create/update, like upstream `kb.to_dict()` (the document
+  face still strips them through `strip_graphrag_raptor_config`).
+- Dataset creation now resolves `parser_config` through the RAGFlow
+  `get_parser_config(chunk_method, request)` merge. A request that only sent
+  nested `graphrag`/`raptor` settings used to lose `chunk_token_num` (512),
+  `layout_recognize` and the other per-method defaults, so the chunker silently
+  used a larger token budget (a 3,000-row workbook became 8 chunks instead of 31).
+- Ingestion embeds chunks in provider-sized requests (`RAYRAG_EMBED_BATCH_SIZE`,
+  default 8, clamped 1..256) instead of posting a whole document at once.
+  RAGFlow's OpenAI-compatible encoders batch the same way; one oversized
+  request is rejected by OpenAI and can stall a local llama.cpp context.
+- The Excel parser ledger row is now `aligned`: a 2-sheet 1,500-row XLSX was
+  parsed to 31 chunks containing rows 1,200 and 1,500 from both sheets, and the
+  dataset document page rendered both sheet bodies with 0 browser errors.
+- Logging now honors `RUST_LOG` as the fallback root/target map when `LOG_LEVELS`
+  is absent, and a bare `LOG_LEVELS=debug` sets the root level as documented.
+  Previously `RUST_LOG` was ignored and only `target=LEVEL` entries worked, so an
+  operator who asked for debug still saw INFO output.
+- Chunk embedding logs its chunk count, batch size and elapsed time at INFO, so
+  a slow local embedding model visibly progresses instead of looking hung.
+- The OpenAI-compatible `/api/v1/embeddings` endpoint shares the batched embed
+  path, so an input array larger than one provider batch is split instead of
+  being rejected by the provider's batch limit.
+- The data-source page's Connect, Disconnect and List actions now check the HTTP
+  status and catch failures, showing `Request failed: HTTP 404: …` instead of
+  leaving "Connecting…/Listing…" on screen with an unhandled rejection.
+- Every page shell installs a shared error banner (`#rrGlobalError`): unhandled
+  promise rejections and runtime errors are written to the console and shown in a
+  dismissible red banner instead of failing silently.
+- A failed model-provider catalog load is no longer swallowed by an empty catch;
+  the banner reports the reason instead of leaving an empty provider list.
+- Renaming a knowledge base now checks the HTTP status and catches network or
+  non-JSON failures, so a failed rename reports the error instead of doing nothing.
+- Dataset configuration, the data-source list and its target-dataset dropdown now
+  check the HTTP status when loading; a failed load bubbles to the shared error
+  banner instead of silently showing an empty form, list or dropdown.
+- Data-source connect, disconnect and remote-list failures now use the shared
+  JSON `{code, message}` envelope. The connect/test endpoint previously answered
+  `text/plain`, so the browser and API clients hit a parse error instead of the
+  connector's message.
+- WebDAV sources configured with `/` (or an empty remote path) now list the
+  virtual root. The root path used to normalise to an empty string and was
+  skipped, so "List" returned 0 files (and an unreachable root looked empty)
+  instead of listing or reporting the connection error.
+- Every non-JSON 4xx from the HTTP layer (405 method-not-allowed, 415
+  unsupported media type, 400 invalid JSON syntax, 422 malformed JSON bodies)
+  now answers the shared `{code, message}` JSON envelope instead of an empty or
+  `text/plain` body, so clients get the missing field or method name instead of
+  a parse error.
+- The OpenAI-compatible `/api/v1/embeddings` endpoint now returns real HTTP error
+  statuses (400 invalid input, 503 no model, 500 provider failure) instead of
+  HTTP 200 with an error object, so OpenAI SDK clients raise the failure.
+- The embedded search "Ask the knowledge base" panel now falls back to the
+  deployment-wide LLM (`LLM_API_BASE` / `LLM_MODEL`) when no tenant model row is
+  registered, like the chat paths. A fresh env-only deployment previously
+  answered "no chat model is configured for this account".
+- Linking a workspace file into a dataset keeps the original extension on the
+  staged blob, matching a normal upload. A linked `notes.md` used to be staged
+  as a bare UUID and every parse failed with "Unsupported file type ... has no
+  extension".
+- Creating a knowledge base from the list page no longer reloads silently when
+  the POST fails: an empty name and any HTTP/API error (including non-JSON
+  failures) are shown in the shared error banner and the dialog stays open.
+- Creating a conversation from the chat landing page now validates the
+  response: a failed POST shows the error banner and stays on the page instead
+  of navigating to `/chat/undefined`.
+- Destructive actions no longer pretend to succeed: deleting an agent checks
+  the response before leaving the canvas, and the bulk delete / bulk re-parse
+  loops count failed items and show the shared error banner instead of
+  reloading the list as if every document had been processed.
+- Multi-file document uploads and the "delete all documents" loop collect the
+  files that failed and list them in the error banner; a partial upload used to
+  look like a clean success.
+- Empty chat / search names now answer like RAGFlow: HTTP 200 with code 102 and
+  the upstream message (`name` is required / "Search name can't be empty.") on
+  both create and update, instead of HTTP 400 with a generic code.
+
 ## [0.130.2] - 2026-11-28
 
 ### GraphRAG query default

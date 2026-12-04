@@ -132,6 +132,50 @@ pub fn parser_config_for_method(method: &str) -> Value {
     Value::Object(config)
 }
 
+/// `get_parser_config(chunk_method, parser_config)` for the create path.
+///
+/// Upstream `create_with_name` starts from the per-method defaults, deep-merges the
+/// caller's `parser_config` over them and then flattens `parent_child` — it never
+/// stores the request object alone. Doing that here keeps `chunk_token_num`, the
+/// delimiter and the parent-child defaults when a caller only sends (for example)
+/// `{"graphrag": {"use_graphrag": true}}`; before this helper those defaults were
+/// lost and the chunker fell back to its own, larger token budget.
+pub fn create_parser_config(chunk_method: &str, incoming: Option<&Value>) -> Value {
+    let base = parser_config_for_method(chunk_method);
+    let mut merged = match incoming {
+        Some(user) => crate::api::utils::deep_merge(&base, user),
+        None => base,
+    };
+    if let Some(object) = merged.as_object_mut() {
+        object.insert(
+            "chunk_method".into(),
+            Value::String(chunk_method.to_string()),
+        );
+        // Flatten parent_child exactly like get_parser_config: an enabled parent
+        // keeps its delimiter, a disabled/absent one clears children_delimiter.
+        let parent = object
+            .get("parent_child")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if parent
+            .get("use_parent_child")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let delimiter = parent
+                .get("children_delimiter")
+                .and_then(Value::as_str)
+                .unwrap_or("\n")
+                .to_string();
+            object.insert("children_delimiter".into(), Value::String(delimiter));
+        } else if !parent.is_empty() {
+            object.insert("children_delimiter".into(), Value::String(String::new()));
+        }
+    }
+    merged
+}
+
 /// The dataset's `chunk_method` (upstream `parser_id`): stored in the RayRAG
 /// parser config as `chunk_method`, defaulting to `naive`.
 pub fn dataset_chunk_method(kb: &KnowledgeBase) -> String {
@@ -157,7 +201,23 @@ pub fn stored_chunk_method(parser_config: &str) -> String {
 /// defaults merged with the stored config, internal keys stripped, and the
 /// parent-child settings flattened exactly like upstream `get_parser_config`.
 pub fn dataset_parser_config(kb: &KnowledgeBase) -> Value {
-    parser_config_face(&kb.parser_config)
+    let mut face = parser_config_face(&kb.parser_config);
+    // Upstream `get_dataset` returns `kb.to_dict()`, and the update path deep-merges
+    // the request into the stored object, so the dataset face keeps the nested
+    // `graphrag`/`raptor` documents. `parser_config_face` strips them because the
+    // document face does not carry them; re-attach them for datasets only.
+    if let (Ok(stored), Some(face)) = (
+        serde_json::from_str::<Value>(&kb.parser_config),
+        face.as_object_mut(),
+    ) && let Some(stored) = stored.as_object()
+    {
+        for key in ["graphrag", "raptor"] {
+            if let Some(value) = stored.get(key) {
+                face.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    face
 }
 
 /// The REST face of one stored parser-config JSON string (dataset or document

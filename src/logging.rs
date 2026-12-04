@@ -23,17 +23,16 @@ impl LogLevelManager {
             ("peewee".to_owned(), "WARNING".to_owned()),
             (ROOT_TARGET.to_owned(), "INFO".to_owned()),
         ]);
+        // Rust operators naturally reach for RUST_LOG. It is the fallback when the
+        // RAGFlow-style LOG_LEVELS map is absent; LOG_LEVELS still wins on conflicts.
+        if let Ok(config) = std::env::var("RUST_LOG") {
+            for (target, level) in rust_log_levels(&config) {
+                levels.insert(target, level);
+            }
+        }
         if let Ok(config) = std::env::var("LOG_LEVELS") {
-            for assignment in config.split(',') {
-                let Some((target, level)) = assignment.split_once('=') else {
-                    continue;
-                };
-                let target = target.trim();
-                if target.is_empty() {
-                    continue;
-                }
-                let canonical = canonical_level(level).unwrap_or("INFO");
-                levels.insert(target.to_owned(), canonical.to_owned());
+            for (target, level) in log_levels_from_config(&config) {
+                levels.insert(target, level);
             }
         }
         Self {
@@ -97,6 +96,77 @@ fn canonical_level(level: &str) -> Option<&'static str> {
         "DEBUG" => Some("DEBUG"),
         "NOTSET" => Some("NOTSET"),
         _ => None,
+    }
+}
+
+/// Translate a Rust-ecosystem `RUST_LOG` value into the RAGFlow-style level map.
+/// A bare directive (`debug`) sets the root level; `target=level` entries set
+/// per-target levels. `trace` maps to DEBUG (the manager has no TRACE level) and
+/// `off` to CRITICAL (errors only).
+fn rust_log_levels(config: &str) -> BTreeMap<String, String> {
+    let mut levels = BTreeMap::new();
+    for directive in config.split(',') {
+        let directive = directive.trim();
+        if directive.is_empty() {
+            continue;
+        }
+        match directive.split_once('=') {
+            Some((target, level)) => {
+                let target = target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                if let Some(level) = rust_log_level(level) {
+                    levels.insert(target.to_owned(), level.to_owned());
+                }
+            }
+            None => {
+                if let Some(level) = rust_log_level(directive) {
+                    levels.insert(ROOT_TARGET.to_owned(), level.to_owned());
+                }
+            }
+        }
+    }
+    levels
+}
+
+/// Parse the RAGFlow-style `LOG_LEVELS` map. A bare directive (`info`) sets the
+/// root level, matching the template's documented `info,ragflow=debug,h2=warn`
+/// example; `target=level` entries override that target.
+fn log_levels_from_config(config: &str) -> BTreeMap<String, String> {
+    let mut levels = BTreeMap::new();
+    for assignment in config.split(',') {
+        let assignment = assignment.trim();
+        if assignment.is_empty() {
+            continue;
+        }
+        match assignment.split_once('=') {
+            Some((target, level)) => {
+                let target = target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                let canonical = canonical_level(level).unwrap_or("INFO");
+                levels.insert(target.to_owned(), canonical.to_owned());
+            }
+            None => {
+                if let Some(level) = canonical_level(assignment) {
+                    levels.insert(ROOT_TARGET.to_owned(), level.to_owned());
+                }
+            }
+        }
+    }
+    levels
+}
+
+fn rust_log_level(level: &str) -> Option<&'static str> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "trace" | "debug" => Some("DEBUG"),
+        "info" => Some("INFO"),
+        "warn" | "warning" => Some("WARNING"),
+        "error" => Some("ERROR"),
+        "off" => Some("CRITICAL"),
+        _ => canonical_level(level),
     }
 }
 

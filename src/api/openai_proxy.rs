@@ -4,6 +4,7 @@
 use axum::{
     Extension, Json,
     extract::{Path, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -228,10 +229,10 @@ pub async fn embeddings(
             .iter()
             .filter_map(|item| item.as_str().map(str::to_string))
             .collect(),
-        _ => return Json(serde_json::json!({"error":{"message":"input must be a string or array","type":"invalid_request_error","code":400}})).into_response(),
+        _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":{"message":"input must be a string or array","type":"invalid_request_error","code":400}}))).into_response(),
     };
     if texts.is_empty() {
-        return Json(serde_json::json!({"error":{"message":"input is empty","type":"invalid_request_error","code":400}})).into_response();
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":{"message":"input is empty","type":"invalid_request_error","code":400}}))).into_response();
     }
     let resolved = state
         .tenant_models
@@ -248,14 +249,14 @@ pub async fn embeddings(
         .or_else(|| state.embedder.clone());
     let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
     let vectors = match embedder {
-        Some(embedder) => match embedder.embed(&text_refs).await {
+        Some(embedder) => match embedder.embed_texts(&text_refs).await {
             Ok(vectors) => vectors,
             Err(error) => {
-                return Json(serde_json::json!({"error":{"message":error.to_string(),"type":"api_error","code":500}})).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":{"message":error.to_string(),"type":"api_error","code":500}}))).into_response();
             }
         },
         None => {
-            return Json(serde_json::json!({"error":{"message":"No embedding model configured","type":"api_error","code":503}})).into_response();
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":{"message":"No embedding model configured","type":"api_error","code":503}}))).into_response();
         }
     };
     let model = body
