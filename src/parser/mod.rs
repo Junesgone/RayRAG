@@ -113,8 +113,23 @@ pub fn get_parser(mime_type: &str) -> Option<Box<dyn Parse>> {
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
             Some(Box::new(ppt::PptParser::new()))
         }
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/svg+xml"
-        | "image/tiff" => Some(Box::new(figure::FigureParser::new())),
+        "image/png"
+        | "image/apng"
+        | "image/jpeg"
+        | "image/gif"
+        | "image/webp"
+        | "image/bmp"
+        | "image/svg+xml"
+        | "image/tiff"
+        | "image/x-icon"
+        | "image/avif"
+        | "image/vnd.adobe.photoshop"
+        | "image/x-pcx"
+        | "image/x-tga"
+        | "image/x-fpx"
+        | "image/x-photo-cd"
+        | "image/wmf"
+        | "image/x-raw" => Some(Box::new(figure::FigureParser::new())),
         "application/xml" | "text/xml" => {
             Some(Box::new(opendataloader::OpenDataLoaderParser::new()))
         }
@@ -137,28 +152,52 @@ pub fn mime_from_extension(name: &str) -> Option<&'static str> {
         "csv" => Some("text/csv"),
         // RAGFlow's data-source text allowlist includes these; treating them as
         // plain text keeps a synced `.sql`/`.conf`/`.log`/`.tsv` parseable.
-        "conf" | "log" | "sql" | "tsv" => Some("text/plain"),
+        "conf" | "log" | "sql" | "tsv" | "ini" => Some("text/plain"),
+        // NDJSON is line-delimited JSON; the plain-text parser keeps every line and
+        // avoids rejecting a document that RAGFlow classifies as text/doc.
+        "jsonl" | "ldjson" => Some("text/plain"),
         "xls" => Some("application/vnd.ms-excel"),
         "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         "epub" => Some("application/epub+zip"),
         "json" => Some("application/json"),
         "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
         "png" => Some("image/png"),
+        "apng" => Some("image/apng"),
         "jpg" | "jpeg" => Some("image/jpeg"),
+        "exif" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
         "bmp" => Some("image/bmp"),
         "svg" => Some("image/svg+xml"),
         "tiff" | "tif" => Some("image/tiff"),
-        "wav" => Some("audio/wav"),
+        "ico" | "icon" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        "psd" => Some("image/vnd.adobe.photoshop"),
+        "pcx" => Some("image/x-pcx"),
+        "tga" => Some("image/x-tga"),
+        "fpx" => Some("image/x-fpx"),
+        "pcd" => Some("image/x-photo-cd"),
+        "wmf" => Some("image/wmf"),
+        "raw" => Some("image/x-raw"),
+        "wav" | "wave" => Some("audio/wav"),
         "mp3" => Some("audio/mpeg"),
-        "ogg" => Some("audio/ogg"),
+        "ogg" | "oggvorbis" | "vorbis" => Some("audio/ogg"),
         "opus" => Some("audio/opus"),
         "flac" => Some("audio/flac"),
-        "m4a" => Some("audio/mp4"),
+        "m4a" | "alac" => Some("audio/mp4"),
         "aac" => Some("audio/aac"),
         "wma" => Some("audio/x-ms-wma"),
         "webm" => Some("audio/webm"),
+        "aiff" | "aif" => Some("audio/aiff"),
+        "au" => Some("audio/basic"),
+        "midi" => Some("audio/midi"),
+        "ape" => Some("audio/x-ape"),
+        "wavpack" | "wv" => Some("audio/x-wavpack"),
+        "realaudio" => Some("audio/x-pn-realaudio"),
+        "vqf" => Some("audio/x-vqf"),
+        // RAGFlow's audio extension list also carries this DFF/DSD suffix; the
+        // ASR stage decides whether the bytes are actually decodable.
+        "da" => Some("audio/x-da"),
         "xml" => Some("text/xml"),
         "yaml" | "yml" => Some("application/x-yaml"),
         "toml" => Some("application/toml"),

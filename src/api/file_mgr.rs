@@ -1164,7 +1164,8 @@ fn filename_type(name: &str) -> &'static str {
         | "jsonl" | "ldjson" | "csv" | "txt" | "ini" | "xls" | "xlsx" | "wps" | "rtf" | "hlp"
         | "pages" | "numbers" | "key" | "md" | "mdx" | "py" | "js" | "java" | "c" | "cpp" | "h"
         | "php" | "go" | "ts" | "sh" | "cs" | "kt" | "html" | "sql" | "epub" => "doc",
-        "wav" | "flac" | "ape" | "alac" | "wavpack" | "wv" | "mp3" | "aac" | "ogg" | "vorbis"
+        "wav" | "wave" | "da" | "mp3" | "aac" | "flac" | "ogg" | "oggvorbis" | "aiff" | "au"
+        | "midi" | "wma" | "realaudio" | "vqf" | "ape" | "alac" | "wavpack" | "wv" | "vorbis"
         | "opus" => "aural",
         "jpg" | "jpeg" | "png" | "tif" | "gif" | "bmp" | "pcx" | "tga" | "exif" | "fpx" | "svg"
         | "psd" | "cdr" | "pcd" | "dxf" | "ufo" | "eps" | "ai" | "raw" | "wmf" | "webp"

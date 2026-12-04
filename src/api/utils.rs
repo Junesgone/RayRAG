@@ -104,7 +104,26 @@ pub fn filename_type(filename: Option<&str>) -> FileType {
         "sql", "epub",
     ];
     const AURAL_EXTENSIONS: &[&str] = &[
-        "wav", "flac", "ape", "alac", "wavpack", "wv", "mp3", "aac", "ogg", "vorbis", "opus",
+        "wav",
+        "wave",
+        "da",
+        "mp3",
+        "aac",
+        "flac",
+        "ogg",
+        "oggvorbis",
+        "aiff",
+        "au",
+        "midi",
+        "wma",
+        "realaudio",
+        "vqf",
+        "ape",
+        "alac",
+        "wavpack",
+        "wv",
+        "vorbis",
+        "opus",
     ];
     const VISUAL_EXTENSIONS: &[&str] = &[
         "jpg", "jpeg", "png", "tif", "gif", "pcx", "tga", "exif", "fpx", "svg", "psd", "cdr",

@@ -392,7 +392,26 @@ fn filename_type(name: &str) -> &'static str {
         "sql", "epub",
     ];
     const AURAL_EXTS: &[&str] = &[
-        "wav", "flac", "ape", "alac", "wavpack", "wv", "mp3", "aac", "ogg", "vorbis", "opus",
+        "wav",
+        "wave",
+        "da",
+        "mp3",
+        "aac",
+        "flac",
+        "ogg",
+        "oggvorbis",
+        "aiff",
+        "au",
+        "midi",
+        "wma",
+        "realaudio",
+        "vqf",
+        "ape",
+        "alac",
+        "wavpack",
+        "wv",
+        "vorbis",
+        "opus",
     ];
     const VISUAL_EXTS: &[&str] = &[
         "jpg", "jpeg", "png", "tif", "gif", "bmp", "pcx", "tga", "exif", "fpx", "svg", "psd",

@@ -1891,10 +1891,32 @@ fn validate_upload_path(name: &str, path: &FsPath) -> anyhow::Result<()> {
         "pdf" => starts_with(b"%PDF-"),
         "docx" | "xlsx" | "pptx" | "epub" => is_zip && validate_zip_container(&extension, path),
         "xls" => starts_with(&[0xD0, 0xCF, 0x11, 0xE0]),
-        "png" => starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" | "jpeg" => starts_with(b"\xff\xd8\xff"),
+        "png" | "apng" => starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" | "exif" => starts_with(b"\xff\xd8\xff"),
         "gif" => starts_with(b"GIF87a") || starts_with(b"GIF89a"),
-        "wav" => head.len() >= 12 && starts_with(b"RIFF") && &head[8..12] == b"WAVE",
+        "ico" | "icon" => starts_with(&[0x00, 0x00, 0x01, 0x00]),
+        "avif" => {
+            head.len() >= 12 && &head[4..8] == b"ftyp" && matches!(&head[8..12], b"avif" | b"avis")
+        }
+        "psd" => starts_with(b"8BPS"),
+        "pcx" => head.first() == Some(&0x0A),
+        "wmf" => starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) || starts_with(&[0x01, 0x00, 0x09, 0x00]),
+        // These containers have no fixed magic in the first 16 bytes; the image
+        // decoder / OCR stage reports undecodable content with its own guidance.
+        "tga" | "fpx" | "pcd" | "raw" => !head.is_empty(),
+        "wav" | "wave" => head.len() >= 12 && starts_with(b"RIFF") && &head[8..12] == b"WAVE",
+        "aiff" | "aif" => starts_with(b"FORM"),
+        "au" => starts_with(b".snd"),
+        "midi" => starts_with(b"MThd"),
+        "ape" => starts_with(b"MAC "),
+        "wavpack" | "wv" => starts_with(b"wvpk"),
+        "alac" => head.len() >= 12 && &head[4..8] == b"ftyp",
+        "oggvorbis" | "vorbis" => starts_with(b"OggS"),
+        "vqf" => starts_with(b"TWIN") || starts_with(b"Twin"),
+        "realaudio" => starts_with(b".ra") || starts_with(b".RMF"),
+        // The DSD/DFF container has no single fixed magic here; let the ASR stage
+        // reject undecodable bytes with its own guidance instead of the upload gate.
+        "da" => !head.is_empty(),
         "mp3" => {
             starts_with(b"ID3") || (head.len() >= 2 && head[0] == 0xff && head[1] & 0xe6 == 0xe2)
         }
@@ -1927,7 +1949,9 @@ fn validate_upload_path(name: &str, path: &FsPath) -> anyhow::Result<()> {
             .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
             .is_some(),
         "txt" | "md" | "markdown" | "html" | "htm" | "csv" | "svg" | "xml" | "yaml" | "yml"
-        | "toml" | "log" | "eml" => validate_utf8_text(path),
+        | "toml" | "log" | "eml" | "conf" | "sql" | "tsv" | "ini" | "jsonl" | "ldjson" => {
+            validate_utf8_text(path)
+        }
         _ => false,
     };
     if !valid {

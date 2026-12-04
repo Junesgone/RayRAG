@@ -2,6 +2,30 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.7] - 2026-12-05
+
+Audio, visual and plain-text upload compatibility: RAGFlow's full extension lists now classify, validate and parse instead of returning "Unsupported file type".
+
+### Text formats
+
+- Plain-text `.ini`, `.jsonl` and `.ldjson` uploads now resolve to the text
+  parser; they were previously rejected as unsupported even though RAGFlow
+  classifies them as documents.
+
+### Visual formats
+
+- Image uploads now cover `ico`/`icon`, `avif`, `apng`, `psd`, `pcx`, `tga`, `fpx`,
+  `pcd`, `wmf`, `raw` and `exif` in MIME lookup, parser dispatch and upload
+  signature checks. RAGFlow lists these as visual formats, but RayRAG previously
+  rejected them as unsupported.
+
+### Audio formats
+
+- Audio suffix classification now includes RAGFlow's full `rag/app/audio.py` list:
+  `da`, `wave`, `aiff`, `au`, `midi`, `wma`, `realaudio`, `vqf`, `oggvorbis` and the
+  existing speech formats. These uploads were previously classified as `other`
+  and rejected.
+
 ## [0.130.6] - 2026-12-05
 
 SoMark endpoint, chunk-method whitelist and task-stop semantics parity fixes.
