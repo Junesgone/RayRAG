@@ -17,6 +17,23 @@ Error-envelope parity patch: MCP, agent, memory, and search-app business errors 
   unusable agent.
 - Search-app update/create failures now use RAGFlow's HTTP 200 envelope
   (`Cannot find search <id>`, code 102) instead of a 404/400 text response.
+## [0.130.5] - 2026-12-05
+
+Missing-resource envelope sweep (memory, chat, agent, connector) plus a remote-Docling JSON fallback fix.
+
+### Missing resources and Docling
+
+- A missing memory now answers HTTP 200 + code 102 (`Memory not found.`) like
+  `memory_api`, instead of HTTP 404.
+- Missing chat assistants answer HTTP 200 + code 109 (`no authorization`, upstream
+  `chat_api.get_chat`), and missing agents answer HTTP 200 + code 102 instead of
+  HTTP 404.
+- Missing connector detail/log/test/rebuild/delete calls now answer HTTP 200 +
+  code 102 like RAGFlow's connector API, and deleting a missing chat answers
+  HTTP 200 + code 109.
+- Remote Docling requests now ask for `json` alongside `md`/`text` (matching
+  RAGFlow), so docling-serve versions that only populate
+  `json_content.md_content` still return document text.
 
 ## [0.130.3] - 2026-12-05
 

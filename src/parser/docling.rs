@@ -201,7 +201,9 @@ impl DoclingClient {
             }],
             "options": {
                 "from_formats": [format],
-                "to_formats": ["md", "text"],
+                // RAGFlow's docling client asks for json+md+text; some
+                // docling-serve versions only populate json_content.md_content.
+                "to_formats": ["json", "md", "text"],
                 // OCR is only meaningful for scanned PDFs and images; running
                 // it on DOCX/XLSX would waste CPU and distort embedded text.
                 "do_ocr": format == "pdf",

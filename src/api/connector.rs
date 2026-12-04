@@ -258,11 +258,9 @@ fn data_error(message: &str) -> Response {
 }
 
 fn not_found(message: &str) -> Response {
-    api_error_code(
-        StatusCode::NOT_FOUND,
-        code::INVALID_OR_MISSING_DATA,
-        message,
-    )
+    // RAGFlow's connector endpoints report a missing connector through
+    // `get_data_error_result` (HTTP 200, code 102).
+    api_error_code(StatusCode::OK, code::INVALID_OR_MISSING_DATA, message)
 }
 
 /// Build the connector's `SourceOptions` from its stored configuration.

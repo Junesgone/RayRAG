@@ -728,9 +728,11 @@ pub async fn delete_chat(
     Path(chat_id): Path<String>,
 ) -> axum::response::Response {
     let Some(app) = chat_assistant_for(&state, &auth, &chat_id) else {
+        // Upstream `chat_api.delete_chat` answers
+        // `code=RetCode.AUTHENTICATION_ERROR` (109) on HTTP 200.
         return crate::server::api_error_code(
-            axum::http::StatusCode::NOT_FOUND,
-            crate::server::code::INVALID_OR_MISSING_DATA,
+            axum::http::StatusCode::OK,
+            crate::server::code::UNAUTHENTICATED,
             "no authorization",
         );
     };
@@ -870,10 +872,11 @@ pub async fn get_chat(
             Json(serde_json::json!({ "code": 0, "data": chat_assistant_view(&state, &app) }))
                 .into_response()
         }
-        // The guide answers a missing or unowned assistant with business code 102.
+        // Upstream `chat_api.get_chat` answers a missing/unowned chat with
+        // `code=RetCode.AUTHENTICATION_ERROR` (109) on HTTP 200.
         None => crate::server::api_error_code(
-            axum::http::StatusCode::NOT_FOUND,
-            crate::server::code::INVALID_OR_MISSING_DATA,
+            axum::http::StatusCode::OK,
+            crate::server::code::UNAUTHENTICATED,
             "no authorization",
         ),
     }
@@ -4249,11 +4252,9 @@ fn default_memory_temperature() -> f32 {
 }
 
 fn memory_not_found() -> axum::response::Response {
-    (
-        axum::http::StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "code": 404, "message": "Memory not found" })),
-    )
-        .into_response()
+    // `memory_api` returns the service's "Memory not found." through
+    // `get_data_error_result`: HTTP 200 and code 102.
+    Json(serde_json::json!({ "code": 102, "message": "Memory not found." })).into_response()
 }
 
 fn memory_bad_request(error: anyhow::Error) -> axum::response::Response {
@@ -8071,11 +8072,9 @@ fn stable_unique(values: Vec<String>) -> Vec<String> {
 }
 
 fn agent_not_found() -> axum::response::Response {
-    (
-        axum::http::StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "code": 404, "message": "Agent not found" })),
-    )
-        .into_response()
+    // Upstream agent detail answers `get_data_error_result` (HTTP 200, code 102)
+    // for a missing canvas; the message keeps RayRAG's established wording.
+    Json(serde_json::json!({ "code": 102, "message": "Agent not found." })).into_response()
 }
 
 /// `bot_api.py::begin_inputs` — `GET /api/v1/agentbots/{agent_id}/inputs`.
