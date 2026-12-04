@@ -353,11 +353,9 @@ pub async fn create_search_app(
     }
     match store.create(&auth.user_id, req) {
         Ok(app) => json(serde_json::json!({"code": 0, "message": "Created", "data": app})),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"code": 400, "message": e.to_string()})),
-        )
-            .into_response(),
+        // Upstream `search_api.create` reports save failures through
+        // `get_data_error_result`: HTTP 200, code 102.
+        Err(e) => json(serde_json::json!({"code": 102, "message": e.to_string()})),
     }
 }
 
@@ -423,12 +421,14 @@ pub async fn update_search_app(
             "search apps disabled".into(),
         )
     })?;
-    let app = store.get(&id).ok_or_else(|| {
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            "search app not found".into(),
-        )
-    })?;
+    let Some(app) = store.get(&id) else {
+        // Upstream `search_api.update` answers
+        // `get_json_result(code=DATA_ERROR, message=f"Cannot find search {id}")`.
+        return Ok(Json(serde_json::json!({
+            "code": 102,
+            "message": format!("Cannot find search {id}")
+        })));
+    };
     let mut next = app.clone();
     let mut changed = false;
     if let Some(name) = body.name {

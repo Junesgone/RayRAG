@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.4] - 2026-12-05
+
+Error-envelope parity patch: MCP, agent, memory, and search-app business errors now use RAGFlow's HTTP 200 codes 101/102, and the canvas composer rejects malformed DSL instead of saving an unusable agent.
+
+### MCP error envelope
+
+- MCP server create/update/test/delete business errors now answer HTTP 200 with
+  code 102 like RAGFlow's `get_data_error_result`, instead of HTTP 400.
+- Agent and memory business validation now uses RAGFlow's HTTP 200 envelopes
+  (code 101 for argument errors, code 102 for duplicates) instead of HTTP 400/409.
+- The canvas composer rejects a malformed DSL (empty object, graph without
+  `nodes`/`edges`, or neither `graph` nor `components`) instead of saving an
+  unusable agent.
+- Search-app update/create failures now use RAGFlow's HTTP 200 envelope
+  (`Cannot find search <id>`, code 102) instead of a 404/400 text response.
+
 ## [0.130.3] - 2026-12-05
 
 Error-visibility, file-linking and RAGFlow validation-parity release: 30 fixes accumulated since v0.130.2, including the WebDAV root listing, linked-file parsing, search Ask model fallback and API error envelopes.

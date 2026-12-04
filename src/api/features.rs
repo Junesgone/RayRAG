@@ -4257,9 +4257,11 @@ fn memory_not_found() -> axum::response::Response {
 }
 
 fn memory_bad_request(error: anyhow::Error) -> axum::response::Response {
+    // `memory_api` answers argument errors with `get_error_argument_result`,
+    // i.e. HTTP 200 and code 101.
     (
-        axum::http::StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "code": 400, "message": error.to_string() })),
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({ "code": 101, "message": error.to_string() })),
     )
         .into_response()
 }
@@ -6369,6 +6371,36 @@ pub async fn list_agents(
     }
 }
 
+/// Reject a DSL that cannot describe a canvas: an empty object, a graph without
+/// node/edge arrays, or an object that has neither `graph` nor `components`.
+/// Ingestion pipelines legitimately carry `components` without a graph, so those
+/// stay accepted; upstream rejects the same malformed payload through
+/// `CanvasReplicaService.normalize_dsl`.
+fn validate_agent_dsl(dsl: &serde_json::Value) -> Result<(), String> {
+    let Some(object) = dsl.as_object() else {
+        return Err("No DSL data in request.".to_string());
+    };
+    if object.is_empty() {
+        return Err("No DSL data in request.".to_string());
+    }
+    if let Some(graph) = object.get("graph") {
+        let Some(graph) = graph.as_object() else {
+            return Err("DSL graph must be an object.".to_string());
+        };
+        if !graph.get("nodes").is_some_and(serde_json::Value::is_array) {
+            return Err("DSL graph.nodes must be an array.".to_string());
+        }
+        if !graph.get("edges").is_some_and(serde_json::Value::is_array) {
+            return Err("DSL graph.edges must be an array.".to_string());
+        }
+    } else if !object.contains_key("components") {
+        return Err("No DSL data in request.".to_string());
+    }
+    Ok(())
+}
+
+
+
 pub async fn create_agent(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
@@ -6378,6 +6410,9 @@ pub async fn create_agent(
         return agent_bad_request(anyhow::anyhow!(
             "One or more knowledge bases are not accessible"
         ));
+    }
+    if let Err(message) = validate_agent_dsl(&request.dsl) {
+        return agent_argument_error(message);
     }
     let snapshot_description = request.description.clone();
     let snapshot_release = request.release;
@@ -6402,7 +6437,14 @@ pub async fn create_agent(
             }
             Json(serde_json::json!({ "code": 0, "data": agent_canvas_view(agent) })).into_response()
         }
-        Err(error) => agent_bad_request(error),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("already exists") {
+                agent_conflict(message)
+            } else {
+                agent_bad_request(error)
+            }
+        }
     }
 }
 
@@ -6455,6 +6497,11 @@ pub async fn update_agent(
     ) else {
         return agent_not_found();
     };
+    if let Some(dsl) = request.dsl.as_ref()
+        && let Err(message) = validate_agent_dsl(dsl)
+    {
+        return agent_argument_error(message);
+    }
     let version_update = request.dsl.as_ref().map(|dsl| {
         (
             crate::agent::normalize_agent_dsl_for_canvas(dsl),
@@ -8112,19 +8159,18 @@ pub async fn agent_bot_completions(
 }
 
 fn agent_bad_request(error: anyhow::Error) -> axum::response::Response {
+    // Upstream canvas endpoints report business validation through
+    // `get_json_result(..., code=RetCode.ARGUMENT_ERROR)` on HTTP 200.
     (
-        axum::http::StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "code": 400, "message": error.to_string() })),
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({ "code": 101, "message": error.to_string() })),
     )
         .into_response()
 }
 
 fn agent_conflict(message: impl Into<String>) -> axum::response::Response {
-    (
-        axum::http::StatusCode::CONFLICT,
-        Json(serde_json::json!({ "code": 409, "message": message.into() })),
-    )
-        .into_response()
+    // Duplicate titles use `get_data_error_result` upstream: HTTP 200, code 102.
+    Json(serde_json::json!({ "code": 102, "message": message.into() })).into_response()
 }
 
 fn agent_server_error(error: anyhow::Error) -> axum::response::Response {

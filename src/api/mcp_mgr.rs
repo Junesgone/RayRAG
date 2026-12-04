@@ -192,11 +192,9 @@ struct McpImportResult {
 }
 
 fn mcp_error(message: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "code": 102, "message": message })),
-    )
-        .into_response()
+    // RAGFlow answers MCP business errors through `get_data_error_result`, i.e.
+    // HTTP 200 with code 102, not an HTTP 400.
+    Json(serde_json::json!({ "code": 102, "message": message })).into_response()
 }
 
 fn allow_any_host() -> bool {
