@@ -13,7 +13,8 @@ zvec vector store. No Docker, no external database, no MySQL.
 
 ## Install on fnOS
 
-1. Download `rayrag_<version>_x86_64.fpk` (GitHub Releases of this repository).
+1. Download `rayrag_<version>_x86_64.fpk` (x86 devices) or `rayrag_<version>_aarch64.fpk`
+   (ARM devices) from the GitHub Releases of this repository.
 2. Open the fnOS **App Center**, click **Manual install** (设置 → 应用中心 → 手动安装),
    choose the `.fpk` file and confirm.
 3. The install wizard asks for the bundled PostgreSQL password. Keep `admin`
@@ -35,7 +36,8 @@ keep the administrator-managed database credential.
 
 New database clusters use SCRAM password authentication for local and TCP connections.
 
-> Requirements: fnOS 1.1.3100 or newer, x86_64 device. The package bundles
+> Requirements: fnOS 1.1.3100 or newer; install the x86_64 package on x86 devices
+> and the aarch64 package on ARM devices. The package bundles
 > PostgreSQL 18.7, zvec and all runtime libraries it needs; it does not install a
 > system database and does not require Docker.
 
@@ -81,9 +83,23 @@ cargo build --release --locked --features postgres-backend,zvec-backend
 #    binaries from the Aliyun Maven mirror and bundles zvec automatically
 ./fpk/build-fpk.sh
 # -> dist/rayrag_<version>_x86_64.fpk
+
+# ARM64 package: cross-compile the binary first (the PostgreSQL and zvec
+# bundles are selected from RAYRAG_FPK_ARCH automatically).
+RAYRAG_FPK_ARCH=aarch64 \
+RAYRAG_FPK_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/rayrag" \
+RAYRAG_ZVEC_LIB=/path/to/aarch64/libzvec_c_api.so \
+  ./fpk/build-fpk.sh --skip-build
+# -> dist/rayrag_<version>_aarch64.fpk
 ```
 
-The script is offline-friendly: pass `RAYRAG_FPK_PG_ARCHIVE=/path/postgres-linux-x86_64.txz`
+Cross-compiling needs the aarch64 Rust target, `gcc-aarch64-linux-gnu`, an
+ARM64 OpenSSL development tree (`OPENSSL_INCLUDE_DIR` / `OPENSSL_LIB_DIR`) and
+the aarch64 zvec prebuilt SDK. The script stamps `platform = arm` into the
+staged manifest and verifies the ELF architecture instead of running the
+native PostgreSQL smoke test.
+
+The script is offline-friendly: pass `RAYRAG_FPK_PG_ARCHIVE=/path/postgres-linux-<arch>.txz`
 when the NAS or build host already has the portable PostgreSQL archive cached, and
 `RAYRAG_ZVEC_LIB=/path/libzvec_c_api.so` to bundle a different zvec build.
 `RAYRAG_FPK_PG_URL` overrides the download mirror (default: Aliyun Maven, reachable in

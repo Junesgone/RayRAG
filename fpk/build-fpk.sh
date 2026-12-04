@@ -7,9 +7,13 @@
 #   RAYRAG_FPK_OUT          output directory (default: dist)
 #   RAYRAG_FPK_STAGE        staging directory (default: build/fpk-stage)
 #   RAYRAG_FPK_CACHE        cache directory (default: build/fpk-cache)
-#   RAYRAG_FPK_BINARY       prebuilt rayrag binary (default: target/release/rayrag)
+#   RAYRAG_FPK_ARCH         target architecture: x86_64 (default on x86 hosts) or
+#                           aarch64 (default on ARM hosts)
+#   RAYRAG_FPK_BINARY       prebuilt rayrag binary (default: target/release/rayrag,
+#                           or target/aarch64-unknown-linux-gnu/release/rayrag for arm)
 #   RAYRAG_ZVEC_LIB         libzvec_c_api.so path
-#                           (default: $HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so)
+#                           (default: $HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so,
+#                           or .../0.8.1-aarch64/libzvec_c_api.so for arm)
 #   RAYRAG_FPK_PG_ARCHIVE   pre-downloaded portable PostgreSQL archive (.txz)
 #   RAYRAG_FPK_PG_URL       portable PostgreSQL archive URL
 #   RAYRAG_FPK_PG_VERSION   portable PostgreSQL version (default: 18.7.0)
@@ -20,12 +24,44 @@ cd "$ROOT"
 OUT_DIR="${RAYRAG_FPK_OUT:-$ROOT/dist}"
 STAGE_DIR="${RAYRAG_FPK_STAGE:-$ROOT/build/fpk-stage}"
 CACHE_DIR="${RAYRAG_FPK_CACHE:-$ROOT/build/fpk-cache}"
-BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/release/rayrag}"
-ZVEC_LIB="${RAYRAG_ZVEC_LIB:-$HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so}"
+
+# Architecture decides the binary directory, bundled native libraries, PostgreSQL
+# flavour and the manifest's platform field. Native builds run the bundled
+# PostgreSQL and the rayrag binary as a sanity check; cross builds inspect the ELF
+# architecture instead, because those binaries cannot execute on this host.
+ARCH_RAW="${RAYRAG_FPK_ARCH:-$(uname -m)}"
+case "$ARCH_RAW" in
+    x86_64|amd64)
+        FPK_ARCH=x86_64
+        FPK_TRIPLE=x86_64-unknown-linux-gnu
+        FPK_PLATFORM=x86
+        PG_FLAVOR=linux-amd64
+        PG_TXZ=postgres-linux-x86_64.txz
+        FPK_STRIP=strip
+        BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/release/rayrag}"
+        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so"
+        PG_DIR="$CACHE_DIR/pgsql"
+        ;;
+    aarch64|arm64|arm)
+        FPK_ARCH=aarch64
+        FPK_TRIPLE=aarch64-unknown-linux-gnu
+        FPK_PLATFORM=arm
+        PG_FLAVOR=linux-arm64v8
+        PG_TXZ=postgres-linux-arm_64.txz
+        FPK_STRIP=aarch64-linux-gnu-strip
+        BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/$FPK_TRIPLE/release/rayrag}"
+        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.8.1-aarch64/libzvec_c_api.so"
+        PG_DIR="$CACHE_DIR/pgsql-$FPK_ARCH"
+        ;;
+    *)
+        echo "build-fpk: unsupported RAYRAG_FPK_ARCH '$ARCH_RAW' (use x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
+ZVEC_LIB="${RAYRAG_ZVEC_LIB:-$ZVEC_DEFAULT}"
 PG_VERSION="${RAYRAG_FPK_PG_VERSION:-18.7.0}"
-PG_URL="${RAYRAG_FPK_PG_URL:-https://maven.aliyun.com/repository/public/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/$PG_VERSION/embedded-postgres-binaries-linux-amd64-$PG_VERSION.jar}"
-PG_ARCHIVE="${RAYRAG_FPK_PG_ARCHIVE:-$CACHE_DIR/postgres-linux-x86_64.txz}"
-PG_DIR="$CACHE_DIR/pgsql"
+PG_URL="${RAYRAG_FPK_PG_URL:-https://maven.aliyun.com/repository/public/io/zonky/test/postgres/embedded-postgres-binaries-$PG_FLAVOR/$PG_VERSION/embedded-postgres-binaries-$PG_FLAVOR-$PG_VERSION.jar}"
+PG_ARCHIVE="${RAYRAG_FPK_PG_ARCHIVE:-$CACHE_DIR/$PG_TXZ}"
 
 SKIP_BUILD="${1:-}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -86,10 +122,10 @@ if [ ! -d "$PG_DIR/bin" ]; then
     echo "== downloading portable PostgreSQL $PG_VERSION (China mirror)"
     tmpjar="$CACHE_DIR/embedded-postgres-binaries.jar"
     curl -fL --retry 3 -m 600 -o "$tmpjar" "$PG_URL"
-    unzip -o -q "$tmpjar" postgres-linux-x86_64.txz -d "$CACHE_DIR"
+    unzip -o -q "$tmpjar" "$PG_TXZ" -d "$CACHE_DIR"
     rm -f "$tmpjar"
-    if [ ! -f "$CACHE_DIR/postgres-linux-x86_64.txz" ]; then
-      echo "build-fpk: archive did not contain postgres-linux-x86_64.txz" >&2
+    if [ ! -f "$CACHE_DIR/$PG_TXZ" ]; then
+      echo "build-fpk: archive did not contain $PG_TXZ" >&2
       exit 1
     fi
   fi
@@ -110,8 +146,9 @@ cp -a fpk/config fpk/cmd fpk/wizard "$STAGE/"
 mkdir -p "$STAGE/app/ui"
 cp -a fpk/app/ui/config fpk/app/ui/images "$STAGE/app/ui/"
 sed -i "s/^version               = .*/version               = $VERSION/" "$STAGE/manifest"
+sed -i "s/^platform              = .*/platform              = $FPK_PLATFORM/" "$STAGE/manifest"
 cp -a "$BINARY" "$STAGE/app/runtime/rayrag"
-strip --strip-unneeded "$STAGE/app/runtime/rayrag" 2>/dev/null || true
+"$FPK_STRIP" --strip-unneeded "$STAGE/app/runtime/rayrag" 2>/dev/null || true
 chmod 755 "$STAGE/app/runtime/rayrag"
 cp -a web/static "$STAGE/app/runtime/static"
 cp -a "$ZVEC_LIB" "$STAGE/app/runtime/lib/libzvec_c_api.so"
@@ -121,18 +158,34 @@ chmod 644 "$STAGE/manifest" "$STAGE/NOTICE" "$STAGE/config/privilege" "$STAGE/co
 chmod 644 "$STAGE"/ICON*.PNG "$STAGE"/app/ui/images/*.png
 
 echo "== sanity check: bundled PostgreSQL and RayRAG"
-PGTEST="$(mktemp -d)"
-trap 'rm -rf "$PGTEST"' EXIT
-(umask 077; printf 'admin\n' >"$PGTEST/pw")
-LD_LIBRARY_PATH="$STAGE/app/runtime/pgsql/lib" "$STAGE/app/runtime/pgsql/bin/initdb" \
-  -D "$PGTEST/data" -U admin --pwfile="$PGTEST/pw" --encoding=UTF8 --locale=C >"$PGTEST/initdb.log" 2>&1
-LD_LIBRARY_PATH="$STAGE/app/runtime/lib:$STAGE/app/runtime/pgsql/lib" "$STAGE/app/runtime/rayrag" --version
-rm -rf "$PGTEST"
+if [ "$FPK_ARCH" = "$(uname -m)" ]; then
+  PGTEST="$(mktemp -d)"
+  trap 'rm -rf "$PGTEST"' EXIT
+  (umask 077; printf 'admin\n' >"$PGTEST/pw")
+  LD_LIBRARY_PATH="$STAGE/app/runtime/pgsql/lib" "$STAGE/app/runtime/pgsql/bin/initdb" \
+    -D "$PGTEST/data" -U admin --pwfile="$PGTEST/pw" --encoding=UTF8 --locale=C >"$PGTEST/initdb.log" 2>&1
+  LD_LIBRARY_PATH="$STAGE/app/runtime/lib:$STAGE/app/runtime/pgsql/lib" "$STAGE/app/runtime/rayrag" --version
+  rm -rf "$PGTEST"
+else
+  # Cross build: the bundled binaries cannot run here, so verify their ELF class
+  # instead of pretending the native smoke test ran.
+  file "$STAGE/app/runtime/rayrag" | grep -q "ARM aarch64" || {
+    echo "build-fpk: rayrag binary is not aarch64" >&2
+    file "$STAGE/app/runtime/rayrag" >&2
+    exit 1
+  }
+  file "$STAGE/app/runtime/pgsql/bin/postgres" | grep -q "ARM aarch64" || {
+    echo "build-fpk: bundled PostgreSQL is not aarch64" >&2
+    file "$STAGE/app/runtime/pgsql/bin/postgres" >&2
+    exit 1
+  }
+  echo "== cross-arch package: skipped native initdb run"
+fi
 
 echo "== fnpack build"
 (cd "$STAGE" && fnpack build "${FNPACK_BUILD_ARGS[@]}")
 mkdir -p "$OUT_DIR"
-OUT="$OUT_DIR/rayrag_${VERSION}_x86_64.fpk"
+OUT="$OUT_DIR/rayrag_${VERSION}_${FPK_ARCH}.fpk"
 mv "$STAGE/rayrag.fpk" "$OUT"
 echo "== built $OUT"
 ls -lh "$OUT"

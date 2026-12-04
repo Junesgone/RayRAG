@@ -6,6 +6,10 @@ All notable changes to RayRAG are documented in this file.
 
 Error-visibility, file-linking and RAGFlow validation-parity release: 30 fixes accumulated since v0.130.2, including the WebDAV root listing, linked-file parsing, search Ask model fallback and API error envelopes.
 
+- **ARM64 fnOS package**: `fpk/build-fpk.sh` now selects the target architecture,
+  PostgreSQL flavour and manifest platform, and ships a signed `aarch64` FPK
+  alongside the x86_64 package.
+
 ### Settings entry point, dataset parser face, embedding batching
 
 - `/user-setting` now redirects to `/user-setting/model`, matching RAGFlow
