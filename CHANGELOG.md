@@ -2,21 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
-## [0.130.4] - 2026-12-05
+## [0.130.6] - 2026-12-05
 
-Error-envelope parity patch: MCP, agent, memory, and search-app business errors now use RAGFlow's HTTP 200 codes 101/102, and the canvas composer rejects malformed DSL instead of saving an unusable agent.
+SoMark endpoint, chunk-method whitelist and task-stop semantics parity fixes.
 
-### MCP error envelope
+### Provider and parser defaults
 
-- MCP server create/update/test/delete business errors now answer HTTP 200 with
-  code 102 like RAGFlow's `get_data_error_result`, instead of HTTP 400.
-- Agent and memory business validation now uses RAGFlow's HTTP 200 envelopes
-  (code 101 for argument errors, code 102 for duplicates) instead of HTTP 400/409.
-- The canvas composer rejects a malformed DSL (empty object, graph without
-  `nodes`/`edges`, or neither `graph` nor `components`) instead of saving an
-  unusable agent.
-- Search-app update/create failures now use RAGFlow's HTTP 200 envelope
-  (`Cannot find search <id>`, code 102) instead of a 404/400 text response.
+- The default SoMark SaaS base URL is now `https://somark.cn/api/v1`, matching
+  RAGFlow's `somark_parser.py`; the provider factory and web dialog placeholder
+  use the same host instead of `somark.tech`.
+- Dataset chunk methods now accept `knowledge_graph` and `audio`, matching
+  RAGFlow's `valid_chunk_method`; they previously answered code 101.
+- Task stop requests now match `task_api.py`: an unsupported action answers
+  HTTP 200 + code 101, and stopping an unknown/already-finished task is an
+  idempotent `data: true` success instead of HTTP 404.
+
 ## [0.130.5] - 2026-12-05
 
 Missing-resource envelope sweep (memory, chat, agent, connector) plus a remote-Docling JSON fallback fix.
@@ -34,6 +34,22 @@ Missing-resource envelope sweep (memory, chat, agent, connector) plus a remote-D
 - Remote Docling requests now ask for `json` alongside `md`/`text` (matching
   RAGFlow), so docling-serve versions that only populate
   `json_content.md_content` still return document text.
+
+## [0.130.4] - 2026-12-05
+
+Error-envelope parity patch: MCP, agent, memory, and search-app business errors now use RAGFlow's HTTP 200 codes 101/102, and the canvas composer rejects malformed DSL instead of saving an unusable agent.
+
+### MCP error envelope
+
+- MCP server create/update/test/delete business errors now answer HTTP 200 with
+  code 102 like RAGFlow's `get_data_error_result`, instead of HTTP 400.
+- Agent and memory business validation now uses RAGFlow's HTTP 200 envelopes
+  (code 101 for argument errors, code 102 for duplicates) instead of HTTP 400/409.
+- The canvas composer rejects a malformed DSL (empty object, graph without
+  `nodes`/`edges`, or neither `graph` nor `components`) instead of saving an
+  unusable agent.
+- Search-app update/create failures now use RAGFlow's HTTP 200 envelope
+  (`Cannot find search <id>`, code 102) instead of a 404/400 text response.
 
 ## [0.130.3] - 2026-12-05
 

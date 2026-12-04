@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.5
+version               = 0.130.6
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = true
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.5: 缺失资源错误信封全面对齐——memory 102、chat get/delete 109、agent 102、connector 102（均 HTTP 200）；远程 Docling 请求补充 json 输出并支持 json-only 回退；含 v0.130.4 的 MCP/Agent/Memory/搜索应用 101/102 信封与 DSL 校验。
+changelog             = v0.130.6: SoMark 默认 SaaS 端点改为 somark.cn；数据集 chunk_method 白名单补齐 knowledge_graph/audio；任务停止非 stop 动作返回 200/101、缺失任务幂等返回 data:true；含 v0.130.5 的缺失资源 102/109 信封与远程 Docling json 回退。

@@ -33,7 +33,7 @@ pub fn canonical_chunk_method(method: &str) -> &str {
     }
 }
 
-pub const ALLOWED_CHUNK_METHODS: [&str; 13] = [
+pub const ALLOWED_CHUNK_METHODS: [&str; 15] = [
     "naive",
     "book",
     "email",
@@ -47,6 +47,9 @@ pub const ALLOWED_CHUNK_METHODS: [&str; 13] = [
     "table",
     "tag",
     "resume",
+    // Upstream `api/utils/validation_utils.py` accepts these two as well.
+    "knowledge_graph",
+    "audio",
 ];
 
 /// The upstream `ParserConfig` model defaults, keyed exactly as the API emits

@@ -5563,9 +5563,12 @@ pub async fn cancel_task(
         .into_iter()
         .find(|task| task.id == task_id);
     let Some(task) = task else {
+        // Upstream `_cancel_task` sets the cancel flag and then returns
+        // `get_json_result(data=True)` even when the task row is gone: stopping
+        // an already-finished/missing task is idempotent, not a 404.
         return (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "code": 404, "message": "Task not found" })),
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "code": 0, "message": "Task stopped", "data": true })),
         )
             .into_response();
     };
@@ -5618,10 +5621,12 @@ pub async fn patch_task(
     Json(request): Json<TaskActionRequest>,
 ) -> axum::response::Response {
     if request.action != "stop" {
+        // Upstream `patch_task` answers `code=RetCode.ARGUMENT_ERROR` (101) on
+        // HTTP 200 for an unsupported action.
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            axum::http::StatusCode::OK,
             Json(serde_json::json!({
-                "code": 400,
+                "code": 101,
                 "message": format!(
                     "Invalid action '{}'. Only 'stop' is supported.",
                     request.action

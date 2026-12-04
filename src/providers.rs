@@ -513,7 +513,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "SoMark",
         name: "SoMark",
-        base_url: "https://somark.tech/api/v1",
+        base_url: "https://somark.cn/api/v1",
         api_key_env: "SOMARK_API_KEY",
         dialect: ProviderDialect::OpenAiCompatible,
         domestic: true,

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-const SOMARK_SAAS_BASE_URL: &str = "https://somark.tech/api/v1";
+const SOMARK_SAAS_BASE_URL: &str = "https://somark.cn/api/v1";
 const SOMARK_QPS_LIMIT_CODE: i64 = 1124;
 const SOMARK_INVALID_API_KEY_CODE: i64 = 1107;
 
