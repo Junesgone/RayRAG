@@ -283,6 +283,7 @@ stop_rayrag() {
   if ! rayrag_running; then
     rm -f "$FPK_PIDFILE"
     pkill -f "$FPK_RUNTIME/rayrag serve" 2>/dev/null || true
+    pkill -f "$FPK_RUNTIME/rayrag-json serve" 2>/dev/null || true
     return 0
   fi
   local pid i
@@ -297,6 +298,7 @@ stop_rayrag() {
     kill -KILL "$pid" 2>/dev/null || true
   fi
   pkill -f "$FPK_RUNTIME/rayrag serve" 2>/dev/null || true
+  pkill -f "$FPK_RUNTIME/rayrag-json serve" 2>/dev/null || true
   rm -f "$FPK_PIDFILE"
   return 0
 }
