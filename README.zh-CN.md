@@ -347,6 +347,11 @@ Rust 服务、PostgreSQL 18.7、zvec 和全部运行库，安装后桌面会出�
 需要自行打包时执行 \`./fpk/build-fpk.sh\`（详见 [\`fpk/README.md\`](fpk/README.md)），
 便携版 PostgreSQL 默认从阿里云 Maven 镜像下载，国内网络可直接使用。
 
+**CPU 兼容性**：x86_64 安装包同时包含 `rayrag-json` 后备二进制。没有 AVX2 的 CPU
+（例如 Intel Celeron N5105/N5095/N6005）会自动改用便携 JSON 向量索引启动，
+不会去加载需要 AVX2 的 zvec prebuilt，从而避免启动阶段 SIGILL。支持 AVX2 的机器
+仍默认使用 zvec；JSON 后备的检索速度会慢一些，但应用可以正常使用。
+
 ---
 
 ## 8. 这个项目有什么

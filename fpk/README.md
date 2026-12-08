@@ -40,6 +40,14 @@ New database clusters use SCRAM password authentication for local and TCP connec
 > and the aarch64 package on ARM devices. The package bundles
 > PostgreSQL 18.7, zvec and all runtime libraries it needs; it does not install a
 > system database and does not require Docker.
+>
+> **CPU compatibility:** the x86_64 package contains two server binaries. The
+> default `rayrag` binary uses the bundled zvec prebuilt (requires AVX2); the
+> `rayrag-json` fallback is used automatically on CPUs without AVX2, such as
+> Intel Celeron N5105/N5095/N6005 (Tremont). The fallback keeps all knowledge
+> base and document features and uses RayRAG's portable JSON vector index, so
+> retrieval is slower than zvec. It is not a substitute for a native baseline
+> zvec build, but it lets the app start on these NAS models.
 
 ## Where the data lives
 
@@ -80,7 +88,9 @@ chmod +x fnpack && sudo mv fnpack /usr/local/bin/fnpack
 cargo build --release --locked --features postgres-backend,zvec-backend
 
 # 3) build the package; the script downloads the portable PostgreSQL 18.7
-#    binaries from the Aliyun Maven mirror and bundles zvec automatically
+#    binaries from the Aliyun Maven mirror and bundles zvec automatically.
+#    On x86_64 it also builds a no-zvec rayrag-json fallback so non-AVX CPUs
+#    can start; set RAYRAG_FPK_BUILD_JSON=0 to skip that extra build.
 ./fpk/build-fpk.sh
 # -> dist/rayrag_<version>_x86_64.fpk
 
