@@ -14,6 +14,10 @@
 #   RAYRAG_ZVEC_LIB         libzvec_c_api.so path
 #                           (default: $HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so,
 #                           or .../0.8.1-aarch64/libzvec_c_api.so for arm)
+#   RAYRAG_FPK_BUILD_JSON   build the no-zvec JSON-index fallback for x86_64
+#                           (default: 1; set 0 to skip)
+#   RAYRAG_FPK_JSON_BINARY  prebuilt JSON-index binary
+#                           (default: target/release/rayrag-json)
 #   RAYRAG_FPK_PG_ARCHIVE   pre-downloaded portable PostgreSQL archive (.txz)
 #   RAYRAG_FPK_PG_URL       portable PostgreSQL archive URL
 #   RAYRAG_FPK_PG_VERSION   portable PostgreSQL version (default: 18.7.0)
@@ -59,6 +63,8 @@ case "$ARCH_RAW" in
         ;;
 esac
 ZVEC_LIB="${RAYRAG_ZVEC_LIB:-$ZVEC_DEFAULT}"
+JSON_BINARY="${RAYRAG_FPK_JSON_BINARY:-$ROOT/target/release/rayrag-json}"
+BUILD_JSON="${RAYRAG_FPK_BUILD_JSON:-1}"
 PG_VERSION="${RAYRAG_FPK_PG_VERSION:-18.7.0}"
 PG_URL="${RAYRAG_FPK_PG_URL:-https://maven.aliyun.com/repository/public/io/zonky/test/postgres/embedded-postgres-binaries-$PG_FLAVOR/$PG_VERSION/embedded-postgres-binaries-$PG_FLAVOR-$PG_VERSION.jar}"
 PG_ARCHIVE="${RAYRAG_FPK_PG_ARCHIVE:-$CACHE_DIR/$PG_TXZ}"
@@ -106,6 +112,17 @@ echo "== RayRAG fnOS package $VERSION"
 if [ "$SKIP_BUILD" != "--skip-build" ]; then
   echo "== cargo build --release"
   cargo build --release --locked --features postgres-backend,zvec-backend
+  if [ "$FPK_ARCH" = "x86_64" ] && [ "$BUILD_JSON" != "0" ]; then
+    # Keep the zvec binary out of cargo's output path while the no-zvec build
+    # runs, then package both.  This lets the FPK start on Tremont/N5105 CPUs
+    # that cannot load the published zvec prebuilt at all.
+    ZVEC_BINARY="${BINARY}.zvec"
+    cp -f "$BINARY" "$ZVEC_BINARY"
+    echo "== cargo build --release (JSON fallback, no zvec)"
+    cargo build --release --locked --no-default-features --features postgres-backend
+    cp -f "$ROOT/target/release/rayrag" "$JSON_BINARY"
+    BINARY="$ZVEC_BINARY"
+  fi
 fi
 if [ ! -x "$BINARY" ]; then
   echo "build-fpk: rayrag binary not found at $BINARY" >&2
@@ -150,6 +167,13 @@ sed -i "s/^platform              = .*/platform              = $FPK_PLATFORM/" "$
 cp -a "$BINARY" "$STAGE/app/runtime/rayrag"
 "$FPK_STRIP" --strip-unneeded "$STAGE/app/runtime/rayrag" 2>/dev/null || true
 chmod 755 "$STAGE/app/runtime/rayrag"
+if [ -x "$JSON_BINARY" ]; then
+  cp -a "$JSON_BINARY" "$STAGE/app/runtime/rayrag-json"
+  "$FPK_STRIP" --strip-unneeded "$STAGE/app/runtime/rayrag-json" 2>/dev/null || true
+  chmod 755 "$STAGE/app/runtime/rayrag-json"
+else
+  echo "build-fpk: note: no JSON fallback binary at $JSON_BINARY; non-AVX hosts will get a clear startup error" >&2
+fi
 cp -a web/static "$STAGE/app/runtime/static"
 cp -a "$ZVEC_LIB" "$STAGE/app/runtime/lib/libzvec_c_api.so"
 cp -a "$PG_DIR" "$STAGE/app/runtime/pgsql"

@@ -186,40 +186,90 @@ rayrag_ready() {
   (exec 3<>"/dev/tcp/127.0.0.1/$FPK_SERVICE_PORT") >/dev/null 2>&1
 }
 
+# zvec's published prebuilt is compiled for x86_64 with AVX2 (and some kernels
+# use AVX-512).  Tremont-class NAS CPUs (N5105/N5095/N6005) have neither, and
+# the dynamic loader raises SIGILL before the process can write a log line.  A
+# JSON-index build is shipped alongside the normal binary so those machines can
+# still start; zvec remains the default where the CPU supports it.
+cpu_has_avx2() {
+  [ -r /proc/cpuinfo ] || return 0
+  grep -qw 'avx2' /proc/cpuinfo
+}
+
+rayrag_zvec_compatible() {
+  case "$(uname -m)" in
+    x86_64|amd64) cpu_has_avx2 ;;
+    *) return 0 ;;
+  esac
+}
+
+select_rayrag_runtime() {
+  RAYRAG_BACKEND=zvec
+  RAYRAG_BIN="$FPK_RUNTIME/rayrag"
+  RAYRAG_CPU_REASON=''
+  if [ "${RAYRAG_FPK_FORCE_JSON:-0}" = "1" ]; then
+    RAYRAG_CPU_REASON='RAYRAG_FPK_FORCE_JSON=1; using the JSON index fallback'
+  elif ! rayrag_zvec_compatible; then
+    RAYRAG_CPU_REASON='CPU lacks AVX2; using the JSON index fallback'
+  fi
+  if [ -n "$RAYRAG_CPU_REASON" ]; then
+    if [ -x "$FPK_RUNTIME/rayrag-json" ]; then
+      RAYRAG_BACKEND=json
+      RAYRAG_BIN="$FPK_RUNTIME/rayrag-json"
+      log_msg "$RAYRAG_CPU_REASON"
+    else
+      RAYRAG_CPU_REASON="$RAYRAG_CPU_REASON, but rayrag-json is not installed"
+      fail_msg "$RAYRAG_CPU_REASON"
+      return 1
+    fi
+  fi
+  [ -x "$RAYRAG_BIN" ] || {
+    fail_msg "RayRAG binary missing at $RAYRAG_BIN"
+    return 1
+  }
+  return 0
+}
+
 start_rayrag() {
   if rayrag_running; then return 0; fi
   sync_static || return 1
-  if [ ! -x "$FPK_RUNTIME/rayrag" ]; then
-    fail_msg "RayRAG binary missing at $FPK_RUNTIME/rayrag"
-    return 1
-  fi
-  log_msg "Starting RayRAG on port $FPK_SERVICE_PORT"
+  select_rayrag_runtime || return 1
+  log_msg "Starting RayRAG on port $FPK_SERVICE_PORT (vector backend: $RAYRAG_BACKEND)"
   cd "$FPK_DATA" || return 1
   fix_ownership
   if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
     runuser -u "$FPK_APP_USER" -- env \
       RAYRAG_ENV_FILE="$FPK_ENV" \
       RAYRAG_STATIC_DIR="$FPK_DATA/static" \
-      RAYRAG_VECTOR_BACKEND=zvec \
-      "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+      RAYRAG_VECTOR_BACKEND="$RAYRAG_BACKEND" \
+      "$RAYRAG_BIN" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
   else
     env \
       RAYRAG_ENV_FILE="$FPK_ENV" \
       RAYRAG_STATIC_DIR="$FPK_DATA/static" \
-      RAYRAG_VECTOR_BACKEND=zvec \
-      "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+      RAYRAG_VECTOR_BACKEND="$RAYRAG_BACKEND" \
+      "$RAYRAG_BIN" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
   fi
-  echo $! >"$FPK_PIDFILE"
+  local pid=$!
+  echo "$pid" >"$FPK_PIDFILE"
   local i=0
   while [ $i -lt 90 ]; do
     if ! rayrag_running; then
-      fail_msg "RayRAG exited during startup (see $FPK_VAR/rayrag.log)"
+      local status=0
+      wait "$pid" 2>/dev/null || status=$?
+      local reason=''
+      case "$status" in
+        132) reason=' (SIGILL 132: unsupported CPU instruction; check zvec/CPU compatibility)' ;;
+        134) reason=' (SIGABRT)' ;;
+        139) reason=' (SIGSEGV)' ;;
+      esac
+      fail_msg "RayRAG exited during startup with status $status$reason (see $FPK_VAR/rayrag.log)"
       tail -n 20 "$FPK_VAR/rayrag.log" >>"$FPK_LOG" 2>/dev/null || true
       rm -f "$FPK_PIDFILE"
       return 1
     fi
     if rayrag_ready; then
-      log_msg "RayRAG is ready on port $FPK_SERVICE_PORT"
+      log_msg "RayRAG is ready on port $FPK_SERVICE_PORT (vector backend: $RAYRAG_BACKEND)"
       return 0
     fi
     sleep 1
