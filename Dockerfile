@@ -11,7 +11,7 @@
 # the image build links the prebuilt native library from a release mirror and
 # never clones the upstream repository/submodules.
 
-ARG RUST_IMAGE=rust:1.100.0-bookworm
+ARG RUST_IMAGE=rust:1.100.1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${RUST_IMAGE} AS builder
 
@@ -30,7 +30,7 @@ COPY vendor ./vendor
 # zvec is RayRAG's vector backend, so the image builds with it by default;
 # pass --build-arg RAYRAG_FEATURES=postgres-backend for a JSON-index-only image.
 ARG RAYRAG_FEATURES=postgres-backend,zvec-backend
-ARG ZVEC_RUST_VERSION=0.8.1
+ARG ZVEC_RUST_VERSION=0.9.0
 ARG ZVEC_RELEASE_BASE=https://xget.xi-xu.me/gh/zvec-ai/zvec-rust/releases/download
 ARG ZVEC_RELEASE_FALLBACK_BASE=https://github.com/zvec-ai/zvec-rust/releases/download
 # Bounded zvec download: a stalled mirror used to hang the build forever
@@ -82,7 +82,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       rm /tmp/zvec.tar.gz; \
       test -f /opt/zvec/lib/libzvec_c_api.so; \
     fi; \
-    ZVEC_LIB_DIR=/opt/zvec/lib LIBRARY_PATH=/opt/zvec/lib \
+    ZVEC_LIB_DIR=/opt/zvec/lib LIBRARY_PATH=/opt/zvec/lib ZVEC_STRICT_LIB=1 \
       cargo build --release --features "${RAYRAG_FEATURES}"; \
     install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-built
 

@@ -1,7 +1,8 @@
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// GitHub repository for downloading prebuilt libraries.
 const PREBUILT_REPO: &str = "zvec-ai/zvec-rust";
@@ -11,6 +12,7 @@ fn main() {
         "ZVEC_LIB_DIR",
         "ZVEC_INCLUDE_DIR",
         "ZVEC_AUTO_BUILD",
+        "ZVEC_STRICT_LIB",
         "ZVEC_REPO_URL",
         "ZVEC_PREBUILT_URL",
         "DOCS_RS",
@@ -49,6 +51,15 @@ fn main() {
         &auto_build_dir,
     );
     if lib_dir.is_none() {
+        // A strict build accepts no substitute, so the explicit configuration
+        // was the only thing that could have resolved: report what is missing
+        // instead of letting the acquisition settings decide the outcome.
+        if strict_lib_dir_required() {
+            panic!(
+                "{}",
+                strict_lib_failure_message(env::var_os("ZVEC_LIB_DIR").map(PathBuf::from))
+            );
+        }
         // Only fail the build when the script was allowed to acquire the
         // library itself and every method failed. With acquisition disabled the
         // caller is expected to supply the library (for example a system
@@ -106,17 +117,30 @@ fn resolve_lib_dir(
     prebuilt_cache_dir: &Path,
     auto_build_dir: &Path,
 ) -> Option<PathBuf> {
+    let strict = strict_lib_dir_required();
+
     // 1. Environment variable (highest priority — for advanced users)
     if let Some(custom) = env::var_os("ZVEC_LIB_DIR") {
         let path = PathBuf::from(&custom);
         if has_zvec_lib(&path) {
             return Some(path);
         }
-        println!(
-            "cargo:warning=ZVEC_LIB_DIR={} does not contain the required native library; \
-             continuing library resolution.",
-            path.display()
-        );
+        if !strict {
+            println!(
+                "cargo:warning=ZVEC_LIB_DIR={} does not contain the required native library; \
+                 continuing library resolution.",
+                path.display()
+            );
+        }
+    }
+
+    // Everything below substitutes another copy of the native library for the
+    // configured one: a sibling checkout, the submodule, the vendor directory,
+    // a cached or downloaded prebuilt SDK, or a source build. A strict build
+    // forbids exactly that, so it stops here and leaves the reporting to the
+    // caller, which knows whether the configuration was explicit.
+    if strict {
+        return None;
     }
 
     // 2. Sibling zvec checkout
@@ -165,6 +189,41 @@ fn acquisition_enabled() -> bool {
     cfg!(feature = "bundled") && env::var("ZVEC_AUTO_BUILD").unwrap_or_default() != "0"
 }
 
+/// Whether the build script must use the explicitly configured native library
+/// and nothing else.
+///
+/// Opt in with `ZVEC_STRICT_LIB=1` (`true` is accepted as well). Every other
+/// value, including an empty one, leaves the resolution order unchanged, so the
+/// mode cannot be enabled by accident.
+fn strict_lib_dir_required() -> bool {
+    let value = env::var("ZVEC_STRICT_LIB").unwrap_or_default();
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+/// Explains why a strict build could not resolve the configured native
+/// library.
+fn strict_lib_failure_message(configured: Option<PathBuf>) -> String {
+    let target = env::var("TARGET").unwrap_or_default();
+    let expected = describe_expected_lib_file_names();
+    let no_fallback = "A strict build never falls back to a sibling zvec/ checkout, the \
+                       submodule, the vendor directory, a cached or downloaded prebuilt SDK, or \
+                       a source build.";
+    match configured {
+        Some(dir) => format!(
+            "ZVEC_STRICT_LIB is set, but ZVEC_LIB_DIR={} does not contain the native library for \
+             {target}: expected {expected}. {no_fallback} Point ZVEC_LIB_DIR at a directory that \
+             contains {expected}, or unset ZVEC_STRICT_LIB to use the normal resolution order.",
+            dir.display()
+        ),
+        None => format!(
+            "ZVEC_STRICT_LIB is set, but ZVEC_LIB_DIR is not set. The native library for {target} \
+             must be configured explicitly, in a directory that contains {expected}. \
+             {no_fallback} Set ZVEC_LIB_DIR, or unset ZVEC_STRICT_LIB to use the normal \
+             resolution order."
+        ),
+    }
+}
+
 fn resolve_include_dir(
     sibling_zvec: &Option<PathBuf>,
     submodule_zvec: &Path,
@@ -201,25 +260,41 @@ fn resolve_include_dir(
     None
 }
 
-fn has_zvec_lib(dir: &Path) -> bool {
+/// Names of the native library files the linker can use for the current
+/// target.
+fn expected_lib_file_names() -> &'static [&'static str] {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match target_os.as_str() {
-        "macos" | "ios" => dir.join("libzvec_c_api.dylib").is_file(),
+        "macos" | "ios" => &["libzvec_c_api.dylib"],
         "windows" => {
             // MSVC dynamic linking requires the .lib import library; the .dll
             // alone is not enough for the linker. The GNU/MinGW toolchain can
             // link directly against the .dll (or a .dll.a import lib).
             let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
             if target_env == "msvc" {
-                dir.join("zvec_c_api.lib").is_file()
+                &["zvec_c_api.lib"]
             } else {
-                dir.join("libzvec_c_api.dll.a").is_file()
-                    || dir.join("zvec_c_api.lib").is_file()
-                    || dir.join("zvec_c_api.dll").is_file()
+                &["libzvec_c_api.dll.a", "zvec_c_api.lib", "zvec_c_api.dll"]
             }
         }
-        _ => dir.join("libzvec_c_api.so").is_file(),
+        _ => &["libzvec_c_api.so"],
     }
+}
+
+/// The expected library names as a phrase the linker's rule matches: one name
+/// where the platform accepts one artifact, and "one of a, b, c" where it
+/// accepts several, so the message cannot read as if all of them are required.
+fn describe_expected_lib_file_names() -> String {
+    match expected_lib_file_names() {
+        [only] => (*only).to_owned(),
+        several => format!("one of {}", several.join(", ")),
+    }
+}
+
+fn has_zvec_lib(dir: &Path) -> bool {
+    expected_lib_file_names()
+        .iter()
+        .any(|name| dir.join(name).is_file())
 }
 
 fn auto_build_zvec(build_dir: &Path) -> Option<PathBuf> {
@@ -560,10 +635,20 @@ fn try_download_powershell(url: &str, dest: &Path) -> bool {
         url.replace('\'', "''"),
         dest.to_string_lossy().replace('\'', "''")
     );
-    command_succeeded(
-        Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]),
-        "PowerShell download",
-    )
+    run_powershell(&script, "PowerShell download")
+}
+
+/// Runs `script` with PowerShell 7 (`pwsh`). Windows PowerShell 5.1 is used
+/// only when `pwsh` is not installed: some Windows hosts ship just one of the
+/// two, for example Nano Server images have no Windows PowerShell.
+fn run_powershell(script: &str, action: &str) -> bool {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    match Command::new("pwsh").args(args).output() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            command_succeeded(Command::new("powershell").args(args), action)
+        }
+        output => output_succeeded(output, action),
+    }
 }
 
 fn extract_tarball(tar_path: &Path, dest_dir: &Path) -> bool {
@@ -579,7 +664,7 @@ fn extract_tarball(tar_path: &Path, dest_dir: &Path) -> bool {
         return true;
     }
 
-    // Fallback: try powershell on Windows, propagating tar's exit code.
+    // Fallback: try PowerShell on Windows, propagating tar's exit code.
     if cfg!(windows) {
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
@@ -587,16 +672,17 @@ fn extract_tarball(tar_path: &Path, dest_dir: &Path) -> bool {
             tar_path.to_string_lossy().replace('\'', "''"),
             dest_dir.to_string_lossy().replace('\'', "''")
         );
-        return command_succeeded(
-            Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]),
-            "PowerShell tar extraction",
-        );
+        return run_powershell(&script, "PowerShell tar extraction");
     }
     false
 }
 
 fn command_succeeded(command: &mut Command, action: &str) -> bool {
-    match command.output() {
+    output_succeeded(command.output(), action)
+}
+
+fn output_succeeded(output: io::Result<Output>, action: &str) -> bool {
+    match output {
         Ok(output) if output.status.success() => true,
         Ok(output) => {
             println!("cargo:warning={action} failed: {}", output.status);

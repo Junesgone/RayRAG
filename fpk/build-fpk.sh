@@ -12,8 +12,8 @@
 #   RAYRAG_FPK_BINARY       prebuilt rayrag binary (default: target/release/rayrag,
 #                           or target/aarch64-unknown-linux-gnu/release/rayrag for arm)
 #   RAYRAG_ZVEC_LIB         libzvec_c_api.so path
-#                           (default: $HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so,
-#                           or .../0.8.1-aarch64/libzvec_c_api.so for arm)
+#                           (default: $HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so,
+#                           or .../0.9.0-aarch64/libzvec_c_api.so for arm)
 #   RAYRAG_FPK_PG_ARCHIVE   pre-downloaded portable PostgreSQL archive (.txz)
 #   RAYRAG_FPK_PG_URL       portable PostgreSQL archive URL
 #   RAYRAG_FPK_PG_VERSION   portable PostgreSQL version (default: 18.7.0)
@@ -39,7 +39,7 @@ case "$ARCH_RAW" in
         PG_TXZ=postgres-linux-x86_64.txz
         FPK_STRIP=strip
         BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/release/rayrag}"
-        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.8.1/libzvec_c_api.so"
+        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so"
         PG_DIR="$CACHE_DIR/pgsql"
         ;;
     aarch64|arm64|arm)
@@ -50,7 +50,7 @@ case "$ARCH_RAW" in
         PG_TXZ=postgres-linux-arm_64.txz
         FPK_STRIP=aarch64-linux-gnu-strip
         BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/$FPK_TRIPLE/release/rayrag}"
-        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.8.1-aarch64/libzvec_c_api.so"
+        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.9.0-aarch64/libzvec_c_api.so"
         PG_DIR="$CACHE_DIR/pgsql-$FPK_ARCH"
         ;;
     *)

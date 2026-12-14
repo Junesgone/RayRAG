@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.8"
+version = "0.130.9"
 edition = "2024"
 rust-version = "1.100"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"
@@ -30,11 +30,11 @@ weezl = "0.2.1"         # Bounded, fallible PDF LZW decoding
 # build never downloads or links a native library. Set ZVEC_LIB_DIR when
 # building with --features zvec-backend.
 #
-# v0.8.1 is tracked by its release tag; it is the current upstream release and
-# carries the safer read-modify-write contract documented in the crate. The
+# v0.9.0 is tracked by its release tag; it is the current upstream release
+# (FP16 dense fields/queries and the strict native-library switch). The
 # vendored copy under vendor/zvec-rust, Cargo.lock and Dockerfile ARG
 # ZVEC_RUST_VERSION keep the same version so the Docker [patch] actually applies.
-zvec-rust = { git = "https://github.com/zvec-ai/zvec-rust", tag = "v0.8.1", optional = true }
+zvec-rust = { git = "https://github.com/zvec-ai/zvec-rust", tag = "v0.9.0", optional = true }
 
 # Embedded Rust port of Docling (docling.rs). The pure-Rust converter handles
 # DOCX/XLSX/PPTX/HTML/Markdown/email and the PDF text layer without Python or

@@ -409,7 +409,7 @@ source "$HOME/.cargo/env"
 
 # 2) build (PostgreSQL metadata + the native zvec vector backend — both default)
 #    ZVEC_LIB_DIR points at the folder holding libzvec_c_api.so and TARGET
-export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.8.1"   # any version present under ~/.local/lib/zvec
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # any version present under ~/.local/lib/zvec
 cargo build --release --locked
 
 # 3) configure

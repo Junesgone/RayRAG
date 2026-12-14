@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.9] - 2026-12-14
+
+Dependency refresh: zvec-ai/zvec-rust v0.8.1 to v0.9.0, Docker builder Rust 1.100.0 to 1.100.1, and strict native-library enforcement.
+
+### zvec 0.9.0 and build toolchain
+
+- Track zvec-ai/zvec-rust v0.9.0 (upstream renamed it with FP16 dense
+  fields/queries and the `ZVEC_STRICT_LIB` switch); Cargo.lock now resolves
+  zvec-rust/zvec-rust-sys 0.9.0 (57656416). The vendored crates under
+  `vendor/zvec-rust` were refreshed to the same tag, adding the
+  `zvec-build`/`zvec-rpath-smoke` workspace crates.
+- The Docker builder now uses `rust:1.100.1-bookworm` (the mirror carries it)
+  instead of 1.100.0.
+- Docker builds set `ZVEC_STRICT_LIB=1`, so a missing prebuilt `libzvec_c_api.so`
+  fails the build instead of silently downloading another copy.
+- Verified with 2,611 unit tests and a zvec runtime ingest/search smoke test.
+
 ## [0.130.8] - 2026-12-14
 
 Data-source sync memory and robustness: recursive WebDAV sync now streams one
