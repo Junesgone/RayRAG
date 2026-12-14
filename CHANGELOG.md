@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.19] - 2026-12-15
+
+Voyage AI embedding `input_type`, full `/chat/completions` base URLs and coverage-note corrections.
+
+### Chat completions base URL
+
+- A chat base URL already ending in `/chat/completions` is now used as-is
+  instead of appending `/chat/completions` a second time (matching the existing
+  Anthropic `/messages` and Responses `/responses` endpoint rules). Vision
+  requests share this endpoint builder.
+
+### Voyage AI embedding
+
+### Voyage AI embedding
+
+- Embedding requests to `voyageai.com` hosts now include
+  `input_type: "document"` on `/v1/embeddings`, matching upstream
+  `VoyageEmbed`'s ingestion calls; other providers' request bodies are
+  unchanged.
+- Added a serialization test; full library suite 2,650 passed.
+- Coverage notes: SoMark SaaS default endpoint alignment is recorded as done
+  (`https://somark.cn/api/v1` fallback).
+
 ## [0.130.18] - 2026-12-15
 
 OCR-first image enrichment matching upstream `rag/app/picture.py`.

@@ -437,8 +437,18 @@ pub(crate) fn anthropic_endpoint(api_base: &str) -> String {
 /// OpenAI-compatible chat completions URL; an MWS project root routes through
 /// the provider's `/openai/v1` gateway (upstream `MWS` chat model).
 pub(crate) fn chat_completions_url(api_base: &str) -> String {
-    crate::mws::mws_endpoint_if_project(api_base, "openai/v1/chat/completions")
-        .unwrap_or_else(|| format!("{}/chat/completions", api_base.trim_end_matches('/')))
+    if let Some(endpoint) =
+        crate::mws::mws_endpoint_if_project(api_base, "openai/v1/chat/completions")
+    {
+        return endpoint;
+    }
+    let base = api_base.trim_end_matches('/');
+    // A full `/chat/completions` endpoint is accepted as-is (same rule as the
+    // Anthropic and Responses base URLs).
+    if base.ends_with("/chat/completions") {
+        return base.to_string();
+    }
+    format!("{base}/chat/completions")
 }
 
 /// MWS calls require their bearer token; reject an empty one before the request

@@ -27,6 +27,8 @@ pub struct OpenAIEmbedder {
 struct EmbedRequest {
     model: String,
     input: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_type: Option<&'static str>,
 }
 
 impl OpenAIEmbedder {
@@ -389,6 +391,11 @@ fn parse_cohere_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> 
     Ok(ordered)
 }
 
+/// Voyage AI hosts expect `input_type` on `/v1/embeddings`.
+fn is_voyage_embed_base(api_base: &str) -> bool {
+    api_base.to_ascii_lowercase().contains("voyageai.com")
+}
+
 /// Append `/embeddings` unless the configured base URL already points at the
 /// embeddings endpoint (upstream provider bases often include it).
 fn embeddings_endpoint(api_base: &str) -> String {
@@ -565,6 +572,9 @@ impl Embedder for OpenAIEmbedder {
         let req = EmbedRequest {
             model: self.model.clone(),
             input: texts.iter().map(|t| t.to_string()).collect(),
+            // Voyage AI expects an `input_type`; upstream `VoyageEmbed` sends
+            // `document` for ingestion batches.
+            input_type: is_voyage_embed_base(&self.api_base).then_some("document"),
         };
 
         let resp = self
