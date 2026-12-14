@@ -2,6 +2,34 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.16] - 2026-12-15
+
+Bedrock `iam_role` rerank authentication through STS AssumeRole and Cohere native embeddings.
+
+### Cohere embedding
+
+- Embedders on a `cohere.com` host (or an explicit `/v2/embed` endpoint) now call
+  Cohere's native `/v2/embed` API in batches of 16 with
+  `texts` / `input_type: search_document` / `embedding_types: ["float"]` /
+  `truncate: END`, matching upstream `CoHereEmbed`.
+- `embeddings.float` is validated for count, vector shape and consistent
+  dimensions with the standard embedding guidance.
+- Added endpoint/shape tests; full library suite 2,645 passed.
+
+### Bedrock `iam_role`
+### Bedrock `iam_role`
+
+- A Bedrock rerank key with `auth_mode: "iam_role"` now exchanges ambient AWS
+  credentials for temporary role credentials via STS `AssumeRole`
+  (`https://sts.<region>.amazonaws.com/`, `RoleSessionName=BedrockSession`,
+  SigV4-signed form POST), parses `AccessKeyId` / `SecretAccessKey` /
+  `SessionToken` from the XML response and signs the rerank calls with the
+  session token.
+- A missing `aws_role_arn` answers `Bedrock aws_role_arn must be provided in the
+  key`; STS `<Error><Message>` bodies are surfaced in the error text.
+- Added STS response parsing/percent-encoding tests and key validation; full
+  library suite 2,644 passed.
+
 ## [0.130.15] - 2026-12-15
 
 DashScope/Tongyi native rerank, Voyage `top_k` rerank and MinerU section parity.

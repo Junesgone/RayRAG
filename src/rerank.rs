@@ -337,12 +337,19 @@ impl RemoteReranker {
             return format!("{origin}/api/v1/services/rerank/text-rerank/text-rerank");
         }
         if self.protocol() == RerankProtocol::Bedrock {
-            return match bedrock_rerank_credentials(self.api_key.as_deref()) {
-                Ok(credentials) => format!(
-                    "https://bedrock-agent-runtime.{}.amazonaws.com/rerank",
-                    credentials.region
-                ),
-                Err(_) => String::new(),
+            let region = bedrock_rerank_key(self.api_key.as_deref()).and_then(|object| {
+                object
+                    .get("bedrock_region")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
+            return match region {
+                Some(region) => {
+                    format!("https://bedrock-agent-runtime.{region}.amazonaws.com/rerank")
+                }
+                None => String::new(),
             };
         }
         if self.base_url.ends_with("/rerank") {
@@ -392,7 +399,18 @@ impl RemoteReranker {
         documents: &[String],
         top_k: usize,
     ) -> Result<Vec<(usize, f32)>> {
-        let credentials = bedrock_rerank_credentials(self.api_key.as_deref())?;
+        let fields = bedrock_key_fields(self.api_key.as_deref())?;
+        let credentials = match fields.mode.as_str() {
+            "access_key_secret" => BedrockCredentials {
+                region: fields.region.clone(),
+                access_key: fields.access_key.clone().unwrap_or_default(),
+                secret_key: fields.secret_key.clone().unwrap_or_default(),
+                session_token: None,
+            },
+            "assume_role" => bedrock_env_credentials(&fields.region, "assume_role")?,
+            "iam_role" => assume_bedrock_role(&fields).await?,
+            other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
+        };
         let model = self
             .model
             .as_deref()
@@ -451,6 +469,7 @@ impl RemoteReranker {
                     &credentials,
                     &payload,
                     now,
+                    "application/json",
                 )?;
                 let mut request = client.post(&url);
                 for (name, value) in &headers {
@@ -655,7 +674,17 @@ fn bedrock_rerank_key(api_key: Option<&str>) -> Option<serde_json::Map<String, s
     .then_some(object)
 }
 
-fn bedrock_rerank_credentials(api_key: Option<&str>) -> Result<BedrockCredentials> {
+/// Key-protocol fields for Bedrock rerank (`auth_mode`/`bedrock_region`/keys).
+#[derive(Debug, Clone)]
+struct BedrockKeyFields {
+    mode: String,
+    region: String,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    role_arn: Option<String>,
+}
+
+fn bedrock_key_fields(api_key: Option<&str>) -> Result<BedrockKeyFields> {
     let object = bedrock_rerank_key(api_key)
         .ok_or_else(|| anyhow::anyhow!("Bedrock auth_mode must be provided in the key"))?;
     let field = |name: &str| -> Option<String> {
@@ -679,48 +708,131 @@ fn bedrock_rerank_credentials(api_key: Option<&str>) -> Result<BedrockCredential
                 .ok_or_else(|| anyhow::anyhow!("Bedrock access key must be provided in the key"))?;
             let secret_key = field("bedrock_sk")
                 .ok_or_else(|| anyhow::anyhow!("Bedrock secret key must be provided in the key"))?;
-            Ok(BedrockCredentials {
+            Ok(BedrockKeyFields {
+                mode,
                 region,
-                access_key,
-                secret_key,
-                session_token: None,
+                access_key: Some(access_key),
+                secret_key: Some(secret_key),
+                role_arn: None,
             })
         }
-        "assume_role" => {
-            let access_key = std::env::var("AWS_ACCESS_KEY_ID")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Bedrock assume_role requires AWS_ACCESS_KEY_ID in the environment"
-                    )
-                })?;
-            let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Bedrock assume_role requires AWS_SECRET_ACCESS_KEY in the environment"
-                    )
-                })?;
-            let session_token = std::env::var("AWS_SESSION_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty());
-            Ok(BedrockCredentials {
+        "iam_role" => {
+            let role_arn = field("aws_role_arn").ok_or_else(|| {
+                anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key")
+            })?;
+            Ok(BedrockKeyFields {
+                mode,
                 region,
-                access_key,
-                secret_key,
-                session_token,
+                access_key: None,
+                secret_key: None,
+                role_arn: Some(role_arn),
             })
         }
-        "iam_role" => anyhow::bail!(
-            "Bedrock iam_role authentication requires STS AssumeRole, which is not supported for rerank yet; use access_key_secret or assume_role"
-        ),
+        "assume_role" => Ok(BedrockKeyFields {
+            mode,
+            region,
+            access_key: None,
+            secret_key: None,
+            role_arn: None,
+        }),
         "bedrock_api_key" => {
             anyhow::bail!("Bedrock API key authentication is not supported for rerank")
         }
         other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
     }
+}
+
+fn bedrock_env_credentials(region: &str, mode: &str) -> Result<BedrockCredentials> {
+    let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Bedrock {mode} requires AWS_ACCESS_KEY_ID in the environment")
+        })?;
+    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Bedrock {mode} requires AWS_SECRET_ACCESS_KEY in the environment")
+        })?;
+    let session_token = std::env::var("AWS_SESSION_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    Ok(BedrockCredentials {
+        region: region.to_string(),
+        access_key,
+        secret_key,
+        session_token,
+    })
+}
+
+/// Exchange ambient AWS credentials for temporary role credentials through
+/// STS `AssumeRole` (upstream `BedrockRerank` mode `iam_role`).
+async fn assume_bedrock_role(fields: &BedrockKeyFields) -> Result<BedrockCredentials> {
+    let role_arn = fields
+        .role_arn
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key"))?;
+    let base = bedrock_env_credentials(&fields.region, "iam_role")?;
+    let body = format!(
+        "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName=BedrockSession",
+        percent_encode(role_arn)
+    );
+    let url = format!("https://sts.{}.amazonaws.com/", fields.region);
+    let client = crate::common::cmd_timeout::model_client_for(&url);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let headers = sigv4_headers(
+        "POST",
+        &url,
+        &fields.region,
+        "sts",
+        &base,
+        body.as_bytes(),
+        now,
+        "application/x-www-form-urlencoded",
+    )?;
+    let mut request = client.post(&url);
+    for (name, value) in &headers {
+        request = request.header(name, value);
+    }
+    let response = request.body(body).send().await.map_err(|error| {
+        anyhow::anyhow!(
+            "Bedrock STS AssumeRole request failed: {}. {RERANKER_GUIDANCE}",
+            error.without_url()
+        )
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(
+            "Bedrock STS AssumeRole error ({status}): {}. {RERANKER_GUIDANCE}",
+            sts_error_message(&text)
+        );
+    }
+    let access_key = xml_tag_value(&text, "AccessKeyId").ok_or_else(|| {
+        anyhow::anyhow!(
+            "Bedrock STS AssumeRole response is missing AccessKeyId. {RERANKER_GUIDANCE}"
+        )
+    })?;
+    let secret_key = xml_tag_value(&text, "SecretAccessKey").ok_or_else(|| {
+        anyhow::anyhow!(
+            "Bedrock STS AssumeRole response is missing SecretAccessKey. {RERANKER_GUIDANCE}"
+        )
+    })?;
+    let session_token = xml_tag_value(&text, "SessionToken").ok_or_else(|| {
+        anyhow::anyhow!(
+            "Bedrock STS AssumeRole response is missing SessionToken. {RERANKER_GUIDANCE}"
+        )
+    })?;
+    Ok(BedrockCredentials {
+        region: fields.region.clone(),
+        access_key,
+        secret_key,
+        session_token: Some(session_token),
+    })
 }
 
 /// botocore `validate_region_name`: `[a-z]{2}(-gov)?-[a-z]+-\d`.
@@ -750,6 +862,7 @@ fn sigv4_headers(
     credentials: &BedrockCredentials,
     body: &[u8],
     now_secs: u64,
+    content_type: &str,
 ) -> Result<Vec<(String, String)>> {
     let parsed = url::Url::parse(url)
         .map_err(|error| anyhow::anyhow!("invalid Bedrock rerank URL {url}: {error}"))?;
@@ -763,7 +876,7 @@ fn sigv4_headers(
     let amz_date = amz_date_utc(now_secs);
     let date = &amz_date[..8];
     let mut headers: Vec<(String, String)> = vec![
-        ("content-type".to_string(), "application/json".to_string()),
+        ("content-type".to_string(), content_type.to_string()),
         ("host".to_string(), host),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
@@ -808,6 +921,44 @@ fn sigv4_headers(
         ),
     ));
     Ok(headers)
+}
+
+/// Percent-encode a form value per RFC 3986 (unreserved characters pass through).
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Read one XML element's text (STS AssumeRole response).
+fn xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let raw = &xml[start..end];
+    let text = quick_xml::escape::unescape(raw).ok()?;
+    Some(text.into_owned())
+}
+
+/// STS errors answer XML (`<Error><Code>..</Code><Message>..</Message></Error>`);
+/// fall back to a bounded plain-text snippet when the body is not that shape.
+fn sts_error_message(body: &str) -> String {
+    if let Some(message) = xml_tag_value(body, "Message") {
+        return message;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "Unknown error".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {

@@ -30,6 +30,59 @@ struct EmbedRequest {
 }
 
 impl OpenAIEmbedder {
+    /// Cohere embedding (upstream `CoHereEmbed`): `/v2/embed` in batches of
+    /// 16 with `input_type: search_document`, `embedding_types: ["float"]`
+    /// and `truncate: END`.
+    async fn embed_cohere(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = cohere_endpoint(&self.api_base);
+        let batches = texts.len().div_ceil(16);
+        let mut ordered = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(16).enumerate() {
+            let request = CohereEmbedRequest {
+                model: self.model.clone(),
+                texts: batch.iter().map(|text| text.to_string()).collect(),
+                input_type: "search_document",
+                embedding_types: vec!["float"],
+                truncate: "END",
+            };
+            let response = self
+                .client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Cohere embedding request for batch {}/{batches} failed: {}. {GUIDANCE}",
+                        index + 1,
+                        error.without_url()
+                    )
+                })?;
+            if !response.status().is_success() {
+                anyhow::bail!(
+                    "Cohere embedding API returned HTTP {}. {GUIDANCE}",
+                    response.status()
+                );
+            }
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Cohere embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Cohere embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+                )
+            })?;
+            let vectors = parse_cohere_embeddings(&body, batch.len())
+                .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?;
+            ordered.extend(vectors);
+        }
+        Ok(ordered)
+    }
+
     pub fn new(api_base: &str, api_key: &str, model: &str) -> Self {
         Self {
             // Model calls get a short, explicit timeout instead of the process-wide
@@ -115,11 +168,72 @@ fn parse_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
     Ok(ordered)
 }
 
+/// Cohere's native `/v2/embed` endpoint returns
+/// `{"embeddings": {"float": [[f32, ...], ...]}}`.
+fn cohere_endpoint(api_base: &str) -> String {
+    if api_base.ends_with("/embed") {
+        return api_base.to_string();
+    }
+    let origin = match api_base.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}")
+        }
+        None => "https://api.cohere.com".to_string(),
+    };
+    format!("{origin}/v2/embed")
+}
+
+fn is_cohere_embed_base(api_base: &str) -> bool {
+    let lower = api_base.to_ascii_lowercase();
+    lower.contains("cohere.com") || lower.ends_with("/v2/embed")
+}
+
+fn parse_cohere_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let items = body
+        .pointer("/embeddings/float")
+        .and_then(Value::as_array)
+        .context("Cohere embedding response is missing embeddings.float")?;
+    if items.len() != count {
+        bail!(
+            "Cohere embedding API returned {} items for {count} texts",
+            items.len()
+        );
+    }
+    let mut dimension = None;
+    let mut ordered = Vec::with_capacity(count);
+    for (position, item) in items.iter().enumerate() {
+        let vector = flatten_embedding(item).with_context(|| {
+            format!("Cohere embedding item {position} has an invalid or empty vector")
+        })?;
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!(
+                "Cohere embedding API returned inconsistent vector dimensions at item {position}"
+            );
+        }
+        ordered.push(vector);
+    }
+    Ok(ordered)
+}
+
+#[derive(Serialize)]
+struct CohereEmbedRequest {
+    model: String,
+    texts: Vec<String>,
+    input_type: &'static str,
+    embedding_types: Vec<&'static str>,
+    truncate: &'static str,
+}
+
 #[async_trait::async_trait]
 impl Embedder for OpenAIEmbedder {
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
+        }
+        if is_cohere_embed_base(&self.api_base) {
+            return self.embed_cohere(texts).await;
         }
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
