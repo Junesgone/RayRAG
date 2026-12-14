@@ -2,6 +2,34 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.13] - 2026-12-15
+
+Anthropic Messages and OpenAI Responses vision support, and hybrid (dense + lexical)
+navigation search ranking.
+
+### Navigation search hybrid ranking
+
+- `GET /api/v1/datasets/{id}/navigation/search` now ranks nav rows with upstream
+  `search_dataset_nav`'s hybrid fusion: `0.5 * cosine(query, node vector) + 0.5 *
+  nav_text_score` when the tenant embedder is configured (dense similarity over the
+  stored `q_<dim>_vec` column selected alongside the nav fields), lexical only
+  otherwise. A row still needs positive lexical support to rank, matching upstream's
+  `rows_with_scores` filter, and embed failures fall back to lexical-only ranking.
+- Added a fusion-weight unit test; full library suite 2,632 passed.
+
+### Vision protocols
+
+- `VisionClient` now routes by endpoint protocol: Anthropic Messages (`/v1/messages`,
+  `x-api-key` + `anthropic-version`, `image` base64 or URL source blocks) and the
+  OpenAI Responses API (`/responses`, `input_image` data URLs, `output_text`
+  response parsing), alongside the OpenAI-compatible `image_url` path (which keeps
+  MWS project-root routing and token validation).
+- Image-to-text models configured with a Claude or Responses base URL now work for
+  PDF page OCR, picture descriptions and figure extraction instead of posting to a
+  non-existent `/chat/completions` endpoint.
+- Added Anthropic image-block, Anthropic mock-HTTP and Responses mock-HTTP tests; full
+  library suite 2,631 passed.
+
 ## [0.130.12] - 2026-12-15
 
 Native tool calling for Anthropic Messages and the OpenAI Responses API, MWS

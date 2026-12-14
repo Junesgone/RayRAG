@@ -107,19 +107,17 @@ impl VisionClient {
     }
 
     async fn describe_inner(&self, image: &str, prompt: Option<&str>) -> Result<VisionDescription> {
+        let system_prompt = prompt.unwrap_or(VISION_LLM_DESCRIBE_PROMPT);
+        if crate::llm::is_responses_endpoint(&self.config.api_base) {
+            return self.describe_responses(image, system_prompt).await;
+        }
+        if crate::llm::is_anthropic_endpoint(&self.config.api_base) {
+            return self.describe_anthropic(image, system_prompt).await;
+        }
         if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.config.api_key))?;
         }
-        let url = crate::mws::mws_endpoint_if_project(
-            &self.config.api_base,
-            "openai/v1/chat/completions",
-        )
-        .unwrap_or_else(|| {
-            format!(
-                "{}/chat/completions",
-                self.config.api_base.trim_end_matches('/')
-            )
-        });
+        let url = crate::llm::chat_completions_url(&self.config.api_base);
         let body = json!({
             "model": self.config.model,
             "messages": self.vision_messages(image, prompt),
@@ -180,6 +178,148 @@ impl VisionClient {
         Ok(VisionDescription {
             content,
             total_tokens,
+        })
+    }
+
+    /// Anthropic Messages image content block: a base64 source for `data:` URLs,
+    /// otherwise a URL source.
+    fn anthropic_image_block(image: &str) -> Value {
+        if let Some(rest) = image.strip_prefix("data:")
+            && let Some((meta, data)) = rest.split_once(',')
+            && let Some(media_type) = meta.strip_suffix(";base64")
+        {
+            return json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data}
+            });
+        }
+        json!({"type": "image", "source": {"type": "url", "url": image}})
+    }
+
+    /// Anthropic Messages vision call (`/v1/messages`, `x-api-key`,
+    /// `anthropic-version`, base64 image source block).
+    async fn describe_anthropic(&self, image: &str, prompt: &str) -> Result<VisionDescription> {
+        let url = crate::llm::anthropic_endpoint(&self.config.api_base);
+        let body = json!({
+            "model": self.config.model,
+            "max_tokens": 2048,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    Self::anthropic_image_block(image),
+                    {"type": "text", "text": prompt},
+                ]
+            }]
+        });
+        let mut request = self
+            .client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if !self.config.api_key.is_empty() {
+            request = request.header("x-api-key", &self.config.api_key);
+        }
+        let resp = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Vision request failed: {}. Check the image-to-text model's API base URL, connectivity and API key",
+                error.without_url()
+            )
+        })?;
+        let status = resp.status();
+        let json: Value = crate::common::cmd_timeout::read_json_limited(
+            resp,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Vision API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{error}. Check the image-to-text model's API base URL and Anthropic Messages response format"
+            )
+        })?;
+        if !status.is_success() {
+            let err_msg = json
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown error");
+            anyhow::bail!(
+                "Vision API error ({status}): {err_msg}. Check the image-to-text model's API base URL, API key and vision support"
+            );
+        }
+        Self::vision_description_from_completion(
+            status,
+            crate::llm::parse_anthropic_chat_completion(&json)?,
+        )
+    }
+
+    /// OpenAI Responses vision call (`/responses`, `input_image` with a data URL).
+    async fn describe_responses(&self, image: &str, prompt: &str) -> Result<VisionDescription> {
+        let url = crate::llm::responses_endpoint(&self.config.api_base);
+        let body = json!({
+            "model": self.config.model,
+            "max_output_tokens": 2048,
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {"type": "input_image", "image_url": image},
+                ]
+            }]
+        });
+        let mut request = self.client.post(&url).json(&body);
+        if !self.config.api_key.is_empty() {
+            request = request.bearer_auth(&self.config.api_key);
+        }
+        let resp = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Vision request failed: {}. Check the image-to-text model's API base URL, connectivity and API key",
+                error.without_url()
+            )
+        })?;
+        let status = resp.status();
+        let json: Value = crate::common::cmd_timeout::read_json_limited(
+            resp,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Vision API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{error}. Check the image-to-text model's API base URL and Responses API response format"
+            )
+        })?;
+        if !status.is_success() {
+            let err_msg = json
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| json.get("message").and_then(Value::as_str))
+                .unwrap_or("Unknown error");
+            anyhow::bail!(
+                "Vision API error ({status}): {err_msg}. Check the image-to-text model's API base URL, API key and vision support"
+            );
+        }
+        Self::vision_description_from_completion(
+            status,
+            crate::llm::parse_responses_chat_completion(&json)?,
+        )
+    }
+
+    fn vision_description_from_completion(
+        status: reqwest::StatusCode,
+        completion: crate::llm::ChatCompletion,
+    ) -> Result<VisionDescription> {
+        let content = completion.content.trim().to_string();
+        if content.is_empty() || content == "(empty response)" {
+            anyhow::bail!(
+                "Vision API returned HTTP {status} without text content. Check the image-to-text model's API base URL, vision support and response format"
+            );
+        }
+        Ok(VisionDescription {
+            content,
+            total_tokens: completion
+                .usage
+                .map(|usage| usage.total_tokens)
+                .unwrap_or(0),
         })
     }
 

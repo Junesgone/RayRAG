@@ -396,7 +396,7 @@ enum ChatProtocol {
     Responses,
 }
 
-fn is_anthropic_endpoint(api_base: &str) -> bool {
+pub(crate) fn is_anthropic_endpoint(api_base: &str) -> bool {
     let base = api_base.trim_end_matches('/').to_ascii_lowercase();
     base.contains("api.anthropic.com")
         || base.ends_with("/v1/messages")
@@ -407,14 +407,14 @@ fn is_anthropic_endpoint(api_base: &str) -> bool {
         || base.contains("api.deepseek.com/anthropic")
 }
 
-fn is_responses_endpoint(api_base: &str) -> bool {
+pub(crate) fn is_responses_endpoint(api_base: &str) -> bool {
     api_base
         .trim_end_matches('/')
         .to_ascii_lowercase()
         .ends_with("/responses")
 }
 
-fn responses_endpoint(api_base: &str) -> String {
+pub(crate) fn responses_endpoint(api_base: &str) -> String {
     let base = api_base.trim_end_matches('/');
     if base.ends_with("/responses") {
         base.to_string()
@@ -423,7 +423,7 @@ fn responses_endpoint(api_base: &str) -> String {
     }
 }
 
-fn anthropic_endpoint(api_base: &str) -> String {
+pub(crate) fn anthropic_endpoint(api_base: &str) -> String {
     let base = api_base.trim_end_matches('/');
     if base.ends_with("/v1/messages") || base.ends_with("/messages") {
         return base.to_string();
@@ -436,7 +436,7 @@ fn anthropic_endpoint(api_base: &str) -> String {
 
 /// OpenAI-compatible chat completions URL; an MWS project root routes through
 /// the provider's `/openai/v1` gateway (upstream `MWS` chat model).
-fn chat_completions_url(api_base: &str) -> String {
+pub(crate) fn chat_completions_url(api_base: &str) -> String {
     crate::mws::mws_endpoint_if_project(api_base, "openai/v1/chat/completions")
         .unwrap_or_else(|| format!("{}/chat/completions", api_base.trim_end_matches('/')))
 }
@@ -573,7 +573,7 @@ fn build_responses_request_body(
     body
 }
 
-fn parse_responses_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
+pub(crate) fn parse_responses_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
     let mut content = String::new();
     if let Some(output) = json.get("output").and_then(serde_json::Value::as_array) {
         for item in output {
@@ -653,7 +653,7 @@ fn response_failure_message(json: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn parse_anthropic_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
+pub(crate) fn parse_anthropic_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
     let content = json["content"]
         .as_array()
         .map(|blocks| {

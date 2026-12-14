@@ -131,6 +131,14 @@ fn data_error(message: &str) -> Response {
     )
 }
 
+/// Upstream `search_dataset_nav` fusion weights (`_NAV_HYBRID_DENSE_W = 0.5`):
+/// half dense cosine, half lexical `nav_text_score` when the tenant embedder is
+/// available; lexical only otherwise.
+fn hybrid_nav_score(lexical: f64, dense: f64, has_embedding: bool) -> f64 {
+    let dense_weight = if has_embedding { 0.5 } else { 0.0 };
+    dense_weight * dense + (1.0 - dense_weight) * lexical
+}
+
 /// What a navigation read selects, filtered here rather than in the store.
 ///
 /// The store only sees `compile_kwd` (a plain string in every row): RAGFlow's `*_kwd`
@@ -341,12 +349,12 @@ pub async fn list_nav_children(
 
 /// `GET /api/v1/datasets/{id}/navigation/search` — upstream `search_dataset_nav`.
 ///
-/// The lexical half of upstream's unified search, over the engine's own
-/// [`nav_text_score`](crate::harness::knowlege_dataset_nav::nav_text_score): keyword and
-/// entity overlap, no embedding call. The embedding-driven modes (`navigation_tree` beam
-/// descent, dense `chunk` search) need the tenant embedder and are declared in the API
-/// worklist rather than half-answered here; `mode` is echoed back so a caller can tell
-/// which search it got.
+/// Nav rows are ranked with upstream's hybrid fusion: `0.5 * cosine(query, node
+/// vector) + 0.5 * nav_text_score` when the tenant embedder is configured (dense
+/// similarity over the stored `q_<dim>_vec` column), lexical only otherwise; a
+/// row must still have positive lexical support to rank, exactly like upstream's
+/// `rows_with_scores` filter. `chunk` runs the main hybrid chunk retriever and
+/// `all` unions both layouts.
 pub async fn search_nav(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthContext>,
@@ -405,11 +413,30 @@ pub async fn search_nav(
         "nav_cluster" => Some("nav_cluster".to_string()),
         _ => None,
     };
+    // Dense leg: the tenant embedder over the node-summary vectors stored on the
+    // nav rows (`_vec_field(dim)`); failures fall back to lexical-only ranking.
+    let query_embedding: Option<Vec<f32>> =
+        match crate::server::kb_embedder_for(&state, &[kb_id.clone()]) {
+            Ok(embedder) => embedder
+                .embed(&[q.as_str()])
+                .await
+                .ok()
+                .and_then(|mut vectors| vectors.drain(..).next())
+                .filter(|vector| !vector.is_empty()),
+            Err(_) => None,
+        };
+    let vector_field = query_embedding
+        .as_ref()
+        .map(|vector| crate::harness::knowlege_dataset_nav::vec_field(vector.len()));
+    let mut selected_fields = fields();
+    if let Some(field) = &vector_field {
+        selected_fields.push(field.clone());
+    }
     let tenant = auth.user_id.clone();
     let dataset = kb_id.clone();
     let query_text = q.clone();
     let rows = match req_store(&state, move |store| {
-        let selected = fields();
+        let selected = selected_fields;
         let search = SearchQuery {
             select_fields: selected.clone(),
             condition: nav_condition(),
@@ -450,7 +477,29 @@ pub async fn search_nav(
         {
             continue;
         }
-        let score = crate::harness::knowlege_dataset_nav::nav_text_score(&query_text, &row);
+        let lexical = crate::harness::knowlege_dataset_nav::nav_text_score(&query_text, &row);
+        // Upstream rejects pure-nearest neighbours for an unrelated query.
+        if lexical <= 0.0 {
+            continue;
+        }
+        let dense = match (&query_embedding, &vector_field) {
+            (Some(query_vector), Some(field)) => {
+                let row_vector: Vec<f32> = row
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_f64)
+                            .map(|value| value as f32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::harness::knowlege_dataset_nav::cosine_sim(query_vector, &row_vector)
+            }
+            _ => 0.0,
+        };
+        let score = hybrid_nav_score(lexical, dense, query_embedding.is_some());
         if score > 0.0 {
             scored.push((score, nav_item(&row)));
         }
@@ -870,3 +919,5 @@ pub async fn generate_navigation(
     }))
     .into_response()
 }
+
+
