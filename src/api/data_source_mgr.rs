@@ -376,6 +376,16 @@ impl DataSourceStore {
                 migrated = true;
             }
         }
+        // No sync can be running before the process serves its first request, so a
+        // persisted "running" is a leftover from a crash or restart. Clearing it here
+        // keeps the page honest instead of showing a sync that will never finish.
+        for record in sources.values_mut() {
+            if record.status == "running" {
+                tracing::warn!(source = %record.id, "resetting a stale running status at startup");
+                record.status = "fail".to_string();
+                migrated = true;
+            }
+        }
         let store = Self {
             sources: RwLock::new(sources),
             metadata_path,
@@ -982,6 +992,43 @@ pub async fn delete_data_source(
     ))
 }
 
+/// Syncs this process is running right now.
+///
+/// The persisted status alone cannot answer "is a sync running": after a crash or
+/// a container restart a source stays "running" forever and every later sync is
+/// refused with 409. Only this in-process set knows whether a task still exists.
+fn active_syncs() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Releases the in-process marker when the sync ends, however it ends.
+struct ActiveSyncGuard(String);
+
+impl Drop for ActiveSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_syncs().lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
+fn try_mark_active(id: &str) -> Option<ActiveSyncGuard> {
+    let mut active = active_syncs().lock().ok()?;
+    if !active.insert(id.to_string()) {
+        return None;
+    }
+    Some(ActiveSyncGuard(id.to_string()))
+}
+
+fn sync_is_active(id: &str) -> bool {
+    active_syncs()
+        .lock()
+        .map(|active| active.contains(id))
+        .unwrap_or(false)
+}
+
 pub async fn sync_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
     Extension(auth): Extension<crate::server::AuthContext>,
@@ -989,17 +1036,30 @@ pub async fn sync_data_source(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
     let kb_id = query.get("kb_id").cloned();
+    // A persisted "running" status only means something while this process is
+    // actually running that sync; otherwise it is a leftover from a crash or a
+    // restart and must not block every future sync.
     if state
         .data_sources
         .as_ref()
         .and_then(|store| store.get(&id))
         .is_some_and(|record| record.status == "running")
+        && !sync_is_active(&id)
     {
+        tracing::warn!(
+            source = %id,
+            "clearing a stale running status left behind by a previous process"
+        );
+        if let Some(store) = state.data_sources.as_ref() {
+            let _ = store.set_status(&id, "fail");
+        }
+    }
+    let Some(guard) = try_mark_active(&id) else {
         return Err(data_source_error(
             StatusCode::CONFLICT,
             "data source is already syncing",
         ));
-    }
+    };
     let background = query
         .get("async")
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
@@ -1023,6 +1083,7 @@ pub async fn sync_data_source(
         let id = id.clone();
         let kb_id = kb_id.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err((_, message)) =
                 perform_sync(&state, &auth, &id, kb_id.as_deref(), "manual").await
             {
@@ -1040,12 +1101,187 @@ pub async fn sync_data_source(
     let result = perform_sync(&state, &auth, &id, kb_id.as_deref(), "manual")
         .await
         .map_err(|(status, message)| data_source_error(status, message))?;
+    drop(guard);
     Ok(Json(result))
 }
 
 /// Shared connector sync core used by both POST `/sync` and the PATCH
 /// reschedule/schedule flow. Status transitions are persisted so the
 /// browser-side Save/Stop/Resume state machine stays truthful.
+/// Running totals of one sync's ingestion, kept outside the connector so the
+/// streaming sink can update them one document at a time.
+#[derive(Default)]
+struct IngestCounters {
+    /// Documents handed to the sink (downloaded and normalized).
+    fetched: usize,
+    ingested: usize,
+    unchanged: usize,
+    /// Names of documents that could not be written/registered.
+    skipped: Vec<String>,
+    /// Files refused because their content is binary/unsupported.
+    unsupported: Vec<String>,
+    /// Hard failures (replace/ingest errors) worth showing in the sync log.
+    failures: Vec<String>,
+    /// First few ingested documents, for the sync preview.
+    preview: Vec<serde_json::Value>,
+}
+
+/// Where a sync writes its documents, when a knowledge base was requested.
+struct IngestTarget {
+    kb_id: String,
+    upload_dir: std::path::PathBuf,
+    /// source_uri -> document, built once so a sync of thousands of files does
+    /// not re-list the whole knowledge base for every document (O(n^2)).
+    by_source_uri: std::collections::HashMap<String, crate::api::document::DocRecord>,
+    /// Legacy rows keyed by name + parent path.
+    by_name_parent: std::collections::HashMap<String, crate::api::document::DocRecord>,
+}
+
+impl IngestTarget {
+    fn new(
+        state: &std::sync::Arc<crate::server::AppState>,
+        kb_id: &str,
+        upload_dir: std::path::PathBuf,
+    ) -> Self {
+        let mut by_source_uri = std::collections::HashMap::new();
+        let mut by_name_parent = std::collections::HashMap::new();
+        for doc in state.docs.list(kb_id) {
+            if let Some(uri) = doc.source_uri.clone() {
+                by_source_uri.insert(uri, doc.clone());
+            }
+            let key = legacy_doc_key(&doc.name, doc.parent_path.as_deref());
+            by_name_parent.insert(key, doc);
+        }
+        Self {
+            kb_id: kb_id.to_string(),
+            upload_dir,
+            by_source_uri,
+            by_name_parent,
+        }
+    }
+}
+
+fn legacy_doc_key(name: &str, parent: Option<&str>) -> String {
+    format!("{}\u{1f}{}", name, parent.unwrap_or_default())
+}
+
+/// Write one connector document into the knowledge base and update the counters.
+///
+/// This is the body the batch loop used to run over a fully buffered Vec; it is
+/// now called from the streaming sink, so the process holds one document at a time.
+fn ingest_connector_doc(
+    state: &std::sync::Arc<crate::server::AppState>,
+    auth: &crate::server::AuthContext,
+    record: &DataSourceRecord,
+    target: Option<&mut IngestTarget>,
+    doc: crate::data_source::ConnectorDoc,
+    counters: &mut IngestCounters,
+) {
+    counters.fetched += 1;
+    let Some(target) = target else {
+        return;
+    };
+    let kb_id = target.kb_id.as_str();
+    let doc_id = uuid::Uuid::new_v4().to_string();
+    let Some(ext) = connector_storage_extension(&doc) else {
+        let declared = if doc.extension.trim().is_empty() {
+            "no suffix"
+        } else {
+            doc.extension.trim()
+        };
+        counters.unsupported.push(format!(
+            "{} ({declared}, binary content; convert it to PDF/DOCX/TXT or exclude it)",
+            doc.semantic_identifier
+        ));
+        return;
+    };
+    let file_name = format!("{doc_id}{ext}");
+    let path = target.upload_dir.join(&file_name);
+    // Binary sources (PDF/Office/images) must be persisted byte-for-byte; the
+    // lossy UTF-8 blob is only a preview/legacy text channel.
+    let bytes = doc.bytes();
+    let content_hash = crate::server::server_xxh3_hash(bytes);
+    let source_parent = connector_source_parent(&doc);
+    let source_uri = format!("{}:{}", record.id, doc.id);
+    let legacy_key = legacy_doc_key(&doc.semantic_identifier, source_parent.as_deref());
+    let existing = target.by_source_uri.get(&source_uri).cloned().or_else(|| {
+        target
+            .by_name_parent
+            .get(&legacy_key)
+            .filter(|existing| existing.source_uri.is_none())
+            .cloned()
+    });
+    if let Some(existing) = existing {
+        if existing.content_hash == content_hash && existing.run != "FAILED" {
+            counters.unchanged += 1;
+            return;
+        }
+        // Content changed (or the old parse failed): replace the old document so
+        // the knowledge base does not accumulate copies.
+        if let Err(error) = crate::server::delete_document_data(state, &existing) {
+            tracing::warn!(
+                "data source: could not replace {}: {error:#}",
+                doc.semantic_identifier
+            );
+            counters.failures.push(format!(
+                "{}: could not replace changed document: {error:#}",
+                doc.semantic_identifier
+            ));
+            counters.skipped.push(doc.semantic_identifier.clone());
+            return;
+        }
+        target.by_source_uri.remove(&source_uri);
+        target.by_name_parent.remove(&legacy_key);
+    }
+    if std::fs::write(&path, bytes).is_err() {
+        counters.skipped.push(doc.semantic_identifier.clone());
+        return;
+    }
+    let upload = crate::server::PersistedUpload {
+        name: doc.semantic_identifier.clone(),
+        storage_name: file_name,
+        path,
+        size: bytes.len(),
+        content_hash,
+        cleanup_on_drop: false,
+    };
+    match crate::server::register_document_upload_with_options(
+        state.clone(),
+        &auth.user_id,
+        kb_id,
+        doc_id.clone(),
+        upload,
+        None,
+        source_parent.clone(),
+        Some(source_uri.clone()),
+        doc.metadata.get("source_version").cloned(),
+    ) {
+        Ok(_) => {
+            counters.ingested += 1;
+            if counters.preview.len() < 10 {
+                counters.preview.push(serde_json::json!({
+                    "id": doc.id,
+                    "title": doc.semantic_identifier,
+                    "extension": doc.extension,
+                    "size_bytes": doc.size_bytes,
+                    "type": doc.metadata.get("type"),
+                }));
+            }
+            if let Some(created) = state.docs.get(&doc_id) {
+                target.by_source_uri.insert(source_uri, created.clone());
+                target.by_name_parent.insert(legacy_key, created);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                "data source: ingest {} failed: {error:#}",
+                doc.semantic_identifier
+            );
+            counters.skipped.push(doc.semantic_identifier.clone());
+        }
+    }
+}
+
 pub(crate) async fn perform_sync(
     state: &std::sync::Arc<crate::server::AppState>,
     auth: &crate::server::AuthContext,
@@ -1082,6 +1318,22 @@ pub(crate) async fn perform_sync(
                 .collect()
         })
         .unwrap_or_default();
+    // Optional ingestion into a knowledge base: ?kb_id=<dataset id>. The target and
+    // its document index are built before the first byte is downloaded, because the
+    // streaming sink writes each document the moment it arrives.
+    let mut ingest_target: Option<IngestTarget> = None;
+    if let Some(kb_id) = kb_id.filter(|value| !value.is_empty()) {
+        if !crate::server::kb_manageable(state, kb_id, auth) {
+            let _ = store.set_status(id, "fail");
+            return Err((StatusCode::NOT_FOUND, "knowledge base not found".into()));
+        }
+        let upload_dir = std::path::Path::new(&state.static_dir).join("../uploads");
+        std::fs::create_dir_all(&upload_dir)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        ingest_target = Some(IngestTarget::new(state, kb_id, upload_dir));
+    }
+    let mut counters = IngestCounters::default();
+
     let connector_result: std::result::Result<crate::connectors::SyncBatch, (StatusCode, String)> =
         match record.kind.as_str() {
             // Legacy path: GitLab connector lives in src/data_source/.
@@ -1103,6 +1355,7 @@ pub(crate) async fn perform_sync(
                     truncated: true,
                     unchanged_source_keys: Vec::new(),
                     unchanged_files: Vec::new(),
+                    streamed: 0,
                 })
             }
             // Connector registry dispatch (RAGFlow data-source type → Connector).
@@ -1110,12 +1363,26 @@ pub(crate) async fn perform_sync(
                 let connector = crate::connectors::ConnectorRegistry::create(kind, options)
                     .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
                 let timeout_seconds = record.timeout_secs.unwrap_or(1_740).clamp(1, 7_200);
+                // Each downloaded document is written and dropped immediately, so a
+                // recursive NAS tree costs one document of memory, not the whole batch.
+                let mut sink = |doc: crate::data_source::ConnectorDoc| -> anyhow::Result<()> {
+                    ingest_connector_doc(
+                        state,
+                        auth,
+                        &record,
+                        ingest_target.as_mut(),
+                        doc,
+                        &mut counters,
+                    );
+                    Ok(())
+                };
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(timeout_seconds),
-                    connector.fetch_all_with_known(
+                    connector.stream_with_known(
                         record.max_items,
                         crate::connectors::connector_batch_limit_bytes(),
                         &known_versions,
+                        &mut sink,
                     ),
                 )
                 .await
@@ -1159,127 +1426,32 @@ pub(crate) async fn perform_sync(
     let truncated_listing = batch.truncated;
     let skipped_unchanged = batch.unchanged_source_keys.len();
     let unchanged_files = batch.unchanged_files;
-    let docs = batch.docs;
-    let total_docs = docs.len() + skipped_unchanged;
     let mut connector_failures = batch.failures;
     // Files the connector refused before download (unsupported extension,
     // oversized, images disabled). RAGFlow logs these as warnings; keep them
     // in the same visible "unsupported" bucket as binary documents.
     let mut skipped_unsupported: Vec<String> = batch.skipped;
 
-    // Optional ingestion into a knowledge base: ?kb_id=<dataset id>.
-    // Each connector doc is written as a text file and routed through the
-    // standard upload pipeline (parse -> chunk -> embed -> index).
-    let mut ingested = 0_usize;
-    let mut unchanged = skipped_unchanged;
-    let mut skipped = Vec::new();
-    if let Some(kb_id) = kb_id.filter(|value| !value.is_empty()) {
-        if !crate::server::kb_manageable(state, kb_id, auth) {
-            let _ = store.set_status(id, "fail");
-            return Err((StatusCode::NOT_FOUND, "knowledge base not found".into()));
-        }
-        let upload_dir = std::path::Path::new(&state.static_dir).join("../uploads");
-        std::fs::create_dir_all(&upload_dir)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        for doc in &docs {
-            let doc_id = uuid::Uuid::new_v4().to_string();
-            let Some(ext) = connector_storage_extension(doc) else {
-                let declared = if doc.extension.trim().is_empty() {
-                    "no suffix"
-                } else {
-                    doc.extension.trim()
-                };
-                skipped_unsupported.push(format!(
-                    "{} ({declared}, binary content; convert it to PDF/DOCX/TXT or exclude it)",
-                    doc.semantic_identifier
-                ));
-                continue;
-            };
-            let file_name = format!("{doc_id}{ext}");
-            let path = upload_dir.join(&file_name);
-            // Binary sources (PDF/Office/images) must be persisted byte-for-byte;
-            // the lossy UTF-8 blob is only a preview/legacy text channel.
-            let bytes = doc.bytes();
-            let content_hash = crate::server::server_xxh3_hash(bytes);
-            let source_parent = connector_source_parent(doc);
-            let source_uri = format!("{}:{}", record.id, doc.id);
-            let existing_docs = state.docs.list(kb_id);
-            let same_source = existing_docs
-                .iter()
-                .find(|existing| existing.source_uri.as_deref() == Some(source_uri.as_str()));
-            let same_location = existing_docs.iter().find(|existing| {
-                existing.source_uri.is_none()
-                    && existing.name == doc.semantic_identifier
-                    && existing.parent_path.as_deref() == source_parent.as_deref()
-            });
-            if let Some(existing) = same_source.or(same_location) {
-                if existing.content_hash == content_hash && existing.run != "FAILED" {
-                    unchanged += 1;
-                    continue;
-                }
-                // Content changed (or the old parse failed): replace the old
-                // document so the knowledge base does not accumulate (1) copies.
-                if let Err(error) = crate::server::delete_document_data(state, existing) {
-                    tracing::warn!(
-                        "data source: could not replace {}: {error:#}",
-                        doc.semantic_identifier
-                    );
-                    connector_failures.push(format!(
-                        "{}: could not replace changed document: {error:#}",
-                        doc.semantic_identifier
-                    ));
-                    skipped.push(doc.semantic_identifier.clone());
-                    continue;
-                }
-            } else {
-                // Legacy rows have no parent_path/source_uri; keep the old
-                // name+hash check so a re-sync does not duplicate them.
-                let legacy_unchanged = existing_docs.iter().any(|existing| {
-                    existing.parent_path.is_none()
-                        && existing.source_uri.is_none()
-                        && existing.name == doc.semantic_identifier
-                        && existing.content_hash == content_hash
-                        && existing.run != "FAILED"
-                });
-                if legacy_unchanged {
-                    unchanged += 1;
-                    continue;
-                }
-            }
-            if std::fs::write(&path, bytes).is_err() {
-                skipped.push(doc.semantic_identifier.clone());
-                continue;
-            }
-            let upload = crate::server::PersistedUpload {
-                name: doc.semantic_identifier.clone(),
-                storage_name: file_name,
-                path,
-                size: bytes.len(),
-                content_hash,
-                cleanup_on_drop: false,
-            };
-            match crate::server::register_document_upload_with_options(
-                state.clone(),
-                &auth.user_id,
-                kb_id,
-                doc_id,
-                upload,
-                None,
-                source_parent,
-                Some(source_uri),
-                doc.metadata.get("source_version").cloned(),
-            ) {
-                Ok(_) => ingested += 1,
-                Err(error) => {
-                    tracing::warn!(
-                        "data source: ingest {} failed: {error:#}",
-                        doc.semantic_identifier
-                    );
-                    skipped.push(doc.semantic_identifier.clone());
-                }
-            }
-        }
+    // The legacy GitLab path still buffers its documents; write them through the
+    // same per-document writer the streaming sink uses.
+    for doc in batch.docs {
+        ingest_connector_doc(
+            state,
+            auth,
+            &record,
+            ingest_target.as_mut(),
+            doc,
+            &mut counters,
+        );
     }
+
+    let ingested = counters.ingested;
+    let mut unchanged = skipped_unchanged + counters.unchanged;
+    let mut skipped = counters.skipped;
+    connector_failures.extend(counters.failures);
+    skipped_unsupported.extend(counters.unsupported);
+    let total_docs = counters.fetched + skipped_unchanged;
+    let streamed_preview = counters.preview;
 
     // Remove documents whose remote files disappeared from a complete listing.
     let mut removed = 0_usize;
@@ -1325,22 +1497,14 @@ pub(crate) async fn perform_sync(
         }
     }
 
-    let preview: Vec<serde_json::Value> = docs
+    let preview: Vec<serde_json::Value> = streamed_preview
         .iter()
         .take(10)
-        .map(|doc| {
-            serde_json::json!({
-                "id": doc.id,
-                "title": doc.semantic_identifier,
-                "extension": doc.extension,
-                "size_bytes": doc.size_bytes,
-                "type": doc.metadata.get("type"),
-            })
-        })
+        .cloned()
         .chain(
             unchanged_files
                 .iter()
-                .take(10_usize.saturating_sub(docs.len().min(10)))
+                .take(10_usize.saturating_sub(streamed_preview.len().min(10)))
                 .map(|file| {
                     serde_json::json!({
                         "id": file.id,

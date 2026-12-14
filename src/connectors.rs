@@ -76,6 +76,9 @@ pub struct SyncBatch {
     /// Listing metadata for those skipped files, so the sync preview can show
     /// them without their content having been downloaded.
     pub unchanged_files: Vec<RemoteFile>,
+    /// Documents handed to the streaming sink (and therefore never buffered in
+    /// `docs`). `docs` stays empty on the streaming path.
+    pub streamed: usize,
 }
 
 /// One connector batch's memory ceiling. The per-file download limit is
@@ -361,6 +364,82 @@ pub trait Connector: Send + Sync {
     /// listed entry keep the default.
     fn skip_reason(&self, _file: &RemoteFile) -> Option<String> {
         None
+    }
+
+    /// Streaming runner — same bookkeeping as [`Self::fetch_all_with_known`],
+    /// but every downloaded document is handed to `sink` and dropped straight
+    /// away, so a recursive NAS tree (thousands of files) costs one document of
+    /// memory instead of the whole batch.
+    ///
+    /// `max_bytes` stays a *per-sync download budget* rather than a memory cap:
+    /// it bounds how much remote content one sync may pull and write to disk.
+    async fn stream_with_known(
+        &self,
+        max_items: usize,
+        max_bytes: u64,
+        known_versions: &HashMap<String, String>,
+        sink: &mut (dyn FnMut(ConnectorDoc) -> Result<()> + Send),
+    ) -> Result<SyncBatch> {
+        let files = self.list_files().await?;
+        let total_files = files.len();
+        let limit = max_items.max(1);
+        let mut batch = SyncBatch::default();
+        let mut total_bytes = 0_u64;
+        for file in files.into_iter().take(limit) {
+            batch.source_keys.push(file.id.clone());
+            if let Some(reason) = self.skip_reason(&file) {
+                batch.skipped.push(format!("{}: {reason}", file.name));
+                continue;
+            }
+            let version = remote_file_version(&file);
+            if let (Some(current), Some(known)) = (version.as_deref(), known_versions.get(&file.id))
+                && known == current
+            {
+                batch.unchanged_source_keys.push(file.id.clone());
+                batch.unchanged_files.push(file.clone());
+                continue;
+            }
+            match self.fetch_file(&file).await {
+                Ok(raw) if raw.is_empty() => {
+                    batch
+                        .skipped
+                        .push(format!("{}: remote file is empty; skipped", file.name));
+                }
+                Ok(raw) => {
+                    let next = total_bytes.saturating_add(raw.len() as u64);
+                    if next > max_bytes {
+                        batch.truncated = true;
+                        batch.failures.push(format!(
+                            "{}: skipped because the sync download budget ({} bytes) was reached; raise RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES or sync a narrower target",
+                            file.name, max_bytes
+                        ));
+                        break;
+                    }
+                    total_bytes = next;
+                    match self.normalize(&file, raw) {
+                        Ok(mut doc) => {
+                            if let Some(version) = version {
+                                doc.metadata.insert("source_version".into(), version);
+                            }
+                            // The sink owns the document from here; nothing is
+                            // retained in `batch.docs`.
+                            match sink(doc) {
+                                Ok(()) => batch.streamed += 1,
+                                Err(error) => {
+                                    batch.failures.push(format!("{}: {error:#}", file.name))
+                                }
+                            }
+                        }
+                        Err(error) => batch.failures.push(format!("{}: {error:#}", file.name)),
+                    }
+                }
+                Err(error) => batch.failures.push(format!("{}: {error:#}", file.name)),
+            }
+        }
+        if total_files > limit {
+            batch.truncated = true;
+        }
+        Ok(batch)
     }
 
     /// Batch runner — RAGFlow `ConnectorRunner.run()` equivalent: list →
@@ -1617,6 +1696,11 @@ impl WebDavConnector {
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut stack = vec![(root.to_string(), 0_usize)];
         let mut files = Vec::new();
+        // Servers answer PROPFIND hrefs percent-encoded (Chinese folder names
+        // especially), while the configured root arrives decoded. Without one
+        // canonical key the same folder is listed twice and every file appears
+        // twice, doubling downloads and inflating the sync counts.
+        let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut skipped_entries = 0_usize;
         while let Some((directory, depth)) = stack.pop() {
             if max_depth.is_some_and(|max| depth > max) {
@@ -1634,7 +1718,7 @@ impl WebDavConnector {
             // "/" and users may explicitly sync from the root. Treating the empty
             // string as "nothing to list" made a root-configured source return an
             // empty file list with no error.
-            let normalized = directory.trim_end_matches('/').to_string();
+            let normalized = percent_decode_href(directory.trim_end_matches('/'));
             let normalized = if normalized.is_empty() {
                 "/".to_string()
             } else {
@@ -1667,6 +1751,10 @@ impl WebDavConnector {
                     skipped_entries += 1;
                     continue;
                 }
+                if !seen_files.insert(percent_decode_href(&file.path)) {
+                    skipped_entries += 1;
+                    continue;
+                }
                 files.push(file);
                 if files.len() >= self.max_items {
                     tracing::warn!(
@@ -1678,7 +1766,7 @@ impl WebDavConnector {
                 }
             }
             for subfolder in entries.directories {
-                let subfolder = subfolder.trim_end_matches('/').to_string();
+                let subfolder = percent_decode_href(subfolder.trim_end_matches('/'));
                 if subfolder.is_empty() || subfolder == normalized {
                     continue;
                 }
@@ -7427,6 +7515,8 @@ impl Connector for RdbmsConnector {
         })
     }
 }
+
+
 
 
 

@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.8] - 2026-12-14
+
+Data-source sync memory and robustness: recursive WebDAV sync now streams one
+document at a time instead of buffering the whole tree, respects the container's
+cgroup memory ceiling, and recovers from a stale `running` status after a crash.
+
+### Data-source sync
+
+- Connector sync streams each downloaded document into the knowledge base and
+  drops it immediately, so a recursive NAS tree (thousands of files) costs one
+  document of memory instead of the whole batch.
+- Memory detection now honors the cgroup limit (`memory.max` /
+  `memory.limit_in_bytes`) minus current usage, so the derived worker count and
+  connector download budget reflect the container instead of the host.
+- A `running` status persisted by a previous process is reset at startup and
+  before a new sync, so a crash or container restart no longer blocks every
+  later sync with HTTP 409.
+- WebDAV listings normalize percent-encoded hrefs and deduplicate file entries.
+  A typed Chinese target (e.g. `/我的新电脑/...`) used to list the same folder
+  twice, doubling downloads and sync counts.
+- Stale test expectations from earlier envelope-parity changes were updated to
+  the current HTTP 200 + 101/102/109 behavior.
+
 ## [0.130.7] - 2026-12-05
 
 Audio, visual and plain-text upload compatibility: RAGFlow's full extension lists now classify, validate and parse instead of returning "Unsupported file type".

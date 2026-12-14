@@ -39,7 +39,9 @@ impl HostResources {
             cpus: std::thread::available_parallelism()
                 .map(|value| value.get())
                 .unwrap_or(1),
-            available_memory_bytes: read_mem_available(Path::new("/proc/meminfo")),
+            available_memory_bytes: available_memory_with_cgroup(read_mem_available(Path::new(
+                "/proc/meminfo",
+            ))),
         }
     }
 
@@ -93,6 +95,70 @@ pub fn parse_mem_available(content: &str) -> Option<u64> {
 fn read_mem_available(path: &Path) -> Option<u64> {
     let content = std::fs::read_to_string(path).ok()?;
     parse_mem_available(&content)
+}
+
+/// Parse a cgroup memory limit file body.
+///
+/// cgroup v2 writes `memory.max` (bytes, or the literal `max` when unlimited) and
+/// cgroup v1 writes `memory.limit_in_bytes` (bytes, or a sentinel close to
+/// `u64::MAX`). Both "no limit" spellings parse to `None`.
+pub fn parse_cgroup_memory_limit(content: &str) -> Option<u64> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let value = trimmed.parse::<u64>().ok()?;
+    // cgroup v1 reports "unlimited" as a huge sentinel; anything at or above
+    // 1 EiB is not a real limit.
+    if value >= (1_u64 << 60) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Parse a cgroup memory usage file body (`memory.current` / `memory.usage_in_bytes`).
+pub fn parse_cgroup_memory_usage(content: &str) -> Option<u64> {
+    content.trim().parse::<u64>().ok()
+}
+
+fn read_first_existing(paths: &[&str]) -> Option<String> {
+    paths
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+}
+
+/// The container's memory ceiling, when this process runs inside a cgroup.
+///
+/// `/proc/meminfo` reports the *host*, so a 6 GiB container on a 128 GiB NAS looks
+/// like it may use 128 GiB. The cgroup limit is the number that actually decides
+/// whether the process is killed.
+fn read_cgroup_memory_limit() -> Option<u64> {
+    let content = read_first_existing(&[
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ])?;
+    parse_cgroup_memory_limit(&content)
+}
+
+fn read_cgroup_memory_usage() -> Option<u64> {
+    let content = read_first_existing(&[
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ])?;
+    parse_cgroup_memory_usage(&content)
+}
+
+/// Available memory for this process: the smaller of the host figure and what is
+/// left under the cgroup ceiling.
+fn available_memory_with_cgroup(host: Option<u64>) -> Option<u64> {
+    let Some(limit) = read_cgroup_memory_limit() else {
+        return host;
+    };
+    let headroom = limit.saturating_sub(read_cgroup_memory_usage().unwrap_or(0));
+    Some(match host {
+        Some(bytes) => bytes.min(headroom),
+        None => headroom,
+    })
 }
 
 /// One GPU as reported by `nvidia-smi`.
