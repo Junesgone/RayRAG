@@ -1036,15 +1036,23 @@ pub async fn create_chat_session(
     Json(body): Json<serde_json::Value>,
 ) -> axum::response::Response {
     let Some(app) = chat_app_for(&state, &auth, &chat_id) else {
-        return chat_not_found();
+        return chat_no_authorization();
     };
-    let name = body
-        .get("name")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("New session")
-        .to_string();
+    // Upstream defaults only when `name` is absent; an explicit blank name is an
+    // argument error.
+    let name = match body.get("name") {
+        None | Some(serde_json::Value::Null) => "New session".to_string(),
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return chat_session_error("`name` can not be empty");
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                return chat_session_error("`name` can not be empty");
+            }
+            text.chars().take(255).collect()
+        }
+    };
     match state.conversations.create_for_tenant_settings(
         &auth.user_id,
         &app.tenant_id,
@@ -1119,7 +1127,7 @@ pub async fn list_chat_sessions(
         None
     };
     if app.is_none() && fallback.is_none() {
-        return chat_not_found();
+        return chat_no_authorization();
     }
     let page: usize = query
         .get("page")
@@ -1163,11 +1171,14 @@ pub async fn get_chat_session(
     Extension(auth): Extension<AuthContext>,
     Path((chat_id, session_id)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if chat_app_for(&state, &auth, &chat_id).is_none() {
+        return chat_no_authorization();
+    }
     let Some(session) = state.conversations.get_for(&session_id, &auth.user_id) else {
-        return chat_not_found();
+        return chat_session_error("Session not found!");
     };
     if session.app_id.as_deref() != Some(chat_id.as_str()) {
-        return chat_not_found();
+        return chat_session_error("Session does not belong to this chat!");
     }
     Json(serde_json::json!({ "code": 0, "data": session })).into_response()
 }
@@ -1179,24 +1190,40 @@ pub async fn update_chat_session(
     Path((chat_id, session_id)): Path<(String, String)>,
     Json(body): Json<serde_json::Value>,
 ) -> axum::response::Response {
+    if chat_app_for(&state, &auth, &chat_id).is_none() {
+        return chat_no_authorization();
+    }
     let Some(session) = state.conversations.get_for(&session_id, &auth.user_id) else {
-        return chat_not_found();
+        return chat_session_error("Session not found!");
     };
     if session.app_id.as_deref() != Some(chat_id.as_str()) {
-        return chat_not_found();
+        return chat_session_error("Session does not belong to this chat!");
     }
-    let Some(name) = body.get("name").and_then(|value| value.as_str()) else {
-        return chat_bad_request(anyhow::anyhow!("`name` is required"));
+    if body.get("messages").is_some() || body.get("message").is_some() {
+        return chat_session_error("`messages` cannot be changed");
+    }
+    if body.get("reference").is_some() {
+        return chat_session_error("`reference` cannot be changed");
+    }
+    // Upstream only renames when `name` is present; an absent name is a no-op.
+    let name = match body.get("name") {
+        None => return Json(serde_json::json!({ "code": 0, "data": session })).into_response(),
+        Some(value) => match value.as_str() {
+            Some(text) if !text.trim().is_empty() => {
+                text.trim().chars().take(255).collect::<String>()
+            }
+            _ => return chat_session_error("`name` can not be empty"),
+        },
     };
     match state
         .conversations
-        .rename_for(&session_id, &auth.user_id, name)
+        .rename_for(&session_id, &auth.user_id, &name)
     {
         Ok(Some(session)) => {
             Json(serde_json::json!({ "code": 0, "data": session })).into_response()
         }
-        Ok(None) => chat_not_found(),
-        Err(error) => chat_bad_request(error),
+        Ok(None) => chat_session_error("Session not found!"),
+        Err(error) => chat_session_error(&error.to_string()),
     }
 }
 
@@ -1209,7 +1236,7 @@ pub async fn delete_chat_sessions(
     Json(body): Json<serde_json::Value>,
 ) -> axum::response::Response {
     if chat_app_for(&state, &auth, &chat_id).is_none() {
-        return chat_not_found();
+        return chat_no_authorization();
     }
     let mut ids: Vec<String> = body
         .get("ids")
@@ -1617,8 +1644,8 @@ pub async fn complete_chat_assistant(
 ) -> axum::response::Response {
     let Some(app) = chat_assistant_for(&state, &auth, &chat_id) else {
         return crate::server::api_error_code(
-            axum::http::StatusCode::NOT_FOUND,
-            crate::server::code::INVALID_OR_MISSING_DATA,
+            axum::http::StatusCode::OK,
+            crate::server::code::UNAUTHENTICATED,
             "no authorization",
         );
     };
@@ -1640,7 +1667,7 @@ pub async fn complete_chat_assistant(
                 .is_none()
             {
                 return crate::server::api_error_code(
-                    axum::http::StatusCode::NOT_FOUND,
+                    axum::http::StatusCode::OK,
                     crate::server::code::INVALID_OR_MISSING_DATA,
                     "Session not found!",
                 );
@@ -2191,6 +2218,26 @@ fn chat_not_found() -> axum::response::Response {
         Json(serde_json::json!({ "code": 404, "message": "Chat not found" })),
     )
         .into_response()
+}
+
+/// Upstream `chat_api._ensure_owned_chat` refusal: HTTP 200 + code 109, data false.
+fn chat_no_authorization() -> axum::response::Response {
+    Json(serde_json::json!({
+        "code": crate::server::code::UNAUTHENTICATED,
+        "data": false,
+        "message": "no authorization"
+    }))
+    .into_response()
+}
+
+/// Session-level business errors: upstream answers `get_data_error_result`
+/// (HTTP 200 + code 102).
+fn chat_session_error(message: &str) -> axum::response::Response {
+    Json(serde_json::json!({
+        "code": crate::server::code::INVALID_OR_MISSING_DATA,
+        "message": message
+    }))
+    .into_response()
 }
 
 fn chat_bad_request(error: anyhow::Error) -> axum::response::Response {

@@ -2,6 +2,32 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.10] - 2026-12-14
+
+Chat/agent session and navigation error-envelope parity: missing chats answer HTTP 200
+code 109, session business errors use code 102, agent session access uses code 103
+like upstream, and dataset navigation failures are HTTP 200.
+
+### Session and navigation envelopes
+
+- Chat session list/create/get/rename/delete now answer upstream's `_ensure_owned_chat`
+  refusal (HTTP 200 + code 109, `data: false`) when the chat is missing or not the
+  caller's, instead of HTTP 404.
+- Session-level errors now use `get_data_error_result` envelopes: missing session
+  (`Session not found!`), session from another chat (`Session does not belong to this
+  chat!`), explicit blank names (`\`name\` can not be empty`), and attempts to change
+  `messages`/`reference` all answer HTTP 200 + code 102. Creating a session without a
+  name still defaults to `New session`; an explicit blank name is rejected.
+- Chat completions on a missing assistant answer HTTP 200 + code 109, and a missing
+  session answers HTTP 200 + code 102.
+- Agent session list/create/get now use the `_require_canvas_access` refusal (HTTP 200 +
+  code 103, `data: false`, `Make sure you have permission to access the agent.`);
+  missing sessions answer code 102 and deleting sessions of an unknown agent answers
+  code 102 `You don't own the agent <id>`.
+- Dataset navigation endpoints report failures as HTTP 200 + code 102 instead of
+  HTTP 400; the mode error for embedding-driven modes follows the same envelope.
+- Updated the 8 affected unit-test expectations; full library suite: 2,611 passed.
+
 ## [0.130.9] - 2026-12-14
 
 Dependency refresh: zvec-ai/zvec-rust v0.8.1 to v0.9.0, Docker builder Rust 1.100.0 to 1.100.1, and strict native-library enforcement.

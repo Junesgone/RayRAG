@@ -406,6 +406,25 @@ pub fn session_token_count(session: &Conversation) -> usize {
 /// The web-API alias `GET /v1/canvas/{canvas_id}/sessions` requested by
 /// `api.ts::fetchAgentLogs` and the REST route
 /// `GET /api/v1/agents/{agent_id}/sessions` from `list_agent_sessions`.
+/// Upstream `_require_canvas_access_*`: HTTP 200 + code 103 (OPERATING_ERROR).
+fn canvas_access_denied() -> Response {
+    Json(serde_json::json!({
+        "code": crate::server::code::OPERATION_ERROR,
+        "data": false,
+        "message": "Make sure you have permission to access the agent."
+    }))
+    .into_response()
+}
+
+/// Agent session-level data errors: HTTP 200 + code 102.
+fn agent_session_error(message: &str) -> Response {
+    Json(serde_json::json!({
+        "code": crate::server::code::INVALID_OR_MISSING_DATA,
+        "message": message
+    }))
+    .into_response()
+}
+
 pub async fn list_canvas_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(auth): axum::extract::Extension<AuthContext>,
@@ -432,11 +451,7 @@ pub async fn list_canvas_sessions(
         )
         .is_none()
     {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "code": 404, "message": "Agent not found" })),
-        )
-            .into_response();
+        return canvas_access_denied();
     }
     let sessions = state.conversations.list_agent_sessions(&canvas_id);
     // `exp_user_id` switches the handler to `API4ConversationService.get_names`,
@@ -493,6 +508,19 @@ pub async fn delete_agent_sessions(
     Path(agent_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    if state
+        .agents
+        .get_accessible(
+            &agent_id,
+            &auth.user_id,
+            auth.is_admin,
+            |tenant_id, user_id| state.tenants.is_member(tenant_id, user_id),
+        )
+        .is_none()
+    {
+        // Upstream `agent_api.delete_agent_session`.
+        return agent_session_error(&format!("You don't own the agent {agent_id}"));
+    }
     let mut ids: Vec<String> = body
         .get("ids")
         .and_then(|value| value.as_array())
@@ -565,11 +593,7 @@ pub async fn get_agent_session(
         )
         .is_none()
     {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "code": 404, "message": "Agent not found" })),
-        )
-            .into_response();
+        return canvas_access_denied();
     }
     match state
         .conversations
@@ -586,14 +610,7 @@ pub async fn get_agent_session(
             }))
             .into_response()
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "code": 404,
-                "message": "Session not found!",
-            })),
-        )
-            .into_response(),
+        None => agent_session_error("Session not found!"),
     }
 }
 
@@ -618,12 +635,8 @@ pub async fn create_agent_session(
         auth.is_admin,
         |tenant_id, user_id| state.tenants.is_member(tenant_id, user_id),
     ) else {
-        // Upstream answers `get_data_error_result(message="Agent not found.")`.
-        return Json(serde_json::json!({
-            "code": 102,
-            "message": "Agent not found.",
-        }))
-        .into_response();
+        // The decorator `_require_canvas_access_async` answers HTTP 200 + code 103.
+        return canvas_access_denied();
     };
     let tenant_id = if agent.built_in {
         auth.user_id.clone()
@@ -704,11 +717,7 @@ pub async fn delete_agent_session(
         )
         .is_none()
     {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "code": 404, "message": "Agent not found" })),
-        )
-            .into_response();
+        return canvas_access_denied();
     }
     let exists = state
         .conversations

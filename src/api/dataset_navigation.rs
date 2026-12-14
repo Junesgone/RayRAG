@@ -122,7 +122,13 @@ fn store_error(error: &anyhow::Error) -> Response {
 }
 
 fn data_error(message: &str) -> Response {
-    crate::server::invalid_or_missing(message)
+    // Upstream navigation handlers answer `get_error_data_result` / `get_result`
+    // (HTTP 200 + code 102) rather than an HTTP 4xx.
+    crate::server::api_error_code(
+        axum::http::StatusCode::OK,
+        crate::server::code::INVALID_OR_MISSING_DATA,
+        message,
+    )
 }
 
 /// What a navigation read selects, filtered here rather than in the store.
