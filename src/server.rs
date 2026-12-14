@@ -433,8 +433,14 @@ async fn rename_file(
             }))
             .into_response();
         }
+        let linked = updated.clone();
         match state.files.add(updated) {
-            Ok(_) => Json(serde_json::json!({ "code": 0, "data": true })).into_response(),
+            Ok(_) => {
+                // Renaming the workspace file renames the documents it was converted
+                // into, the same as the upstream `/files/move` rename path.
+                crate::api::file_mgr::rename_linked_documents(&state, &linked);
+                Json(serde_json::json!({ "code": 0, "data": true })).into_response()
+            }
             Err(error) => Json(serde_json::json!({ "code": 500, "message": error.to_string() }))
                 .into_response(),
         }

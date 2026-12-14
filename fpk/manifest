@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.10
+version               = 0.130.11
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = true
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.10: 会话/Agent 会话/导航错误信封对齐——缺失聊天 200/109、会话业务错误 102、Agent 会话访问 103、删除缺 Agent 102、导航失败 200/102；含 v0.130.9 的 zvec 0.9.0 与 Rust 1.100.1 构建升级。
+changelog             = v0.130.11: 文档改名同步到分块索引与关联工作区文件（含文件改名反向同步）；数据集导航搜索补齐 chunk/all 模式、doc_ids 范围与未知模式 101 信封；含 v0.130.10 的会话/Agent/导航错误信封对齐。

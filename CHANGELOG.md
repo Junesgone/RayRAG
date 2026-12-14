@@ -2,6 +2,37 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.11] - 2026-12-14
+
+Document rename propagates to the chunk index and linked workspace files, and dataset
+navigation search implements the `chunk` and `all` layers.
+
+### Dataset navigation search
+
+- `GET /api/v1/datasets/{id}/navigation/search` now implements `mode=chunk` (the main
+  hybrid chunk retriever reduced to the best-scoring chunk per document, with
+  `doc_ids` scope) and `mode=all` (nav rows unioned with chunk hits, deduplicated by
+  document id keeping the best score), matching upstream `search_dataset_layers`.
+- Unknown modes answer HTTP 200 + code 101 with upstream's `unknown mode: …`
+  wording; `doc_ids` now scopes nav rows (clusters through `doc_ids_kwd`) and chunk
+  retrieval.
+- A non-integer `top_k` now answers 102 `top_k must be a positive integer` instead of
+  being ignored, and numeric values clamp to >= 1 like upstream `max(1, int(top_k))`.
+
+### Document rename
+
+- `PATCH /api/v1/datasets/{id}/documents/{doc_id}` with a new `name` now rewrites the
+  stored document name on every chunk (`doc_name` / `docnm_kwd`) and refreshes its
+  `title_tks` / `title_sm_tks`, matching upstream
+  `document_api_service.update_document_name_only`. Previously the chunk list and
+  search results kept the old document name and title-keyword search still scored
+  the stale name.
+- Added a regression test covering the chunk rename; runtime verified on an isolated
+  instance (chunk list, search result name and title-keyword hit all follow the rename).
+- Renaming a document now also renames the workspace file it was converted from
+  (`File2Document`), and `PATCH /api/v1/files/{id}` now renames linked documents and
+  their chunks like the `/files/move` path.
+
 ## [0.130.10] - 2026-12-14
 
 Chat/agent session and navigation error-envelope parity: missing chats answer HTTP 200

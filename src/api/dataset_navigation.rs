@@ -372,19 +372,38 @@ pub async fn search_nav(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "nav_doc".to_string());
-    let top_k = query
-        .get("top_k")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(20);
+    const MODES: [&str; 5] = ["nav_doc", "nav_cluster", "navigation_tree", "chunk", "all"];
+    if !MODES.contains(&mode.as_str()) {
+        // Upstream `search_dataset_layers` ARGUMENT_ERROR.
+        return crate::server::api_error_code(
+            StatusCode::OK,
+            crate::server::code::INVALID_ARGUMENT,
+            &format!(
+                "unknown mode: {mode}, expected one of ['nav_doc', 'nav_cluster', 'navigation_tree', 'chunk', 'all']"
+            ),
+        );
+    }
+    let top_k = match query.get("top_k").map(|value| value.trim()) {
+        Some(raw) if !raw.is_empty() => match raw.parse::<i64>() {
+            // Upstream `max(1, int(top_k_raw))`.
+            Ok(value) => value.max(1) as usize,
+            Err(_) => return data_error("top_k must be a positive integer"),
+        },
+        _ => 20,
+    };
+    let doc_scope: Option<Vec<String>> = query
+        .get("doc_ids")
+        .map(|text| {
+            text.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|ids| !ids.is_empty());
     let wanted_type = match mode.as_str() {
         "nav_cluster" => Some("nav_cluster".to_string()),
-        "nav_doc" | "navigation_tree" | "all" => None,
-        other => {
-            return data_error(&format!(
-                "mode '{other}' needs the tenant embedder and is not implemented yet"
-            ));
-        }
+        _ => None,
     };
     let tenant = auth.user_id.clone();
     let dataset = kb_id.clone();
@@ -407,19 +426,86 @@ pub async fn search_nav(
         Ok(rows) => rows,
         Err(response) => return response,
     };
-    let mut scored: Vec<(f64, Value)> = rows
-        .into_iter()
-        .filter_map(|(_, row)| {
-            let row = Value::Object(row);
-            if let Some(kind) = wanted_type.as_deref()
-                && scalar(&row, "type_kwd") != kind
-            {
-                return None;
+    // `chunk` and `all` label their document hits with the nav_doc rows.
+    let mut nav_by_doc: HashMap<String, Value> = HashMap::new();
+    let mut scored: Vec<(f64, Value)> = Vec::new();
+    for (_, row) in rows {
+        let row = Value::Object(row);
+        if scalar(&row, "type_kwd") == "nav_doc" {
+            let doc_id = scalar(&row, "doc_id");
+            if !doc_id.is_empty() {
+                nav_by_doc.entry(doc_id).or_insert_with(|| row.clone());
             }
-            let score = crate::harness::knowlege_dataset_nav::nav_text_score(&query_text, &row);
-            (score > 0.0).then(|| (score, nav_item(&row)))
-        })
-        .collect();
+        }
+        if mode == "chunk" {
+            continue;
+        }
+        if let Some(kind) = wanted_type.as_deref()
+            && scalar(&row, "type_kwd") != kind
+        {
+            continue;
+        }
+        if let Some(scope) = doc_scope.as_deref()
+            && !nav_row_in_scope(&row, scope)
+        {
+            continue;
+        }
+        let score = crate::harness::knowlege_dataset_nav::nav_text_score(&query_text, &row);
+        if score > 0.0 {
+            scored.push((score, nav_item(&row)));
+        }
+    }
+
+    // `chunk`: the main hybrid retriever, reduced to the best chunk per document
+    // (upstream `_search_layers_chunks`); `all` unions it with the nav rows.
+    if mode == "chunk" || mode == "all" {
+        scored.extend(
+            nav_chunk_scores(&state, &kb_id, &q, top_k, doc_scope.as_deref())
+                .await
+                .into_iter()
+                .map(|(doc_id, score, doc_name)| {
+                    let item = match nav_by_doc.get(&doc_id) {
+                        Some(row) => nav_item(row),
+                        None => serde_json::json!({
+                            "name": doc_name,
+                            "description": "",
+                            "keywords": [],
+                            "entities": [],
+                            "graph_content": "",
+                            "doc_count": 1,
+                            "type": "doc",
+                            "doc_id": doc_id,
+                            "has_children": false,
+                        }),
+                    };
+                    (score, item)
+                }),
+        );
+    }
+
+    // Deduplicate by document id (clusters carry no doc_id, so key them by name)
+    // keeping the best score, then sort and trim to `top_k`.
+    let mut best: HashMap<String, (f64, Value)> = HashMap::new();
+    for (score, item) in scored {
+        let key = item
+            .get("doc_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "name:{}",
+                    item.get("name").and_then(Value::as_str).unwrap_or_default()
+                )
+            });
+        match best.get(&key) {
+            Some((existing, _)) if *existing >= score => {}
+            _ => {
+                best.insert(key, (score, item));
+            }
+        }
+    }
+    let mut scored: Vec<(f64, Value)> = best.into_values().collect();
     scored.sort_by(|left, right| {
         right
             .0
@@ -440,6 +526,85 @@ pub async fn search_nav(
         "data": { "mode": mode, "total": total, "items": items }
     }))
     .into_response()
+}
+
+/// Upstream `_search_layers_chunks`: run the main retrieval pipeline (the tenant
+/// embedder plus the hybrid chunk index) and keep the best score per document,
+/// over the same `max(top_k, 10) * 3` candidate pool upstream fetches.
+async fn nav_chunk_scores(
+    state: &Arc<AppState>,
+    kb_id: &str,
+    question: &str,
+    top_k: usize,
+    doc_scope: Option<&[String]>,
+) -> Vec<(String, f64, String)> {
+    let embedding = match crate::server::kb_embedder_for(state, &[kb_id.to_string()]) {
+        Ok(embedder) => embedder
+            .embed(&[question])
+            .await
+            .ok()
+            .and_then(|mut vectors| vectors.drain(..).next()),
+        Err(_) => None,
+    };
+    let kb_ids = [kb_id.to_string()];
+    let results =
+        state
+            .engine
+            .read()
+            .unwrap()
+            .hybrid_search_kbs(crate::search::HybridSearchQuery {
+                query: question,
+                query_embedding: embedding.as_deref(),
+                top_k: top_k.max(10).saturating_mul(3),
+                kb_ids: &kb_ids,
+                vector_weight: 0.3,
+                doc_ids: doc_scope,
+                rank_feature: None,
+            });
+    let mut best: HashMap<String, (f64, String)> = HashMap::new();
+    for result in results {
+        let Some(doc_id) = result
+            .chunk
+            .metadata
+            .get("doc_id")
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let score = result.score as f64;
+        let entry = best
+            .entry(doc_id.clone())
+            .or_insert((f64::MIN, String::new()));
+        if score > entry.0 {
+            *entry = (score, result.chunk.doc_name.clone());
+        }
+    }
+    best.into_iter()
+        .map(|(doc_id, (score, name))| (doc_id, score, name))
+        .collect()
+}
+
+/// Whether a nav row falls inside the request's `doc_ids` scope: clusters carry the
+/// list in `doc_ids_kwd`, document leaves carry their own `doc_id`.
+fn nav_row_in_scope(row: &Value, scope: &[String]) -> bool {
+    let matches = |id: &str| scope.iter().any(|wanted| wanted == id);
+    if scalar(row, "type_kwd") == "nav_cluster" {
+        let ids: Vec<String> = match row.get("doc_ids_kwd") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(text)) => text
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        return ids.iter().any(|id| matches(id));
+    }
+    matches(&scalar(row, "doc_id"))
 }
 
 /// Ceiling for one lexical nav scan.

@@ -145,6 +145,22 @@ impl FileStore {
             .collect()
     }
 
+    /// Every record converted into `document_id` (the File2Document reverse lookup
+    /// upstream `update_document_name_only` uses to rename the linked file).
+    pub fn linked_to_document(&self, document_id: &str) -> Vec<FileRecord> {
+        self.files
+            .read()
+            .unwrap()
+            .values()
+            .filter(|file| {
+                file.linked_documents
+                    .iter()
+                    .any(|link| link.document_id == document_id)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Every record this caller may see, in any folder (the folder tree walks use it).
     pub fn all_for(&self, owner_id: &str, is_admin: bool) -> Vec<FileRecord> {
         self.files
@@ -1488,10 +1504,18 @@ fn ancestor_ids(state: &AppState, start: &str) -> Vec<String> {
     ids
 }
 
-fn rename_linked_documents(state: &AppState, record: &FileRecord) {
+pub(crate) fn rename_linked_documents(state: &AppState, record: &FileRecord) {
     for link in &record.linked_documents {
         if let Err(error) = state.docs.rename(&link.document_id, &record.name) {
             tracing::warn!(%error, doc_id = %link.document_id, "Failed to rename the linked document");
+            continue;
+        }
+        // Keep the chunk index in step with the document record (upstream renames
+        // both sides through its doc store update).
+        if let Err(error) =
+            crate::api::document::rename_document_chunks(state, &link.document_id, &record.name)
+        {
+            tracing::warn!(%error, doc_id = %link.document_id, "Failed to rename the linked document chunks");
         }
     }
 }

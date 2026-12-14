@@ -1355,6 +1355,63 @@ fn document_token_count(state: &crate::server::AppState, kb_id: &str, doc_id: &s
 /// `reset_document_for_reparse`: back to an unparsed document — progress fields zeroed, the
 /// document-store chunks and the knowledgebase counters released (the same steps the reparse
 /// route already takes), and the parser face takes the new values when given.
+
+/// Upstream `document_api_service.update_document_name_only`: rewrite the document
+/// name stored on every chunk (`docnm_kwd`) and the title tokens, so the chunk list,
+/// keyword title scoring and search results all follow a rename.
+/// Upstream `update_document_name_only` also renames the workspace file the document
+/// was converted from (`FileService.update_by_id(file.id, {"name": ...})`).
+fn rename_linked_files(state: &crate::server::AppState, doc_id: &str, new_name: &str) {
+    for mut record in state.files.linked_to_document(doc_id) {
+        if record.name == new_name {
+            continue;
+        }
+        record.name = new_name.to_string();
+        record.updated_at = now_ms();
+        if let Err(error) = state.files.update(record) {
+            tracing::warn!(%error, doc_id, "failed to rename the linked workspace file");
+        }
+    }
+}
+
+pub(crate) fn rename_document_chunks(
+    state: &crate::server::AppState,
+    doc_id: &str,
+    new_name: &str,
+) -> anyhow::Result<()> {
+    let _commit_guard = state.document_commit_lock.lock().unwrap();
+    let mut engine = state.engine.write().unwrap();
+    let previous = engine.to_vec();
+    let title_tks = crate::harness::knowlege_dataset_nav::tokenize(new_name);
+    let title_sm_tks = crate::harness::knowlege_dataset_nav::fine_tokenize(&title_tks);
+    let mut chunks = previous.clone();
+    let mut changed = false;
+    for chunk in chunks.iter_mut() {
+        if chunk.metadata.get("doc_id").map(String::as_str) != Some(doc_id) {
+            continue;
+        }
+        chunk.doc_name = new_name.to_string();
+        chunk
+            .metadata
+            .insert("docnm_kwd".into(), new_name.to_string());
+        if chunk.metadata.contains_key("title_tks") {
+            chunk.metadata.insert("title_tks".into(), title_tks.clone());
+        }
+        if chunk.metadata.contains_key("title_sm_tks") {
+            chunk
+                .metadata
+                .insert("title_sm_tks".into(), title_sm_tks.clone());
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    *engine = crate::search::SearchEngine::from_chunks(chunks);
+    crate::server::persist_index_change(state, &mut engine, &previous)?;
+    Ok(())
+}
+
 fn reset_document_for_reparse(
     state: &crate::server::AppState,
     doc: &DocRecord,
@@ -3185,9 +3242,14 @@ pub async fn update_document(
     }
     if let Some(serde_json::Value::String(new_name)) = request.get("name")
         && new_name != &doc.name
-        && let Err(error) = state.docs.rename(&doc_id, new_name)
     {
-        return update_data_error(&error.to_string());
+        if let Err(error) = state.docs.rename(&doc_id, new_name) {
+            return update_data_error(&error.to_string());
+        }
+        if let Err(error) = rename_document_chunks(&state, &doc_id, new_name) {
+            return update_data_error(&error.to_string());
+        }
+        rename_linked_files(&state, &doc_id, new_name);
     }
     if request.contains_key("parser_id") {
         let requested = request
