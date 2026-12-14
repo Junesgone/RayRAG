@@ -97,30 +97,68 @@ impl VisionClient {
     /// Mirrors RAGFlow `Base._image_prompt` + `GptV4.describe_with_prompt`:
     /// content is an array of `{type:"text"}` and `{type:"image_url"}` parts.
     fn vision_messages(&self, image: &str, prompt: Option<&str>) -> Value {
-        json!([{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt.unwrap_or(VISION_LLM_DESCRIBE_PROMPT)},
-                {"type": "image_url", "image_url": {"url": image}}
-            ]
-        }])
+        Self::vision_messages_for(&[image.to_string()], prompt)
+    }
+
+    fn vision_messages_for(images: &[String], prompt: Option<&str>) -> Value {
+        let mut content = vec![json!({
+            "type": "text",
+            "text": prompt.unwrap_or(VISION_LLM_DESCRIBE_PROMPT)
+        })];
+        content.extend(
+            images
+                .iter()
+                .map(|image| json!({"type": "image_url", "image_url": {"url": image}})),
+        );
+        json!([{"role": "user", "content": content}])
     }
 
     async fn describe_inner(&self, image: &str, prompt: Option<&str>) -> Result<VisionDescription> {
         let system_prompt = prompt.unwrap_or(VISION_LLM_DESCRIBE_PROMPT);
         if crate::llm::is_responses_endpoint(&self.config.api_base) {
-            return self.describe_responses(image, system_prompt).await;
+            let content = Self::responses_content(&[image.to_string()], system_prompt);
+            return self.post_responses(content).await;
         }
         if crate::llm::is_anthropic_endpoint(&self.config.api_base) {
-            return self.describe_anthropic(image, system_prompt).await;
+            let content = Self::anthropic_content(&[image.to_string()], system_prompt);
+            return self.post_anthropic(content).await;
         }
+        let messages = self.vision_messages(image, prompt);
+        self.post_openai(messages).await
+    }
+
+    /// Describe several images in one request (representative video frames).
+    ///
+    /// Mirrors upstream CV `_describe_video_frame`: one message carrying the
+    /// frames in chronological order plus the summarization prompt.
+    pub async fn describe_images(
+        &self,
+        images: &[String],
+        prompt: &str,
+    ) -> Result<VisionDescription> {
+        if images.is_empty() {
+            anyhow::bail!("Vision request needs at least one image");
+        }
+        if crate::llm::is_responses_endpoint(&self.config.api_base) {
+            let content = Self::responses_content(images, prompt);
+            return self.post_responses(content).await;
+        }
+        if crate::llm::is_anthropic_endpoint(&self.config.api_base) {
+            let content = Self::anthropic_content(images, prompt);
+            return self.post_anthropic(content).await;
+        }
+        let messages = Self::vision_messages_for(images, Some(prompt));
+        self.post_openai(messages).await
+    }
+
+    async fn post_openai(&self, messages: Value) -> Result<VisionDescription> {
         if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.config.api_key))?;
         }
         let url = crate::llm::chat_completions_url(&self.config.api_base);
         let body = json!({
             "model": self.config.model,
-            "messages": self.vision_messages(image, prompt),
+            "messages": messages,
             "max_tokens": 2048,
         });
 
@@ -140,9 +178,12 @@ impl VisionClient {
             crate::common::cmd_timeout::body_limit_bytes(),
             "Vision API",
         )
-        .await.map_err(|error| anyhow::anyhow!(
-            "{error}. Check the image-to-text model's API base URL and OpenAI-compatible response format"
-        ))?;
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{error}. Check the image-to-text model's API base URL and OpenAI-compatible response format"
+            )
+        })?;
 
         if !status.is_success() {
             let err_msg = json
@@ -196,19 +237,35 @@ impl VisionClient {
         json!({"type": "image", "source": {"type": "url", "url": image}})
     }
 
+    fn anthropic_content(images: &[String], prompt: &str) -> Vec<Value> {
+        let mut content: Vec<Value> = images
+            .iter()
+            .map(|image| Self::anthropic_image_block(image))
+            .collect();
+        content.push(json!({"type": "text", "text": prompt}));
+        content
+    }
+
+    fn responses_content(images: &[String], prompt: &str) -> Vec<Value> {
+        let mut content = vec![json!({"type": "input_text", "text": prompt})];
+        content.extend(
+            images
+                .iter()
+                .map(|image| json!({"type": "input_image", "image_url": image})),
+        );
+        content
+    }
+
     /// Anthropic Messages vision call (`/v1/messages`, `x-api-key`,
-    /// `anthropic-version`, base64 image source block).
-    async fn describe_anthropic(&self, image: &str, prompt: &str) -> Result<VisionDescription> {
+    /// `anthropic-version`, base64 image source blocks).
+    async fn post_anthropic(&self, content: Vec<Value>) -> Result<VisionDescription> {
         let url = crate::llm::anthropic_endpoint(&self.config.api_base);
         let body = json!({
             "model": self.config.model,
             "max_tokens": 2048,
             "messages": [{
                 "role": "user",
-                "content": [
-                    Self::anthropic_image_block(image),
-                    {"type": "text", "text": prompt},
-                ]
+                "content": content,
             }]
         });
         let mut request = self
@@ -253,17 +310,14 @@ impl VisionClient {
     }
 
     /// OpenAI Responses vision call (`/responses`, `input_image` with a data URL).
-    async fn describe_responses(&self, image: &str, prompt: &str) -> Result<VisionDescription> {
+    async fn post_responses(&self, content: Vec<Value>) -> Result<VisionDescription> {
         let url = crate::llm::responses_endpoint(&self.config.api_base);
         let body = json!({
             "model": self.config.model,
             "max_output_tokens": 2048,
             "input": [{
                 "role": "user",
-                "content": [
-                    {"type": "input_text", "text": prompt},
-                    {"type": "input_image", "image_url": image},
-                ]
+                "content": content,
             }]
         });
         let mut request = self.client.post(&url).json(&body);

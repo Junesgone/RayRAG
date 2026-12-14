@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.14] - 2026-12-15
+
+Video parsing through sampled frames and the vision model.
+
+### Video parsing
+
+- Video uploads (`.mp4`, `.mov`, `.avi`, `.flv`, `.mpeg`, `.mpg`, `.webm`,
+  `.wmv`, `.3gp`, `.3gpp`, `.mkv`) now pass the upload content gate and map to
+  video MIME types; frame sampling uses `ffmpeg`/`ffprobe` (shipped in the
+  Docker image, documented as a host/FPK dependency with install guidance when
+  missing) and extracts three JPEG frames at 10% / 50% / 90% of the duration.
+- The pipeline summarizes the frames in one vision request via the new
+  `VisionClient::describe_images` (OpenAI-compatible `image_url` list, Anthropic
+  `image` blocks or Responses `input_image` list), supports
+  `parser_config.video_prompt` (default `Please summarize this video in proper
+  sentences.`) and stores chunks with `doc_type_kwd = video`, matching upstream
+  `rag/app/picture.py` video semantics.
+- Added multi-image vision protocol tests, ffmpeg frame-extraction tests, upload
+  validation tests and pipeline video tests; full library suite 2,639 passed.
+
 ## [0.130.13] - 2026-12-15
 
 Anthropic Messages and OpenAI Responses vision support, and hybrid (dense + lexical)

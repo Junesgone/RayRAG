@@ -688,6 +688,51 @@ impl Pipeline {
             return Ok(parser::new_document(name, content, mime, data.len()));
         }
 
+        // 视频（上游 `rag/app/picture.py` VIDEO_EXTS）：ffmpeg 抽帧 + 视觉模型
+        // 汇总（CV `_describe_video_frame` 语义），chunk 携带 doc_type_kwd=video。
+        let is_video = mime.starts_with("video/")
+            || (self.config.chunk_method.eq_ignore_ascii_case("picture")
+                && crate::parser::video::is_video_name(name));
+        if is_video {
+            let guidance = "Configure the default vision (image-to-text) model in Models and make sure `ffmpeg` and `ffprobe` are on PATH (the Docker image ships them; on a host or FPK run `apt-get install ffmpeg`), then parse the video again.";
+            let vision = self.vision.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("Video {name}: no vision model configured. {guidance}")
+            })?;
+            let frames = crate::parser::video::extract_video_frames(data, name)
+                .map_err(|error| anyhow::anyhow!("Video {name}: {error}. {guidance}"))?;
+            let images: Vec<String> = frames
+                .iter()
+                .map(|frame| crate::vision::VisionClient::normalize_image(frame, "image/jpeg"))
+                .collect();
+            let prompt = if self.config.video_prompt.trim().is_empty() {
+                crate::parser::video::DEFAULT_VIDEO_PROMPT
+            } else {
+                self.config.video_prompt.trim()
+            };
+            let description = vision
+                .describe_images(&images, prompt)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("Video {name}: vision request failed: {error}. {guidance}")
+                })?;
+            let content = description.content.trim();
+            if content.is_empty() {
+                anyhow::bail!("Video {name}: vision model returned no description. {guidance}");
+            }
+            let mut document = parser::new_document(
+                name,
+                format!(
+                    "<!--VIDEO_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{content}\n<!--VIDEO_END-->\n"
+                ),
+                mime,
+                data.len(),
+            );
+            document
+                .metadata
+                .insert("doc_type_kwd".to_string(), "video".to_string());
+            return Ok(document);
+        }
+
         // 图片 + 租户默认 image2text 模型：走视觉描述（对齐 RAGFlow
         // BMP/TIFF 转为 PNG；不按压缩字节数跳过有效小图。使用
         // `vision_llm_figure_describe_prompt.md` 提示词让多模态模型直接输出

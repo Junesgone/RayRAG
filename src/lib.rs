@@ -237,6 +237,9 @@ pub struct ParserConfig {
     pub table_context_size: usize,
     /// Enable image context extraction
     pub image_context_size: usize,
+    /// Video summarization prompt (`parser_config.video_prompt`); empty uses the
+    /// upstream default `Please summarize this video in proper sentences.`.
+    pub video_prompt: String,
     /// OCR language (default: "English")
     pub ocr_lang: String,
     /// Layout recognizer, including provider-backed PaddleOCR/OpenDataLoader/MinerU/SoMark/MonkeyOCRv2.
@@ -365,6 +368,7 @@ impl Default for ParserConfig {
             delimiter: "\n".to_string(),
             table_context_size: 256,
             image_context_size: 256,
+            video_prompt: String::new(),
             ocr_lang: "English".to_string(),
             layout_recognize: "Docling".to_string(),
             opendataloader_hybrid: None,

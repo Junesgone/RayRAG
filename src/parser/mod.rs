@@ -27,6 +27,7 @@ pub mod resume;
 pub mod somark;
 pub mod tcadp;
 pub mod txt;
+pub mod video;
 
 use crate::{Document, Result};
 use std::collections::HashMap;
@@ -179,6 +180,14 @@ pub fn mime_from_extension(name: &str) -> Option<&'static str> {
         "pcd" => Some("image/x-photo-cd"),
         "wmf" => Some("image/wmf"),
         "raw" => Some("image/x-raw"),
+        "mp4" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "avi" => Some("video/x-msvideo"),
+        "flv" => Some("video/x-flv"),
+        "mpeg" | "mpg" => Some("video/mpeg"),
+        "wmv" => Some("video/x-ms-wmv"),
+        "3gp" | "3gpp" => Some("video/3gpp"),
+        "mkv" => Some("video/x-matroska"),
         "wav" | "wave" => Some("audio/wav"),
         "mp3" => Some("audio/mpeg"),
         "ogg" | "oggvorbis" | "vorbis" => Some("audio/ogg"),

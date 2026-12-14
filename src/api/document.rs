@@ -3609,6 +3609,13 @@ fn mime_for_document(name: &str) -> &'static str {
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
         "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "mpeg" | "mpg" => "video/mpeg",
+        "wmv" => "video/x-ms-wmv",
+        "3gp" | "3gpp" => "video/3gpp",
+        "mkv" => "video/x-matroska",
         _ => "application/octet-stream",
     }
 }

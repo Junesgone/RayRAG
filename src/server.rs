@@ -1942,6 +1942,26 @@ fn validate_upload_path(name: &str, path: &FsPath) -> anyhow::Result<()> {
             0xce, 0x6c,
         ]),
         "webm" => starts_with(b"\x1a\x45\xdf\xa3"),
+        // Video: ISO-BMFF containers (mp4/mov/3gp) put `ftyp` or a QuickTime atom
+        // at offset 4; other containers have their own fixed magic.
+        "mp4" | "3gp" | "3gpp" => {
+            head.len() >= 8
+                && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free")
+        }
+        "mov" => {
+            head.len() >= 8
+                && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free")
+        }
+        "avi" => head.len() >= 12 && starts_with(b"RIFF") && &head[8..12] == b"AVI ",
+        "flv" => starts_with(b"FLV"),
+        "mpeg" | "mpg" => {
+            starts_with(&[0x00, 0x00, 0x01, 0xBA]) || starts_with(&[0x00, 0x00, 0x01, 0xB3])
+        }
+        "wmv" => starts_with(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]),
+        "mkv" => starts_with(b"\x1a\x45\xdf\xa3"),
         "webp" => head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP",
         "bmp" => starts_with(b"BM"),
         "tif" | "tiff" => {
