@@ -733,71 +733,108 @@ impl Pipeline {
             return Ok(document);
         }
 
-        // 图片 + 租户默认 image2text 模型：走视觉描述（对齐 RAGFlow
-        // BMP/TIFF 转为 PNG；不按压缩字节数跳过有效小图。使用
-        // `vision_llm_figure_describe_prompt.md` 提示词让多模态模型直接输出
-        // Markdown）。视觉模型未配置时尝试 FigureParser 的 OCR；没有可用
-        // 提取结果时必须报错，不能将元数据占位当成正文入库。
+        // 图片（对齐上游 `rag/app/picture.py`）：OCR 优先；OCR 文本超过阈值
+        // （英文 >32 词，其他语言 >32 字符）时直接使用并跳过视觉调用；短文本
+        // 由视觉模型补充描述后按 `ocr + "\n" + description` 合并。只有单一
+        // 客户端时退化为该客户端的结果。没有任何可用提取结果时必须报错，
+        // 不能将元数据占位当成正文入库。
         let mut vision_failure = if crate::ocr::supports_ocr(mime) {
             self.vision_config_error.clone()
         } else {
             None
         };
-        if crate::ocr::supports_ocr(mime)
-            && let Some(vision) = &self.vision
-        {
-            let prompt = crate::parser::figure::figure_describe_prompt();
-            match crate::parser::figure::describe_image_bytes(vision, data, mime, Some(&prompt))
-                .await
-            {
-                Ok(description) if !description.trim().is_empty() => {
-                    return Ok(parser::new_document(
-                        name,
-                        format!(
-                            "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{}\n<!--IMAGE_END-->\n",
-                            description.trim()
-                        ),
-                        mime,
-                        data.len(),
-                    ));
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        %name,
-                        "Vision model returned empty description; falling back to figure parser"
-                    );
-                    vision_failure = Some("image-to-text model returned no content".to_string());
-                }
-                Err(error) => {
-                    tracing::warn!(%error, %name, "Vision description failed; falling back to figure parser");
-                    vision_failure = Some(format!("image-to-text request failed: {error}"));
+        if crate::ocr::supports_ocr(mime) {
+            let mut ocr_text: Option<String> = None;
+            let mut ocr_failure: Option<String> = None;
+            if let Some(ocr) = &self.ocr {
+                match ocr.ocr(data).await {
+                    Ok(text) if !text.trim().is_empty() => {
+                        ocr_text = Some(text.trim().to_string());
+                    }
+                    Ok(_) => ocr_failure = Some("OCR returned no text".to_string()),
+                    Err(error) => ocr_failure = Some(format!("OCR request failed: {error}")),
                 }
             }
-        }
-        if crate::ocr::supports_ocr(mime)
-            && let Some(ocr) = &self.ocr
-        {
-            let text = ocr.ocr(data).await.map_err(|error| {
-                let vision_detail = vision_failure.as_deref().map_or(String::new(), |failure| {
-                    format!(" Vision model failure: {failure}.")
-                });
-                anyhow::anyhow!("Image {name}: OCR request failed: {error}.{vision_detail} Check RAYRAG_OCR_PROVIDER, RAYRAG_OCR_BASE_URL and provider credentials, or configure a working tenant image-to-text model. 图片解析失败，请检查 OCR 客户端地址、密钥和服务状态，或配置图像转文本模型。")
-            })?;
-            if text.trim().is_empty() {
+            let long_enough = match ocr_text.as_deref() {
+                Some(text) => {
+                    let tokens = crate::chunk::token_count(text);
+                    if text.chars().all(|c| {
+                        c.is_ascii()
+                            && (c.is_ascii_alphanumeric()
+                                || c.is_ascii_whitespace()
+                                || c.is_ascii_punctuation())
+                    }) {
+                        text.split_whitespace().count() > 32 || tokens > 32
+                    } else {
+                        text.chars().count() > 32 || tokens > 32
+                    }
+                }
+                None => false,
+            };
+            if let Some(text) = ocr_text.as_deref()
+                && long_enough
+            {
+                return Ok(parser::new_document(
+                    name,
+                    format!("<!--IMAGE_START-->\n{text}\n<!--IMAGE_END-->\n"),
+                    mime,
+                    data.len(),
+                ));
+            }
+            let mut vision_text: Option<String> = None;
+            if let Some(vision) = &self.vision {
+                let prompt = crate::parser::figure::figure_describe_prompt();
+                match crate::parser::figure::describe_image_bytes(vision, data, mime, Some(&prompt))
+                    .await
+                {
+                    Ok(description) if !description.trim().is_empty() => {
+                        vision_text = Some(description.trim().to_string());
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            %name,
+                            "Vision model returned empty description; falling back to figure parser"
+                        );
+                        vision_failure =
+                            Some("image-to-text model returned no content".to_string());
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %name, "Vision description failed; falling back to figure parser");
+                        vision_failure = Some(format!("image-to-text request failed: {error}"));
+                    }
+                }
+            }
+            if let Some(vision) = vision_text {
+                let content = match ocr_text {
+                    Some(ocr) => format!(
+                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{ocr}\n{vision}\n<!--IMAGE_END-->\n"
+                    ),
+                    None => format!(
+                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{vision}\n<!--IMAGE_END-->\n"
+                    ),
+                };
+                return Ok(parser::new_document(name, content, mime, data.len()));
+            }
+            if let Some(ocr) = ocr_text {
+                return Ok(parser::new_document(
+                    name,
+                    format!("<!--IMAGE_START-->\n{ocr}\n<!--IMAGE_END-->\n"),
+                    mime,
+                    data.len(),
+                ));
+            }
+            if let Some(ocr_failure) = ocr_failure {
                 let vision_detail = vision_failure.as_deref().map_or(String::new(), |failure| {
                     format!(" Vision model failure: {failure}.")
                 });
                 anyhow::bail!(
-                    "Image {name}: OCR returned no text.{vision_detail} Check the OCR client/model configuration or select a vision-capable image-to-text model. OCR 未返回文字，请检查客户端或图像转文本模型配置。"
+                    "Image {name}: {ocr_failure}.{vision_detail} Check RAYRAG_OCR_PROVIDER, RAYRAG_OCR_BASE_URL and provider credentials, or configure a working tenant image-to-text model. 图片解析失败，请检查 OCR 客户端地址、密钥和服务状态，或配置图像转文本模型。"
                 );
             }
-            return Ok(parser::new_document(
-                name,
-                format!("<!--IMAGE_START-->\n{}\n<!--IMAGE_END-->\n", text.trim()),
-                mime,
-                data.len(),
-            ));
+            // Neither a working OCR client nor a vision description: fall through
+            // to the figure parser so its configuration/decode guidance is reported.
         }
+
         // Audio must yield a transcription before it can enter the text index.
         if mime.starts_with("audio/") || mime == "application/ogg" {
             let guidance = "Configure RAYRAG_ASR_API_BASE, RAYRAG_ASR_MODEL and RAYRAG_ASR_API_KEY (if required), verify the client can reach /audio/transcriptions and that the model supports speech-to-text; then reparse. 请配置语音转文本客户端地址、模型和密钥，检查服务连接后重新解析。";

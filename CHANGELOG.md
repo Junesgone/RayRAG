@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.18] - 2026-12-15
+
+OCR-first image enrichment matching upstream `rag/app/picture.py`.
+
+### Image OCR-first ordering
+
+- Raster image parsing now runs OCR before the vision model: OCR text longer
+  than 32 units (words for ASCII/English text, characters otherwise) is used
+  as-is and skips the vision call; shorter OCR text is enriched as
+  `ocr + "\n" + description` in one image chunk.
+- When OCR fails or returns no text, the vision description is still used;
+  when the vision request fails, the OCR text is kept. A pipeline with only one
+  client configured keeps that client's result, and missing clients still fail
+  with OCR/vision configuration guidance.
+- Added a test proving long OCR text makes zero vision calls and short OCR text
+  is combined with the vision description; full library suite 2,649 passed.
+
 ## [0.130.17] - 2026-12-15
 
 Bedrock embeddings, HuggingFace TEI `/embed`, full-endpoint embedding bases, Bedrock `iam_role` rerank authentication through STS AssumeRole and Cohere native embeddings.

@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.17
+version               = 0.130.18
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = true
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.17: Bedrock embedding、HuggingFace TEI /embed、embedding base 规范化与共享 SigV4 模块；含 v0.130.16 的 Cohere 嵌入与 Bedrock iam_role。
+changelog             = v0.130.18: 图片解析 OCR 优先（长文本跳过视觉调用、短文本与视觉描述合并）；含 v0.130.17 的 Bedrock embedding 与 TEI /embed。
