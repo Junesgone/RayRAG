@@ -589,15 +589,29 @@ fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUO
                 let mut section = mineru_string_list(output.get("image_caption")).join("");
                 section.push('\n');
                 section.push_str(&mineru_string_list(output.get("image_footnote")).join(""));
+                append_vlm_description(&mut section, output);
+                (section, Some("image"))
+            }
+            // MinerU 3.4.x VLM backends emit chart blocks for figures; upstream
+            // routes them through the same image pipeline with chart_* fields.
+            "chart" => {
+                let mut section = mineru_string_list(output.get("chart_caption")).join("");
+                section.push('\n');
+                section.push_str(&mineru_string_list(output.get("chart_footnote")).join(""));
+                append_vlm_description(&mut section, output);
                 (section, Some("image"))
             }
             "code" => {
-                let mut section = output
+                let code_body = output
                     .get("code_body")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                section.push_str(&mineru_string_list(output.get("code_caption")).join("\n"));
+                    .unwrap_or_default();
+                let caption = mineru_string_list(output.get("code_caption")).join("\n");
+                let section = if caption.is_empty() {
+                    code_body.to_owned()
+                } else {
+                    format!("```{caption}\n{}\n```", strip_outer_fence(code_body))
+                };
                 (section, None)
             }
             "list" => (
@@ -642,6 +656,45 @@ fn mineru_string_list(value: Option<&Value>) -> Vec<&str> {
         .flatten()
         .filter_map(Value::as_str)
         .collect()
+}
+
+/// Append a VLM-generated image description (upstream `vlm_description`).
+fn append_vlm_description(section: &mut String, output: &Value) {
+    let description = output
+        .get("vlm_description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(description) = description else {
+        return;
+    };
+    if section.trim().is_empty() {
+        *section = description.to_string();
+    } else {
+        *section = format!("{}\n{description}", section.trim_end_matches('\n'));
+    }
+}
+
+/// Strip one complete outer Markdown fence when a code block carries a caption,
+/// matching upstream `_transfer_to_sections`'s outer-fence removal.
+fn strip_outer_fence(code: &str) -> &str {
+    let Some(rest) = code.strip_prefix("```") else {
+        return code;
+    };
+    let Some(first_line_end) = rest.find('\n') else {
+        return code;
+    };
+    let info = &rest[..first_line_end];
+    if info.contains('`') || info.contains('\r') {
+        return code;
+    }
+    let Some(body) = rest[first_line_end + 1..].strip_suffix("```") else {
+        return code;
+    };
+    let Some(body) = body.strip_suffix('\n') else {
+        return code;
+    };
+    body.strip_suffix('\r').unwrap_or(body)
 }
 
 fn sanitize_section_text(section: &str) -> Result<String> {

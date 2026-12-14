@@ -2,6 +2,42 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.15] - 2026-12-15
+
+DashScope/Tongyi native rerank, Voyage `top_k` rerank and MinerU section parity.
+
+### MinerU section parity
+
+- `chart` blocks (MinerU 3.4.x VLM backends) are no longer dropped: they are
+  rendered like images from `chart_caption` / `chart_footnote`.
+- `image`/`chart` blocks now include a `vlm_description` when present, and a
+  captioned `code` block is rendered as a Markdown fence with one outer fence
+  stripped, matching upstream `MinerU._transfer_to_sections`.
+
+### Voyage AI rerank
+
+- Rerankers on `voyageai.com` now send `top_k` (Voyage's coverage parameter)
+  instead of `top_n` on `/v1/rerank`, keeping the OpenAI-style `results` parsing.
+- Full library suite 2,643 passed.
+
+### Tongyi-Qianwen rerank
+
+### Tongyi-Qianwen rerank
+
+- Rerankers configured with a DashScope host (`dashscope.aliyuncs.com`,
+  `dashscope-intl.aliyuncs.com`) or a native `/services/rerank/` endpoint now call
+  the DashScope TextReRank REST API
+  (`/api/v1/services/rerank/text-rerank/text-rerank`) with
+  `input.query`/`input.documents` and `parameters.top_n`/`return_documents: false`,
+  matching upstream `QWenRerank`; other providers keep the OpenAI-compatible
+  `/rerank` route and a missing model name answers `DashScope/Tongyi rerank
+  requires a model name …`.
+- `output.results` (`index`, `relevance_score`) is validated for count, unique
+  in-range indices and finite scores before the standard normalization/sort/top-k.
+- The Tongyi-Qianwen provider preset now advertises the rerank capability and the
+  `gte-rerank-v2` / `qwen3-rerank` models.
+- Added routing, validation and missing-model tests; full library suite 2,642 passed.
+
 ## [0.130.14] - 2026-12-15
 
 Video parsing through sampled frames and the vision model.

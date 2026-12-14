@@ -221,6 +221,11 @@ enum RerankProtocol {
     /// AWS Bedrock `bedrock-agent-runtime` Rerank: JSON key carries
     /// `auth_mode`/`bedrock_region`/`bedrock_ak`/`bedrock_sk`; signed with SigV4.
     Bedrock,
+    /// DashScope/Tongyi native TextReRank REST API (upstream `QWenRerank`):
+    /// POST `.../api/v1/services/rerank/text-rerank/text-rerank`.
+    DashScope,
+    /// Voyage AI rerank: `/v1/rerank` with `top_k` (not `top_n`) for full coverage.
+    Voyage,
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -284,6 +289,16 @@ impl RemoteReranker {
             return RerankProtocol::Mws;
         }
         let base = self.base_url.to_ascii_lowercase();
+        // DashScope (Tongyi) rerank uses the native TextReRank REST API rather
+        // than an OpenAI-compatible /rerank endpoint.
+        if base.contains("dashscope") || base.contains("/services/rerank/") {
+            return RerankProtocol::DashScope;
+        }
+        // Voyage AI names the coverage parameter `top_k`; `top_n` is ignored or
+        // rejected, so it gets its own body shape.
+        if base.contains("voyageai.com") {
+            return RerankProtocol::Voyage;
+        }
         let model = self
             .model
             .as_deref()
@@ -307,6 +322,19 @@ impl RemoteReranker {
         if self.protocol() == RerankProtocol::Mws {
             return crate::mws::mws_endpoint_if_project(&self.base_url, "cohere/v2/rerank")
                 .unwrap_or_default();
+        }
+        if self.protocol() == RerankProtocol::DashScope {
+            if self.base_url.contains("/services/rerank/") {
+                return self.base_url.clone();
+            }
+            let origin = match self.base_url.split_once("://") {
+                Some((scheme, rest)) => {
+                    let host = rest.split('/').next().unwrap_or(rest);
+                    format!("{scheme}://{host}")
+                }
+                None => "https://dashscope.aliyuncs.com".to_string(),
+            };
+            return format!("{origin}/api/v1/services/rerank/text-rerank/text-rerank");
         }
         if self.protocol() == RerankProtocol::Bedrock {
             return match bedrock_rerank_credentials(self.api_key.as_deref()) {
@@ -499,6 +527,17 @@ impl Reranker for RemoteReranker {
         if protocol == RerankProtocol::Mws {
             crate::mws::require_mws_token(self.api_key.as_deref())?;
         }
+        if protocol == RerankProtocol::DashScope
+            && self
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            anyhow::bail!(
+                "DashScope/Tongyi rerank requires a model name (for example gte-rerank-v2 or qwen3-rerank). {RERANKER_GUIDANCE}"
+            );
+        }
         let mut body = match protocol {
             RerankProtocol::OpenAi | RerankProtocol::Mws => serde_json::json!({
                 "query": query,
@@ -516,10 +555,22 @@ impl Reranker for RemoteReranker {
                     .collect::<Vec<_>>(),
                 "top_n": documents.len(),
             }),
+            RerankProtocol::DashScope => serde_json::json!({
+                "model": self.model.clone().unwrap_or_default(),
+                "input": {"query": query, "documents": documents},
+                "parameters": {"top_n": documents.len(), "return_documents": false},
+            }),
+            RerankProtocol::Voyage => serde_json::json!({
+                "query": query,
+                "documents": documents,
+                "top_k": documents.len(),
+            }),
             RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
         };
-        if matches!(protocol, RerankProtocol::OpenAi | RerankProtocol::Mws)
-            && let Some(model) = &self.model
+        if matches!(
+            protocol,
+            RerankProtocol::OpenAi | RerankProtocol::Mws | RerankProtocol::Voyage
+        ) && let Some(model) = &self.model
         {
             body["model"] = serde_json::Value::String(model.clone());
         }
@@ -553,14 +604,18 @@ impl Reranker for RemoteReranker {
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
+                .or_else(|| json.get("message").and_then(|m| m.as_str()))
                 .unwrap_or("Unknown error");
             anyhow::bail!("Reranker API error ({status}): {err_msg}. {RERANKER_GUIDANCE}");
         }
 
         let mut ranked = match protocol {
-            RerankProtocol::OpenAi => parse_rerank_results(&json, documents.len())?,
+            RerankProtocol::OpenAi | RerankProtocol::Voyage => {
+                parse_rerank_results(&json, documents.len())?
+            }
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,
             RerankProtocol::Mws => parse_mws_rerank_results(&json, documents.len())?,
+            RerankProtocol::DashScope => parse_dashscope_rerank_results(&json, documents.len())?,
             RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
         };
         normalize_rerank_scores(&mut ranked);
@@ -814,6 +869,54 @@ fn parse_bedrock_results_into(json: &serde_json::Value, offset: usize, scores: &
             scores[position] = score as f32;
         }
     }
+}
+
+/// DashScope TextReRank response: `output.results = [{index, relevance_score}]`.
+fn parse_dashscope_rerank_results(
+    json: &serde_json::Value,
+    expected: usize,
+) -> Result<Vec<(usize, f32)>> {
+    let results = json
+        .pointer("/output/results")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid DashScope rerank response: missing 'output.results' array. {RERANKER_GUIDANCE}"
+            )
+        })?;
+    let mut ranked = Vec::with_capacity(results.len());
+    let mut seen = HashSet::new();
+    for entry in results {
+        let index = entry
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid DashScope rerank response: missing index in 'output.results'"
+                )
+            })? as usize;
+        let score = entry
+            .get("relevance_score")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid DashScope rerank response: missing relevance_score in 'output.results'"
+                )
+            })? as f32;
+        if index >= expected || !score.is_finite() || !seen.insert(index) {
+            anyhow::bail!(
+                "Invalid DashScope rerank response entry: index={index}, score={score}. {RERANKER_GUIDANCE}"
+            );
+        }
+        ranked.push((index, score));
+    }
+    if ranked.len() != expected {
+        anyhow::bail!(
+            "Invalid DashScope rerank response: expected {expected} scores, got {}. {RERANKER_GUIDANCE}",
+            ranked.len()
+        );
+    }
+    Ok(ranked)
 }
 
 fn parse_rerank_results(json: &serde_json::Value, expected: usize) -> Result<Vec<(usize, f32)>> {
