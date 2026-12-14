@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.20] - 2026-12-15
+
+Azure OpenAI chat, vision and embedding routing.
+
+### Azure OpenAI
+
+- Bases on `openai.azure.com` now resolve the deployment path from the
+  configured base (`/openai/deployments`, a deployment URL, `/openai` or the
+  bare endpoint) and call `/chat/completions` / `/embeddings` with an
+  `api-version` query and an `api-key` header instead of Bearer auth, for chat,
+  vision and embeddings.
+- The key field may be a JSON object `{api_key, api_version}` or a plain key
+  string; the API version defaults to `2024-02-01`, matching upstream
+  `_resolve_azure_credentials` / `AzureEmbed`.
+- Added endpoint/credential unit tests; full library suite 2,652 passed.
+
 ## [0.130.19] - 2026-12-15
 
 Voyage AI embedding `input_type`, full `/chat/completions` base URLs and coverage-note corrections.

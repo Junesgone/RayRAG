@@ -451,6 +451,20 @@ pub(crate) fn chat_completions_url(api_base: &str) -> String {
     format!("{base}/chat/completions")
 }
 
+/// Chat endpoint and optional auth header for OpenAI-compatible bases; Azure
+/// OpenAI bases use a deployment path, `api-version` query and `api-key` header.
+pub(crate) fn chat_endpoint_for(
+    api_base: &str,
+    model: &str,
+    api_key: &str,
+) -> (String, Option<(&'static str, String)>) {
+    if crate::azure_openai::is_azure_base(api_base) {
+        let (url, header, value) = crate::azure_openai::chat_endpoint(api_base, model, api_key);
+        return (url, Some((header, value)));
+    }
+    (chat_completions_url(api_base), None)
+}
+
 /// MWS calls require their bearer token; reject an empty one before the request
 /// so the failure names the missing token instead of an opaque HTTP 401.
 fn ensure_mws_token(api_base: &str, api_key: &str) -> Result<()> {
@@ -1478,11 +1492,17 @@ impl LlmClient {
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         body["stream"] = serde_json::json!(true);
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
-        let mut request = self
-            .client
-            .post(chat_completions_url(&self.config.api_base))
-            .json(&body);
-        if !self.config.api_key.is_empty() {
+        let (url, azure_auth) = chat_endpoint_for(
+            &self.config.api_base,
+            &self.config.model,
+            &self.config.api_key,
+        );
+        let mut request = self.client.post(url).json(&body);
+        if let Some((header, value)) = azure_auth {
+            if !value.is_empty() {
+                request = request.header(header, value);
+            }
+        } else if !self.config.api_key.is_empty() {
             request = request.bearer_auth(&self.config.api_key);
         }
         let response = request.send().await?;
@@ -1618,13 +1638,20 @@ impl LlmClient {
 
     async fn send_chat_request(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
-        let resp = self
-            .client
-            .post(chat_completions_url(&self.config.api_base))
-            .bearer_auth(&self.config.api_key)
-            .json(body)
-            .send()
-            .await?;
+        let (url, azure_auth) = chat_endpoint_for(
+            &self.config.api_base,
+            &self.config.model,
+            &self.config.api_key,
+        );
+        let mut request = self.client.post(url).json(body);
+        if let Some((header, value)) = azure_auth {
+            if !value.is_empty() {
+                request = request.header(header, value);
+            }
+        } else {
+            request = request.bearer_auth(&self.config.api_key);
+        }
+        let resp = request.send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

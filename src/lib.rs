@@ -68,6 +68,7 @@ pub mod arxiv;
 pub mod audio;
 pub mod auth;
 pub mod aws_sigv4;
+pub mod azure_openai;
 pub mod baidu;
 pub mod baidu_scholar;
 pub mod baike;

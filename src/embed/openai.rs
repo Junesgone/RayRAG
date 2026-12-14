@@ -32,6 +32,46 @@ struct EmbedRequest {
 }
 
 impl OpenAIEmbedder {
+    /// Azure OpenAI embeddings (upstream `AzureEmbed`): `api-key` header, a
+    /// deployment path and `api-version` from the JSON key or the default.
+    async fn embed_azure(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let (url, header, value) =
+            crate::azure_openai::embeddings_endpoint(&self.api_base, &self.model, &self.api_key);
+        let req = EmbedRequest {
+            model: self.model.clone(),
+            input: texts.iter().map(|t| t.to_string()).collect(),
+            input_type: None,
+        };
+        let mut builder = self.client.post(&url);
+        if !value.is_empty() {
+            builder = builder.header(header, value);
+        }
+        let resp = builder.json(&req).send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Azure embedding request failed: {}. {GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "Azure embedding API returned HTTP {}. {GUIDANCE}",
+                resp.status()
+            );
+        }
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            resp,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Azure embedding API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Azure embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
+    }
+
     /// HuggingFace TEI `/embed` (upstream `HuggingFaceEmbed`): a batch
     /// `{"inputs": [...]}` request answered by an array of vectors.
     async fn embed_tei(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -562,6 +602,9 @@ impl Embedder for OpenAIEmbedder {
         }
         if self.api_base.ends_with("/embed") {
             return self.embed_tei(texts).await;
+        }
+        if crate::azure_openai::is_azure_base(&self.api_base) {
+            return self.embed_azure(texts).await;
         }
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")

@@ -155,7 +155,11 @@ impl VisionClient {
         if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.config.api_key))?;
         }
-        let url = crate::llm::chat_completions_url(&self.config.api_base);
+        let (url, azure_auth) = crate::llm::chat_endpoint_for(
+            &self.config.api_base,
+            &self.config.model,
+            &self.config.api_key,
+        );
         let body = json!({
             "model": self.config.model,
             "messages": messages,
@@ -163,7 +167,11 @@ impl VisionClient {
         });
 
         let mut req = self.client.post(&url).json(&body);
-        if !self.config.api_key.is_empty() {
+        if let Some((header, value)) = azure_auth {
+            if !value.is_empty() {
+                req = req.header(header, value);
+            }
+        } else if !self.config.api_key.is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }
 
