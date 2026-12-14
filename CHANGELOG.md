@@ -2,6 +2,34 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.17] - 2026-12-15
+
+Bedrock embeddings, HuggingFace TEI `/embed`, full-endpoint embedding bases, Bedrock `iam_role` rerank authentication through STS AssumeRole and Cohere native embeddings.
+
+### TEI embedding and endpoint handling
+
+- An embedding base URL ending in `/embed` now uses the HuggingFace TEI
+  protocol: `POST {base}` with `{"inputs": [...]}` and an array-of-vectors
+  response (flat single vector accepted for one input), matching upstream
+  `HuggingFaceEmbed`.
+- A base URL already ending in `/embeddings` (upstream provider defaults often
+  include it) is now used as-is instead of appending `/embeddings` twice.
+- Added TEI response/endpoint tests; full library suite 2,648 passed.
+
+### Bedrock embedding
+
+- Bedrock JSON keys on the embedding client now call `bedrock-runtime`
+  `POST /model/{model}/invoke` with one text per call (matching upstream
+  `BedrockEmbed`): `amazon.*` models send `inputText` and read `embedding`,
+  `cohere.*` models send `texts` / `input_type: search_document` and read
+  `embeddings[0]`; other model families answer `expected an 'amazon.' or
+  `'cohere.' model`.
+- Auth modes `access_key_secret`, `assume_role` (environment), `iam_role`
+  (STS `AssumeRole`) and `bedrock_api_key` (Bearer, unsigned) are supported.
+- SigV4 signing, STS AssumeRole and credential helpers moved to a shared
+  `src/aws_sigv4.rs` module used by both rerank and embeddings.
+- Added key-validation and unsupported-family tests; full library suite 2,647 passed.
+
 ## [0.130.16] - 2026-12-15
 
 Bedrock `iam_role` rerank authentication through STS AssumeRole and Cohere native embeddings.

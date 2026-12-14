@@ -30,6 +30,178 @@ struct EmbedRequest {
 }
 
 impl OpenAIEmbedder {
+    /// HuggingFace TEI `/embed` (upstream `HuggingFaceEmbed`): a batch
+    /// `{"inputs": [...]}` request answered by an array of vectors.
+    async fn embed_tei(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let request = TeiEmbedRequest {
+            inputs: texts.iter().map(|text| text.to_string()).collect(),
+        };
+        let mut builder = self
+            .client
+            .post(&self.api_base)
+            .header("Content-Type", "application/json");
+        if !self.api_key.trim().is_empty() {
+            builder = builder.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let response = builder.json(&request).send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "TEI embedding request failed: {}. {GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "TEI embedding API returned HTTP {}. {GUIDANCE}",
+                response.status()
+            );
+        }
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "TEI embedding API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "TEI embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        parse_tei_embeddings(&body, texts.len())
+            .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
+    }
+
+    /// Bedrock embedding (upstream `BedrockEmbed`): one text per `invoke_model`
+    /// call; Titan uses `inputText` and `embedding`, Cohere uses `texts`/
+    /// `input_type` and `embeddings[0]`.
+    async fn embed_bedrock(&self, texts: &[&str], key: BedrockEmbedKey) -> Result<Vec<Vec<f32>>> {
+        let is_amazon = self.model.starts_with("amazon.");
+        let is_cohere = self.model.starts_with("cohere.");
+        if !is_amazon && !is_cohere {
+            anyhow::bail!(
+                "Bedrock embedding does not support model '{}' (expected an 'amazon.' or 'cohere.' model). {GUIDANCE}",
+                self.model
+            );
+        }
+        let (credentials, bearer) = match key.mode.as_str() {
+            "access_key_secret" => (
+                Some(crate::aws_sigv4::AwsCredentials {
+                    region: key.region.clone(),
+                    access_key: key.access_key.clone().unwrap_or_default(),
+                    secret_key: key.secret_key.clone().unwrap_or_default(),
+                    session_token: None,
+                }),
+                None,
+            ),
+            "assume_role" => (
+                Some(crate::aws_sigv4::env_credentials(
+                    &key.region,
+                    "assume_role",
+                )?),
+                None,
+            ),
+            "iam_role" => {
+                let role_arn = key.role_arn.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key")
+                })?;
+                (
+                    Some(crate::aws_sigv4::assume_role(&key.region, role_arn).await?),
+                    None,
+                )
+            }
+            "bedrock_api_key" => (None, Some(key.bearer_token.clone().unwrap_or_default())),
+            other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
+        };
+        let url = format!(
+            "https://bedrock-runtime.{}.amazonaws.com/model/{}/invoke",
+            key.region, self.model
+        );
+        let client = crate::common::cmd_timeout::model_client_for(&url);
+        let mut ordered = Vec::with_capacity(texts.len());
+        let mut dimension = None;
+        for text in texts {
+            let body = if is_amazon {
+                serde_json::json!({"inputText": text})
+            } else {
+                serde_json::json!({"texts": [text], "input_type": "search_document"})
+            };
+            let payload = serde_json::to_vec(&body)?;
+            let mut request = client.post(&url);
+            if let Some(token) = &bearer {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            } else if let Some(credentials) = &credentials {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default();
+                let headers = crate::aws_sigv4::sigv4_headers(
+                    "POST",
+                    &url,
+                    &key.region,
+                    "bedrock-runtime",
+                    credentials,
+                    &payload,
+                    now,
+                    "application/json",
+                )?;
+                for (name, value) in &headers {
+                    request = request.header(name, value);
+                }
+            }
+            let response = request.body(payload).send().await.map_err(|error| {
+                anyhow::anyhow!(
+                    "Bedrock embedding request failed: {}. {GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+            let status = response.status();
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| text.chars().take(200).collect());
+                anyhow::bail!("Bedrock embedding API error ({status}): {message}. {GUIDANCE}");
+            }
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Bedrock embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Bedrock embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+                )
+            })?;
+            let vector = if is_cohere {
+                body.get("embeddings")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(flatten_embedding)
+            } else {
+                body.get("embedding").and_then(flatten_embedding)
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Bedrock embedding response for model '{}' has no usable vector. {GUIDANCE}",
+                    self.model
+                )
+            })?;
+            if vector.len() != *dimension.get_or_insert(vector.len()) {
+                anyhow::bail!(
+                    "Bedrock embedding API returned inconsistent vector dimensions. {GUIDANCE}"
+                );
+            }
+            ordered.push(vector);
+        }
+        Ok(ordered)
+    }
+
     /// Cohere embedding (upstream `CoHereEmbed`): `/v2/embed` in batches of
     /// 16 with `input_type: search_document`, `embedding_types: ["float"]`
     /// and `truncate: END`.
@@ -217,6 +389,53 @@ fn parse_cohere_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> 
     Ok(ordered)
 }
 
+/// Append `/embeddings` unless the configured base URL already points at the
+/// embeddings endpoint (upstream provider bases often include it).
+fn embeddings_endpoint(api_base: &str) -> String {
+    if api_base.ends_with("/embeddings") {
+        api_base.to_string()
+    } else {
+        format!("{api_base}/embeddings")
+    }
+}
+
+/// HuggingFace TEI `/embed` response: an array of vectors (or, for a single
+/// input, one flat vector).
+fn parse_tei_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let items = body
+        .as_array()
+        .context("TEI embedding response is not a JSON array")?;
+    if count == 1 && items.first().is_some_and(Value::is_number) {
+        let vector =
+            flatten_embedding(body).context("TEI embedding response has an invalid vector")?;
+        return Ok(vec![vector]);
+    }
+    if items.len() != count {
+        bail!(
+            "TEI embedding API returned {} items for {count} texts",
+            items.len()
+        );
+    }
+    let mut dimension = None;
+    let mut ordered = Vec::with_capacity(count);
+    for (position, item) in items.iter().enumerate() {
+        let vector = flatten_embedding(item).with_context(|| {
+            format!("TEI embedding item {position} has an invalid or empty vector")
+        })?;
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!("TEI embedding API returned inconsistent vector dimensions at item {position}");
+        }
+        ordered.push(vector);
+    }
+    Ok(ordered)
+}
+
+#[derive(Serialize)]
+struct TeiEmbedRequest {
+    inputs: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct CohereEmbedRequest {
     model: String,
@@ -226,18 +445,120 @@ struct CohereEmbedRequest {
     truncate: &'static str,
 }
 
+/// Bedrock embedding key parsed from a Bedrock JSON provider key.
+#[derive(Debug)]
+struct BedrockEmbedKey {
+    mode: String,
+    region: String,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    role_arn: Option<String>,
+    bearer_token: Option<String>,
+}
+
+/// Detect and validate a Bedrock JSON key. `None` means the key is not
+/// Bedrock-shaped and the OpenAI-compatible path applies.
+fn bedrock_embed_key(api_key: &str) -> Option<Result<BedrockEmbedKey>> {
+    let value: Value = serde_json::from_str(api_key.trim()).ok()?;
+    let object = value.as_object()?;
+    if !object.contains_key("auth_mode") && !object.contains_key("bedrock_region") {
+        return None;
+    }
+    Some(parse_bedrock_embed_key(object))
+}
+
+fn parse_bedrock_embed_key(object: &serde_json::Map<String, Value>) -> Result<BedrockEmbedKey> {
+    use anyhow::bail;
+    let field = |name: &str| -> Option<String> {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let Some(mode) = field("auth_mode") else {
+        bail!("Bedrock auth_mode must be provided in the key");
+    };
+    let Some(region) = field("bedrock_region") else {
+        bail!("Bedrock region must be provided in the key");
+    };
+    if !crate::aws_sigv4::valid_region(&region) {
+        bail!("Provided region_name '{region}' doesn't match a supported format.");
+    }
+    match mode.as_str() {
+        "access_key_secret" => {
+            let Some(access_key) = field("bedrock_ak") else {
+                bail!("Bedrock access key must be provided in the key");
+            };
+            let Some(secret_key) = field("bedrock_sk") else {
+                bail!("Bedrock secret key must be provided in the key");
+            };
+            Ok(BedrockEmbedKey {
+                mode,
+                region,
+                access_key: Some(access_key),
+                secret_key: Some(secret_key),
+                role_arn: None,
+                bearer_token: None,
+            })
+        }
+        "iam_role" => {
+            let Some(role_arn) = field("aws_role_arn") else {
+                bail!("Bedrock aws_role_arn must be provided in the key");
+            };
+            Ok(BedrockEmbedKey {
+                mode,
+                region,
+                access_key: None,
+                secret_key: None,
+                role_arn: Some(role_arn),
+                bearer_token: None,
+            })
+        }
+        "assume_role" => Ok(BedrockEmbedKey {
+            mode,
+            region,
+            access_key: None,
+            secret_key: None,
+            role_arn: None,
+            bearer_token: None,
+        }),
+        "bedrock_api_key" => {
+            let Some(token) = field("bedrock_api_key") else {
+                bail!("Bedrock API key must be provided");
+            };
+            Ok(BedrockEmbedKey {
+                mode,
+                region,
+                access_key: None,
+                secret_key: None,
+                role_arn: None,
+                bearer_token: Some(token),
+            })
+        }
+        other => bail!("Unsupported Bedrock auth_mode: {other}"),
+    }
+}
+
 #[async_trait::async_trait]
 impl Embedder for OpenAIEmbedder {
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(key) = bedrock_embed_key(&self.api_key) {
+            return self.embed_bedrock(texts, key?).await;
+        }
         if is_cohere_embed_base(&self.api_base) {
             return self.embed_cohere(texts).await;
         }
+        if self.api_base.ends_with("/embed") {
+            return self.embed_tei(texts).await;
+        }
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
-            .unwrap_or_else(|| format!("{}/embeddings", self.api_base));
+            .unwrap_or_else(|| embeddings_endpoint(&self.api_base));
         if crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.api_key))?;
         }
