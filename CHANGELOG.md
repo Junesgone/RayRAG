@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.22] - 2026-12-15
+
+Jina AI native embeddings with v4 multi-vector pooling.
+
+### Jina AI embeddings
+
+- Embedding requests to `jina.ai` hosts now use the native `/embeddings`
+  request shape (`{"input":[{"text": …}]}`), adding
+  `task: retrieval.passage` and `truncate: true` for v3/v4 models and
+  `return_multivector: true` for v4, whose token vectors are mean-pooled like
+  upstream `JinaMultiVecEmbed`.
+- Added Jina response/multivector parsing and request serialization tests; full
+  library suite 2,655 passed.
+
 ## [0.130.21] - 2026-12-15
 
 Cohere chat compatibility-layer routing and v1 rerank endpoint.

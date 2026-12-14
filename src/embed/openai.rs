@@ -32,6 +32,59 @@ struct EmbedRequest {
 }
 
 impl OpenAIEmbedder {
+    /// Jina AI embeddings (upstream `JinaMultiVecEmbed`): `{"input":[{"text":…}]}`
+    /// with `task: retrieval.passage` / `truncate` for v3/v4 and
+    /// `return_multivector: true` mean-pooled for v4.
+    async fn embed_jina(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = embeddings_endpoint(&self.api_base);
+        let multivector = self.model.contains("v4");
+        let task_supported = multivector || self.model.contains("v3");
+        let request = JinaEmbedRequest {
+            model: self.model.clone(),
+            input: texts
+                .iter()
+                .map(|text| JinaInput {
+                    text: (*text).to_string(),
+                })
+                .collect(),
+            task: task_supported.then_some("retrieval.passage"),
+            truncate: task_supported.then_some(true),
+            return_multivector: multivector.then_some(true),
+        };
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Jina embedding request failed: {}. {GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Jina embedding API returned HTTP {}. {GUIDANCE}",
+                response.status()
+            );
+        }
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Jina embedding API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Jina embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        parse_jina_embeddings(&body, texts.len(), multivector)
+            .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
+    }
+
     /// Azure OpenAI embeddings (upstream `AzureEmbed`): `api-key` header, a
     /// deployment path and `api-version` from the JSON key or the default.
     async fn embed_azure(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -431,6 +484,97 @@ fn parse_cohere_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> 
     Ok(ordered)
 }
 
+/// Jina AI hosts use the native multimodal `/embeddings` request shape and
+/// return multi-vector `embeddings` for v4 models.
+fn is_jina_embed_base(api_base: &str) -> bool {
+    api_base.to_ascii_lowercase().contains("jina.ai")
+}
+
+#[derive(Serialize)]
+struct JinaInput {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct JinaEmbedRequest {
+    model: String,
+    input: Vec<JinaInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_multivector: Option<bool>,
+}
+
+/// Jina `/embeddings` response: `data[].embedding` for v2/v3 and
+/// `data[].embeddings` (token vectors, mean-pooled like upstream) for v4.
+fn parse_jina_embeddings(
+    body: &Value,
+    expected: usize,
+    multivector: bool,
+) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .context("Jina embedding response is missing the data array")?;
+    if items.len() != expected {
+        bail!(
+            "Jina embedding API returned {} items for {expected} texts",
+            items.len()
+        );
+    }
+    let mut ordered = Vec::with_capacity(expected);
+    let mut dimension = None;
+    for (position, item) in items.iter().enumerate() {
+        let vector = if multivector {
+            let rows = item
+                .get("embeddings")
+                .and_then(Value::as_array)
+                .with_context(|| {
+                    format!("Jina embedding item {position} has no multivector embeddings")
+                })?;
+            let mut sum: Vec<f32> = Vec::new();
+            for row in rows {
+                let vector = flatten_embedding(row).with_context(|| {
+                    format!("Jina embedding item {position} has an invalid token vector")
+                })?;
+                if sum.is_empty() {
+                    sum = vec![0.0; vector.len()];
+                }
+                if sum.len() != vector.len() {
+                    bail!(
+                        "Jina embedding item {position} returned inconsistent token vector dimensions"
+                    );
+                }
+                for (slot, value) in sum.iter_mut().zip(vector.iter()) {
+                    *slot += value;
+                }
+            }
+            if sum.is_empty() {
+                bail!("Jina embedding item {position} returned an empty multivector");
+            }
+            let count = rows.len() as f32;
+            for slot in &mut sum {
+                *slot /= count;
+            }
+            sum
+        } else {
+            item.get("embedding")
+                .and_then(flatten_embedding)
+                .with_context(|| {
+                    format!("Jina embedding item {position} has an invalid or empty vector")
+                })?
+        };
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!("Jina embedding API returned inconsistent vector dimensions at item {position}");
+        }
+        ordered.push(vector);
+    }
+    Ok(ordered)
+}
+
 /// Voyage AI hosts expect `input_type` on `/v1/embeddings`.
 fn is_voyage_embed_base(api_base: &str) -> bool {
     api_base.to_ascii_lowercase().contains("voyageai.com")
@@ -605,6 +749,9 @@ impl Embedder for OpenAIEmbedder {
         }
         if crate::azure_openai::is_azure_base(&self.api_base) {
             return self.embed_azure(texts).await;
+        }
+        if is_jina_embed_base(&self.api_base) {
+            return self.embed_jina(texts).await;
         }
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
