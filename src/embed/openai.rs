@@ -121,7 +121,12 @@ impl Embedder for OpenAIEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/embeddings", self.api_base);
+        // An MWS project root routes through the provider's `/openai/v1` gateway.
+        let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
+            .unwrap_or_else(|| format!("{}/embeddings", self.api_base));
+        if crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1").is_some() {
+            crate::mws::require_mws_token(Some(&self.api_key))?;
+        }
         let req = EmbedRequest {
             model: self.model.clone(),
             input: texts.iter().map(|t| t.to_string()).collect(),

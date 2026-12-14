@@ -9,7 +9,9 @@
 
 use crate::Result;
 use crate::search::{HybridSearchResult, SearchResult};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -213,6 +215,12 @@ enum RerankProtocol {
     /// NVIDIA retrieval reranking: `query: {text}`, `passages: [{text}]`,
     /// response `rankings: [{index, logit}]`.
     Nvidia,
+    /// MWS GPT Model Hub Cohere-compatible reranker: a project root in
+    /// `base_url` routes to `/cohere/v2/rerank` with strict result validation.
+    Mws,
+    /// AWS Bedrock `bedrock-agent-runtime` Rerank: JSON key carries
+    /// `auth_mode`/`bedrock_region`/`bedrock_ak`/`bedrock_sk`; signed with SigV4.
+    Bedrock,
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -265,6 +273,16 @@ impl RemoteReranker {
     }
 
     fn protocol(&self) -> RerankProtocol {
+        // A Bedrock JSON key is unambiguous: `auth_mode`/`bedrock_*` fields are
+        // part of upstream `BedrockRerank`'s key protocol.
+        if bedrock_rerank_key(self.api_key.as_deref()).is_some() {
+            return RerankProtocol::Bedrock;
+        }
+        // An MWS project root (`/projects/<project>`) is unambiguous; upstream
+        // `MWSRerank` addresses `/cohere/v2/rerank` under it.
+        if crate::mws::normalize_mws_project_url(Some(&self.base_url)).is_ok() {
+            return RerankProtocol::Mws;
+        }
         let base = self.base_url.to_ascii_lowercase();
         let model = self
             .model
@@ -285,6 +303,19 @@ impl RemoteReranker {
     fn endpoint(&self) -> String {
         if self.protocol() == RerankProtocol::Nvidia {
             return self.nvidia_endpoint();
+        }
+        if self.protocol() == RerankProtocol::Mws {
+            return crate::mws::mws_endpoint_if_project(&self.base_url, "cohere/v2/rerank")
+                .unwrap_or_default();
+        }
+        if self.protocol() == RerankProtocol::Bedrock {
+            return match bedrock_rerank_credentials(self.api_key.as_deref()) {
+                Ok(credentials) => format!(
+                    "https://bedrock-agent-runtime.{}.amazonaws.com/rerank",
+                    credentials.region
+                ),
+                Err(_) => String::new(),
+            };
         }
         if self.base_url.ends_with("/rerank") {
             return self.base_url.clone();
@@ -324,6 +355,129 @@ impl RemoteReranker {
             }
         })
     }
+
+    /// AWS Bedrock `bedrock-agent-runtime` Rerank (upstream `BedrockRerank`):
+    /// batches of 1,000 sources, SigV4-signed and paginated by `nextToken`.
+    async fn bedrock_rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        let credentials = bedrock_rerank_credentials(self.api_key.as_deref())?;
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Bedrock rerank requires a model name such as amazon.rerank-v1:0 or cohere.rerank-v3-5:0"
+                )
+            })?;
+        let region = credentials.region.clone();
+        let model_arn = format!("arn:aws:bedrock:{region}::foundation-model/{model}");
+        let url = format!("https://bedrock-agent-runtime.{region}.amazonaws.com/rerank");
+        let client = crate::common::cmd_timeout::model_client_for(&url);
+        let mut scores = vec![0f32; documents.len()];
+        for (offset, batch) in documents.chunks(1000).enumerate() {
+            let sources: Vec<serde_json::Value> = batch
+                .iter()
+                .map(|text| {
+                    serde_json::json!({
+                        "type": "INLINE",
+                        "inlineDocumentSource": {"type": "TEXT", "textDocument": {"text": text}}
+                    })
+                })
+                .collect();
+            let configuration = serde_json::json!({
+                "type": "BEDROCK_RERANKING_MODEL",
+                "bedrockRerankingConfiguration": {
+                    "numberOfResults": batch.len(),
+                    "modelConfiguration": {"modelArn": model_arn},
+                }
+            });
+            let mut next_token: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                anyhow::ensure!(pages <= 1000, "Bedrock rerank pagination did not terminate");
+                let mut body = serde_json::json!({
+                    "queries": [{"type": "TEXT", "textQuery": {"text": query}}],
+                    "sources": sources,
+                    "rerankingConfiguration": configuration,
+                });
+                if let Some(token) = &next_token {
+                    body["nextToken"] = serde_json::Value::String(token.clone());
+                }
+                let payload = serde_json::to_vec(&body)?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default();
+                let headers = sigv4_headers(
+                    "POST",
+                    &url,
+                    &region,
+                    "bedrock-agent-runtime",
+                    &credentials,
+                    &payload,
+                    now,
+                )?;
+                let mut request = client.post(&url);
+                for (name, value) in &headers {
+                    request = request.header(name, value);
+                }
+                let response = request.body(payload).send().await.map_err(|error| {
+                    anyhow::anyhow!(
+                        "Bedrock rerank request failed: {}. {RERANKER_GUIDANCE}",
+                        error.without_url()
+                    )
+                })?;
+                let status = response.status();
+                let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+                    response,
+                    crate::common::cmd_timeout::body_limit_bytes(),
+                    "Bedrock rerank",
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Bedrock rerank response failed (HTTP {status}): {error}. {RERANKER_GUIDANCE}"
+                    )
+                })?;
+                if !status.is_success() {
+                    let message = json
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| json.get("Message").and_then(serde_json::Value::as_str))
+                        .unwrap_or("Unknown error");
+                    anyhow::bail!(
+                        "Bedrock rerank error ({status}): {message}. {RERANKER_GUIDANCE}"
+                    );
+                }
+                parse_bedrock_results_into(&json, offset, &mut scores);
+                next_token = json
+                    .get("nextToken")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_string);
+                if next_token.is_none() {
+                    break;
+                }
+            }
+        }
+        let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+        normalize_rerank_scores(&mut ranked);
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked.truncate(top_k.min(documents.len()));
+        Ok(ranked)
+    }
 }
 
 #[async_trait::async_trait]
@@ -338,9 +492,15 @@ impl Reranker for RemoteReranker {
             return Ok(Vec::new());
         }
         let protocol = self.protocol();
+        if protocol == RerankProtocol::Bedrock {
+            return self.bedrock_rerank(query, documents, top_k).await;
+        }
         let url = self.endpoint();
+        if protocol == RerankProtocol::Mws {
+            crate::mws::require_mws_token(self.api_key.as_deref())?;
+        }
         let mut body = match protocol {
-            RerankProtocol::OpenAi => serde_json::json!({
+            RerankProtocol::OpenAi | RerankProtocol::Mws => serde_json::json!({
                 "query": query,
                 "documents": documents,
                 // RAGFlow asks every provider for scores covering all input
@@ -356,8 +516,9 @@ impl Reranker for RemoteReranker {
                     .collect::<Vec<_>>(),
                 "top_n": documents.len(),
             }),
+            RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
         };
-        if protocol == RerankProtocol::OpenAi
+        if matches!(protocol, RerankProtocol::OpenAi | RerankProtocol::Mws)
             && let Some(model) = &self.model
         {
             body["model"] = serde_json::Value::String(model.clone());
@@ -399,6 +560,8 @@ impl Reranker for RemoteReranker {
         let mut ranked = match protocol {
             RerankProtocol::OpenAi => parse_rerank_results(&json, documents.len())?,
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,
+            RerankProtocol::Mws => parse_mws_rerank_results(&json, documents.len())?,
+            RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
         };
         normalize_rerank_scores(&mut ranked);
         ranked.sort_by(|left, right| {
@@ -409,6 +572,247 @@ impl Reranker for RemoteReranker {
         });
         ranked.truncate(top_k.min(documents.len()));
         Ok(ranked)
+    }
+}
+
+/// AWS credentials resolved from a Bedrock JSON API key (upstream `BedrockRerank`).
+#[derive(Debug, Clone)]
+struct BedrockCredentials {
+    region: String,
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+}
+
+/// The `auth_mode`/`bedrock_*` key fields identify a Bedrock credential object.
+fn bedrock_rerank_key(api_key: Option<&str>) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let value: serde_json::Value = serde_json::from_str(api_key?).ok()?;
+    let object = value.as_object()?.clone();
+    [
+        "auth_mode",
+        "bedrock_region",
+        "bedrock_ak",
+        "bedrock_sk",
+        "aws_role_arn",
+    ]
+    .iter()
+    .any(|field| object.contains_key(*field))
+    .then_some(object)
+}
+
+fn bedrock_rerank_credentials(api_key: Option<&str>) -> Result<BedrockCredentials> {
+    let object = bedrock_rerank_key(api_key)
+        .ok_or_else(|| anyhow::anyhow!("Bedrock auth_mode must be provided in the key"))?;
+    let field = |name: &str| -> Option<String> {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mode = field("auth_mode")
+        .ok_or_else(|| anyhow::anyhow!("Bedrock auth_mode must be provided in the key"))?;
+    let region = field("bedrock_region")
+        .ok_or_else(|| anyhow::anyhow!("Bedrock region must be provided in the key"))?;
+    if !valid_bedrock_region(&region) {
+        anyhow::bail!("Provided region_name '{region}' doesn't match a supported format.");
+    }
+    match mode.as_str() {
+        "access_key_secret" => {
+            let access_key = field("bedrock_ak")
+                .ok_or_else(|| anyhow::anyhow!("Bedrock access key must be provided in the key"))?;
+            let secret_key = field("bedrock_sk")
+                .ok_or_else(|| anyhow::anyhow!("Bedrock secret key must be provided in the key"))?;
+            Ok(BedrockCredentials {
+                region,
+                access_key,
+                secret_key,
+                session_token: None,
+            })
+        }
+        "assume_role" => {
+            let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Bedrock assume_role requires AWS_ACCESS_KEY_ID in the environment"
+                    )
+                })?;
+            let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Bedrock assume_role requires AWS_SECRET_ACCESS_KEY in the environment"
+                    )
+                })?;
+            let session_token = std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            Ok(BedrockCredentials {
+                region,
+                access_key,
+                secret_key,
+                session_token,
+            })
+        }
+        "iam_role" => anyhow::bail!(
+            "Bedrock iam_role authentication requires STS AssumeRole, which is not supported for rerank yet; use access_key_secret or assume_role"
+        ),
+        "bedrock_api_key" => {
+            anyhow::bail!("Bedrock API key authentication is not supported for rerank")
+        }
+        other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
+    }
+}
+
+/// botocore `validate_region_name`: `[a-z]{2}(-gov)?-[a-z]+-\d`.
+fn valid_bedrock_region(region: &str) -> bool {
+    let parts: Vec<&str> = region.split('-').collect();
+    let okay = |prefix: &str, middle: &str, digit: &str| {
+        prefix.len() == 2
+            && prefix.chars().all(|c| c.is_ascii_lowercase())
+            && !middle.is_empty()
+            && middle.chars().all(|c| c.is_ascii_lowercase())
+            && digit.len() == 1
+            && digit.chars().all(|c| c.is_ascii_digit())
+    };
+    match parts.as_slice() {
+        [prefix, middle, digit] => okay(prefix, middle, digit),
+        [prefix, gov, middle, digit] => *gov == "gov" && okay(prefix, middle, digit),
+        _ => false,
+    }
+}
+
+/// AWS SigV4 headers for one JSON POST (the Bedrock Agent Runtime service).
+fn sigv4_headers(
+    method: &str,
+    url: &str,
+    region: &str,
+    service: &str,
+    credentials: &BedrockCredentials,
+    body: &[u8],
+    now_secs: u64,
+) -> Result<Vec<(String, String)>> {
+    let parsed = url::Url::parse(url)
+        .map_err(|error| anyhow::anyhow!("invalid Bedrock rerank URL {url}: {error}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("no host in Bedrock rerank URL {url}"))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let amz_date = amz_date_utc(now_secs);
+    let date = &amz_date[..8];
+    let mut headers: Vec<(String, String)> = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("host".to_string(), host),
+        ("x-amz-date".to_string(), amz_date.clone()),
+    ];
+    if let Some(token) = &credentials.session_token {
+        headers.push(("x-amz-security-token".to_string(), token.clone()));
+    }
+    headers.sort_by(|left, right| left.0.cmp(&right.0));
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
+        .collect();
+    let signed_headers: String = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let payload_hash = hex::encode(Sha256::digest(body));
+    // Bedrock rerank URLs carry no query string; the canonical query is empty.
+    let canonical_query = parsed.query().unwrap_or_default();
+    let canonical_request = format!(
+        "{method}\n{}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
+        parsed.path()
+    );
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{}", credentials.secret_key).as_bytes(),
+        date.as_bytes(),
+    )?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    headers.push((
+        "authorization".to_string(),
+        format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            credentials.access_key
+        ),
+    ));
+    Ok(headers)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("invalid HMAC key for Bedrock signing"))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// Format UTC as `YYYYMMDD'T'HHMMSS'Z'` without chrono.
+fn amz_date_utc(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Howard Hinnant's civil-from-days algorithm (proleptic Gregorian).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Bedrock returns `results: [{index, relevanceScore}]`; scores map back to the
+/// batch's global positions. Malformed entries are skipped (upstream logs and continues).
+fn parse_bedrock_results_into(json: &serde_json::Value, offset: usize, scores: &mut [f32]) {
+    let Some(results) = json.get("results").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for item in results {
+        let Some(index) = item.get("index").and_then(serde_json::Value::as_u64) else {
+            tracing::warn!("Bedrock rerank result without an index; skipping");
+            continue;
+        };
+        let Some(score) = item
+            .get("relevanceScore")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+        else {
+            tracing::warn!(
+                index,
+                "Bedrock rerank result without a finite score; skipping"
+            );
+            continue;
+        };
+        let position = offset + index as usize;
+        if position < scores.len() {
+            scores[position] = score as f32;
+        }
     }
 }
 
@@ -426,6 +830,64 @@ fn parse_nvidia_rankings(json: &serde_json::Value, expected: usize) -> Result<Ve
         )
     })?;
     parse_ranked_entries(rankings, expected, "logit", "rankings")
+}
+
+/// Upstream `MWSRerank._compute_rank` validation: exactly one result per input
+/// document, unique in-range indices and finite relevance scores.
+fn parse_mws_rerank_results(
+    json: &serde_json::Value,
+    expected: usize,
+) -> Result<Vec<(usize, f32)>> {
+    let Some(results) = json.get("results").and_then(serde_json::Value::as_array) else {
+        anyhow::bail!("MWS returned 0 rerank results for {expected} documents");
+    };
+    let count = results.len();
+    if count != expected {
+        anyhow::bail!("MWS returned {count} rerank results for {expected} documents");
+    }
+    let mut rank = vec![0f32; expected];
+    let mut seen = HashSet::new();
+    for item in results {
+        let index_value = item
+            .get("index")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let index = match index_value.as_i64() {
+            Some(value)
+                if value >= 0 && (value as usize) < expected && seen.insert(value as usize) =>
+            {
+                value as usize
+            }
+            _ => anyhow::bail!(
+                "unexpected MWS rerank index: {}",
+                mws_debug_value(&index_value)
+            ),
+        };
+        let score_value = item
+            .get("relevance_score")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let score = match score_value.as_f64() {
+            Some(value) if value.is_finite() => value as f32,
+            _ => anyhow::bail!(
+                "unexpected MWS rerank relevance_score at index {index}: {}",
+                mws_debug_value(&score_value)
+            ),
+        };
+        rank[index] = score;
+    }
+    Ok(rank.into_iter().enumerate().collect())
+}
+
+/// Python-style rendering for the MWS validation messages (`None`, `True`, `'x'`).
+fn mws_debug_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "None".to_string(),
+        serde_json::Value::Bool(true) => "True".to_string(),
+        serde_json::Value::Bool(false) => "False".to_string(),
+        serde_json::Value::String(text) => format!("'{text}'"),
+        other => other.to_string(),
+    }
 }
 
 fn parse_ranked_entries(

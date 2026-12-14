@@ -54,6 +54,15 @@ pub fn mws_api_url(base_url: Option<&str>, endpoint: &str) -> Result<String> {
     ))
 }
 
+/// If `base_url` is a valid MWS project root, build the endpoint URL under it
+/// (`openai/v1/chat/completions`, `openai/v1/embeddings`, `cohere/v2/rerank`, ...);
+/// otherwise `None`, so callers keep their own URL rules.
+pub fn mws_endpoint_if_project(base_url: &str, endpoint: &str) -> Option<String> {
+    normalize_mws_project_url(Some(base_url))
+        .ok()
+        .map(|root| format!("{root}/{}", endpoint.trim_start_matches('/')))
+}
+
 /// Return a normalized MWS bearer token or reject an empty value.
 pub fn require_mws_token(token: Option<&str>) -> Result<String> {
     let value = token.unwrap_or_default().trim();

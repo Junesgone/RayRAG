@@ -434,6 +434,22 @@ fn anthropic_endpoint(api_base: &str) -> String {
     format!("{base}/v1/messages")
 }
 
+/// OpenAI-compatible chat completions URL; an MWS project root routes through
+/// the provider's `/openai/v1` gateway (upstream `MWS` chat model).
+fn chat_completions_url(api_base: &str) -> String {
+    crate::mws::mws_endpoint_if_project(api_base, "openai/v1/chat/completions")
+        .unwrap_or_else(|| format!("{}/chat/completions", api_base.trim_end_matches('/')))
+}
+
+/// MWS calls require their bearer token; reject an empty one before the request
+/// so the failure names the missing token instead of an opaque HTTP 401.
+fn ensure_mws_token(api_base: &str, api_key: &str) -> Result<()> {
+    if crate::mws::mws_endpoint_if_project(api_base, "openai/v1").is_some() {
+        crate::mws::require_mws_token(Some(api_key))?;
+    }
+    Ok(())
+}
+
 /// Split system messages out and coalesce consecutive same-role messages;
 /// Anthropic requires the system prompt in its own top-level field and rejects
 /// some adjacent role patterns.
@@ -671,6 +687,377 @@ fn parse_anthropic_chat_completion(json: &serde_json::Value) -> Result<ChatCompl
     Ok(ChatCompletion { content, usage })
 }
 
+/// Convert OpenAI-style function tool definitions into Anthropic Messages API tools.
+fn anthropic_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            let name = function.get("name").and_then(serde_json::Value::as_str)?;
+            let input_schema = function
+                .get("parameters")
+                .cloned()
+                .filter(|value| value.is_object())
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            let mut mapped = serde_json::json!({
+                "name": name,
+                "input_schema": input_schema,
+            });
+            if let Some(description) = function
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                && !description.is_empty()
+            {
+                mapped["description"] = serde_json::Value::String(description.to_string());
+            }
+            Some(mapped)
+        })
+        .collect()
+}
+
+fn push_anthropic_blocks(
+    output: &mut Vec<(String, Vec<serde_json::Value>)>,
+    role: &str,
+    mut blocks: Vec<serde_json::Value>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some((last_role, last_blocks)) = output.last_mut()
+        && last_role == role
+    {
+        last_blocks.append(&mut blocks);
+        return;
+    }
+    output.push((role.to_string(), blocks));
+}
+
+/// Map the tool-calling conversation onto Anthropic content blocks: assistant
+/// `tool_use` blocks and user `tool_result` blocks, with adjacent same-role
+/// messages merged the way the Messages API expects.
+fn anthropic_tool_messages(
+    messages: &[ToolChatMessage],
+) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut output: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        match role.as_str() {
+            "system" | "developer" => {
+                if !content.is_empty() {
+                    system_parts.push(content.to_string());
+                }
+            }
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({"type": "text", "text": content}));
+                }
+                for call in &message.tool_calls {
+                    let input = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                        .ok()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.function.name,
+                        "input": input,
+                    }));
+                }
+                push_anthropic_blocks(&mut output, "assistant", blocks);
+            }
+            "tool" => {
+                let block = serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": content,
+                });
+                push_anthropic_blocks(&mut output, "user", vec![block]);
+            }
+            _ => {
+                if !content.is_empty() {
+                    push_anthropic_blocks(
+                        &mut output,
+                        "user",
+                        vec![serde_json::json!({"type": "text", "text": content})],
+                    );
+                }
+            }
+        }
+    }
+    let messages = output
+        .into_iter()
+        .map(|(role, blocks)| serde_json::json!({"role": role, "content": blocks}))
+        .collect();
+    let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+    (system, messages)
+}
+
+fn build_anthropic_tool_request_body(
+    config: &LlmConfig,
+    messages: &[ToolChatMessage],
+    tools: &[serde_json::Value],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let (system, messages) = anthropic_tool_messages(messages);
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "max_tokens": generation.max_tokens,
+        "messages": messages,
+        "temperature": generation.temperature,
+        "top_p": generation.top_p,
+    });
+    if let Some(system) = system {
+        body["system"] = serde_json::Value::String(system);
+    }
+    let mapped = anthropic_tools(tools);
+    if !mapped.is_empty() {
+        body["tools"] = serde_json::Value::Array(mapped);
+        body["tool_choice"] = serde_json::json!({"type": "auto"});
+    }
+    body
+}
+
+fn parse_anthropic_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(blocks) = json.get("content").and_then(serde_json::Value::as_array) {
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                        content.push_str(text);
+                    }
+                }
+                Some("tool_use") => {
+                    let id = block
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let name = block
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let input = block
+                        .get("input")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    tool_calls.push(ToolCall {
+                        id: id.to_string(),
+                        kind: "function".to_string(),
+                        function: ToolFunctionCall {
+                            name: name.to_string(),
+                            arguments: input.to_string(),
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let usage = json.get("usage").and_then(|usage| {
+        TokenUsage {
+            prompt_tokens: usage
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+            completion_tokens: usage
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+            total_tokens: 0,
+        }
+        .normalized()
+    });
+    Ok(ToolChatCompletion {
+        content,
+        tool_calls,
+        usage,
+    })
+}
+
+/// Split the tool-calling conversation into Responses API input items: plain
+/// messages, assistant `function_call` items and `function_call_output` results.
+fn responses_tool_input(messages: &[ToolChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut instructions: Vec<String> = Vec::new();
+    let mut input: Vec<serde_json::Value> = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        match role.as_str() {
+            "system" | "developer" => {
+                if !content.is_empty() {
+                    instructions.push(content.to_string());
+                }
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    input.push(serde_json::json!({"role": "assistant", "content": content}));
+                }
+                for call in &message.tool_calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    }));
+                }
+            }
+            "tool" => {
+                input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "output": content,
+                }));
+            }
+            _ => {
+                if !content.is_empty() {
+                    input.push(serde_json::json!({"role": "user", "content": content}));
+                }
+            }
+        }
+    }
+    let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
+    (instructions, input)
+}
+
+fn build_responses_tool_request_body(
+    config: &LlmConfig,
+    messages: &[ToolChatMessage],
+    tools: &[serde_json::Value],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let (instructions, input) = responses_tool_input(messages);
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "input": input,
+        "max_output_tokens": generation.max_tokens,
+        "temperature": generation.temperature,
+        "top_p": generation.top_p,
+    });
+    if let Some(instructions) = instructions {
+        body["instructions"] = serde_json::Value::String(instructions);
+    }
+    let mut mapped: Vec<serde_json::Value> = Vec::new();
+    if is_deepseek_endpoint(&config.api_base) {
+        if config.deepseek.web_search {
+            mapped.push(serde_json::json!({"type": "deepseek_web_search"}));
+        }
+        if config.deepseek.read_url {
+            mapped.push(serde_json::json!({"type": "deepseek_read_url"}));
+        }
+    }
+    for tool in tools {
+        let function = tool.get("function").unwrap_or(tool);
+        let Some(name) = function.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let mut mapped_tool = serde_json::json!({"type": "function", "name": name});
+        if let Some(description) = function
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            && !description.is_empty()
+        {
+            mapped_tool["description"] = serde_json::Value::String(description.to_string());
+        }
+        if let Some(parameters) = function.get("parameters").filter(|value| value.is_object()) {
+            mapped_tool["parameters"] = parameters.clone();
+        }
+        mapped.push(mapped_tool);
+    }
+    if !mapped.is_empty() {
+        body["tools"] = serde_json::Value::Array(mapped);
+        body["tool_choice"] = serde_json::Value::String("auto".into());
+    }
+    body
+}
+
+fn parse_responses_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(output) = json.get("output").and_then(serde_json::Value::as_array) {
+        for item in output {
+            match item.get("type").and_then(serde_json::Value::as_str) {
+                Some("message") => {
+                    if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
+                        for part in parts {
+                            if matches!(
+                                part.get("type").and_then(serde_json::Value::as_str),
+                                Some("output_text" | "text")
+                            ) && let Some(text) =
+                                part.get("text").and_then(serde_json::Value::as_str)
+                            {
+                                content.push_str(text);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| item.get("id").and_then(serde_json::Value::as_str))
+                        .unwrap_or_default();
+                    let name = item
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let arguments = item
+                        .get("arguments")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("{}");
+                    tool_calls.push(ToolCall {
+                        id: call_id.to_string(),
+                        kind: "function".to_string(),
+                        function: ToolFunctionCall {
+                            name: name.to_string(),
+                            arguments: arguments.to_string(),
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if content.is_empty()
+        && let Some(text) = json.get("output_text").and_then(serde_json::Value::as_str)
+    {
+        content = text.to_string();
+    }
+    let usage = json.get("usage").and_then(|usage| {
+        TokenUsage {
+            prompt_tokens: usage
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+            completion_tokens: usage
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+            total_tokens: usage
+                .get("total_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+        }
+        .normalized()
+    });
+    Ok(ToolChatCompletion {
+        content,
+        tool_calls,
+        usage,
+    })
+}
+
 /// LLM client for OpenAI-compatible APIs.
 #[derive(Clone)]
 pub struct LlmClient {
@@ -825,6 +1212,75 @@ impl LlmClient {
         request
     }
 
+    async fn anthropic_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        let body = build_anthropic_tool_request_body(&self.config, messages, tools, generation);
+        let response = self
+            .anthropic_request(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Anthropic API request failed: {}", error.without_url())
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Anthropic API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Anthropic API response failed (HTTP {status}): {error}")
+        })?;
+        if !status.is_success() {
+            let message = json
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Unknown error");
+            anyhow::bail!("Anthropic API error ({status}): {message}");
+        }
+        parse_anthropic_tool_chat_completion(&json)
+    }
+
+    async fn responses_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        let body = build_responses_tool_request_body(&self.config, messages, tools, generation);
+        let response = self
+            .responses_request(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Responses API request failed: {}", error.without_url())
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Responses API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Responses API response failed (HTTP {status}): {error}")
+        })?;
+        if !status.is_success() {
+            let message = json
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| json.get("message").and_then(serde_json::Value::as_str))
+                .unwrap_or("Unknown error");
+            anyhow::bail!("Responses API error ({status}): {message}");
+        }
+        parse_responses_tool_chat_completion(&json)
+    }
+
     async fn responses_chat_completion(
         &self,
         messages: &[ChatMessage],
@@ -963,7 +1419,8 @@ impl LlmClient {
         parse_openai_chat_completion(&json)
     }
 
-    /// Run one OpenAI-compatible tool-calling round.
+    /// Run one tool-calling round: OpenAI-compatible, Anthropic Messages or the
+    /// OpenAI Responses API depending on the configured base URL.
     ///
     /// Passing an empty tool list deliberately omits `tools` and `tool_choice`;
     /// Agent uses that shape for the fixed max-round fallback request while
@@ -1010,9 +1467,10 @@ impl LlmClient {
             .collect::<Vec<_>>();
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         body["stream"] = serde_json::json!(true);
+        ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
         let mut request = self
             .client
-            .post(format!("{}/chat/completions", self.config.api_base))
+            .post(chat_completions_url(&self.config.api_base))
             .json(&body);
         if !self.config.api_key.is_empty() {
             request = request.bearer_auth(&self.config.api_key);
@@ -1109,11 +1567,19 @@ impl LlmClient {
         patch: GenerationParamsPatch,
     ) -> Result<ToolChatCompletion> {
         let generation = self.config.generation.merged(patch);
-        anyhow::ensure!(
-            matches!(self.chat_protocol(), ChatProtocol::OpenAi),
-            "Native {:?} tool calling is not supported by this build yet; configure an OpenAI-compatible gateway for tool-using agents",
-            self.chat_protocol()
-        );
+        match self.chat_protocol() {
+            ChatProtocol::Anthropic => {
+                return self
+                    .anthropic_tool_completion(messages, tools, generation)
+                    .await;
+            }
+            ChatProtocol::Responses => {
+                return self
+                    .responses_tool_completion(messages, tools, generation)
+                    .await;
+            }
+            ChatProtocol::OpenAi => {}
+        }
         let public_messages = messages
             .iter()
             .map(serde_json::to_value)
@@ -1141,9 +1607,10 @@ impl LlmClient {
     }
 
     async fn send_chat_request(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
         let resp = self
             .client
-            .post(format!("{}/chat/completions", self.config.api_base))
+            .post(chat_completions_url(&self.config.api_base))
             .bearer_auth(&self.config.api_key)
             .json(body)
             .send()

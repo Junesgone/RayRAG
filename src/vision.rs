@@ -107,10 +107,19 @@ impl VisionClient {
     }
 
     async fn describe_inner(&self, image: &str, prompt: Option<&str>) -> Result<VisionDescription> {
-        let url = format!(
-            "{}/chat/completions",
-            self.config.api_base.trim_end_matches('/')
-        );
+        if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
+            crate::mws::require_mws_token(Some(&self.config.api_key))?;
+        }
+        let url = crate::mws::mws_endpoint_if_project(
+            &self.config.api_base,
+            "openai/v1/chat/completions",
+        )
+        .unwrap_or_else(|| {
+            format!(
+                "{}/chat/completions",
+                self.config.api_base.trim_end_matches('/')
+            )
+        });
         let body = json!({
             "model": self.config.model,
             "messages": self.vision_messages(image, prompt),

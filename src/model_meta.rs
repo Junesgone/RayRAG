@@ -565,6 +565,11 @@ async fn discover_ollama_models(
 }
 
 fn model_list_url(dialect: ProviderDialect, api_base: &str) -> Result<Url> {
+    // An MWS project root exposes its model list under `/openai/v1/models`.
+    if let Some(url) = crate::mws::mws_endpoint_if_project(api_base, "openai/v1/models") {
+        return Url::parse(&url)
+            .map_err(|error| anyhow::anyhow!("invalid MWS API URL {url}: {error}"));
+    }
     let base = parse_http_base(api_base)?;
     match dialect {
         ProviderDialect::VolcEngine => {

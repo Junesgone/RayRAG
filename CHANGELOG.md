@@ -2,6 +2,56 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.12] - 2026-12-15
+
+Native tool calling for Anthropic Messages and the OpenAI Responses API, MWS
+project-root provider routing and AWS Bedrock SigV4 reranking.
+
+### AWS Bedrock rerank
+
+- A Bedrock JSON API key (`auth_mode` / `bedrock_region` / `bedrock_ak` /
+  `bedrock_sk`, with or without `aws_role_arn`) now selects the Bedrock Agent
+  Runtime Rerank API (`https://bedrock-agent-runtime.<region>.amazonaws.com/rerank`,
+  model ARN `arn:aws:bedrock:<region>::foundation-model/<model>`), signed with AWS
+  SigV4 (single-chunk payload hash).
+- Requests use 1,000-source batches with `nextToken` pagination, matching upstream
+  `BedrockRerank`, and map `results[].relevanceScore` back to global document
+  positions.
+- Credential modes: `access_key_secret` (static keys) and `assume_role`
+  (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`).
+  Missing `auth_mode`/region, invalid regions, `bedrock_api_key`, unknown modes
+  and unsupported `iam_role` answer upstream-style errors instead of failing at
+  the network.
+- Added credential, SigV4 reference-vector (Python cross-checked) and result-mapping
+  tests; full library suite 2,628 passed.
+
+### MWS provider routing
+
+- An MWS project root (`https://<host>/projects/<project>`) now resolves to the
+  provider's documented endpoints: `/cohere/v2/rerank` for rerankers,
+  `/openai/v1/chat/completions` for chat (including streaming and tool calls),
+  `/openai/v1/embeddings` for embeddings, the vision chat endpoint and
+  `/openai/v1/models` for model discovery, matching upstream `rag/llm/mws_utils.py`.
+- Chat, embedding, vision and rerank requests reject an empty MWS token with the
+  upstream message `MWS Token is required` instead of an opaque HTTP 401.
+- MWS rerank responses use upstream's strict validation: one result per document,
+  unique in-range indices and finite relevance scores, with upstream's error wording.
+- Added unit tests for endpoint routing, token checks and result validation; full
+  library suite 2,625 passed.
+
+### LLM tool calling
+
+- `tool_chat_completion_with_generation` no longer rejects Anthropic and Responses
+  endpoints: it maps the tool-calling conversation onto Anthropic content blocks
+  (`tool_use` / `tool_result`, top-level `system`, `input_schema` tool definitions,
+  `tool_choice: {"type": "auto"}`) and Responses input items (`function_call` /
+  `function_call_output`, flat function tool definitions, DeepSeek server tools kept),
+  then maps `tool_use` / `function_call` responses back into `ToolCall`s with usage.
+- Agents and Canvas workflows can now use native tools with Claude and
+  OpenAI Responses models instead of requiring an OpenAI-compatible gateway.
+- Added request/response unit tests and local mock-HTTP round-trip tests; full
+  library suite 2,619 passed.
+
 ## [0.130.11] - 2026-12-14
 
 Document rename propagates to the chunk index and linked workspace files, and dataset
