@@ -324,6 +324,17 @@ impl RemoteReranker {
             return crate::mws::mws_endpoint_if_project(&self.base_url, "cohere/v2/rerank")
                 .unwrap_or_default();
         }
+        if self.base_url.to_ascii_lowercase().contains("cohere.com") {
+            // Upstream `CoHereRerank` uses the Cohere v1 rerank endpoint.
+            let origin = match self.base_url.split_once("://") {
+                Some((scheme, rest)) => {
+                    let host = rest.split('/').next().unwrap_or(rest);
+                    format!("{scheme}://{host}")
+                }
+                None => "https://api.cohere.com".to_string(),
+            };
+            return format!("{origin}/v1/rerank");
+        }
         if self.protocol() == RerankProtocol::DashScope {
             if self.base_url.contains("/services/rerank/") {
                 return self.base_url.clone();

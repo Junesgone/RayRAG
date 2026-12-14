@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.21] - 2026-12-15
+
+Cohere chat compatibility-layer routing and v1 rerank endpoint.
+
+### Cohere chat and rerank
+
+- Cohere chat requests now resolve to the OpenAI-compatible
+  `/compatibility/v1/chat/completions` endpoint, including for the legacy
+  `https://api.cohere.com/v1` base; the Cohere provider preset base URL is now
+  `https://api.cohere.com/compatibility/v1` (embeddings still use `/v2/embed`, already
+  handled by the Cohere embed client).
+- Cohere hosts use the Cohere v1 `/v1/rerank` endpoint for rerank, matching
+  upstream `CoHereRerank`; other providers keep the OpenAI-compatible route.
+- Added chat/rerank routing tests; full library suite 2,654 passed.
+
 ## [0.130.20] - 2026-12-15
 
 Azure OpenAI chat, vision and embedding routing.

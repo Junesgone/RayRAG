@@ -655,7 +655,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "Cohere",
         name: "Cohere",
-        base_url: "https://api.cohere.com/v1",
+        base_url: "https://api.cohere.com/compatibility/v1",
         api_key_env: "COHERE_API_KEY",
         dialect: ProviderDialect::OpenAiCompatible,
         domestic: false,
@@ -669,7 +669,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "rerank-multilingual-v3.0",
             "embed-english-v3.0",
         ],
-        note: "Cohere chat/rerank/embedding",
+        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank",
     },
     ProviderPreset {
         id: "Jina",

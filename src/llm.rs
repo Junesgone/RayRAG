@@ -462,6 +462,15 @@ pub(crate) fn chat_endpoint_for(
         let (url, header, value) = crate::azure_openai::chat_endpoint(api_base, model, api_key);
         return (url, Some((header, value)));
     }
+    let lower = api_base.to_ascii_lowercase();
+    // Cohere's OpenAI-compatible chat lives under `/compatibility/v1`; the
+    // provider's `/v1` base still resolves there (upstream uses LiteLLM's
+    // Cohere provider for chat).
+    if lower.contains("cohere.com") && !lower.contains("/compatibility/") {
+        let base = api_base.trim().trim_end_matches('/');
+        let origin = base.strip_suffix("/v1").unwrap_or(base);
+        return (format!("{origin}/compatibility/v1/chat/completions"), None);
+    }
     (chat_completions_url(api_base), None)
 }
 
