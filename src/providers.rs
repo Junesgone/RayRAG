@@ -931,7 +931,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat],
         models: &["anthropic.claude-sonnet-4-20250514"],
-        note: "AWS Bedrock; 需 AWS 签名, 建议经 OpenAI 兼容网关接入",
+        note: "AWS Bedrock 原生 Converse API（聊天/流式/工具，AWS SigV4 或 Bedrock API Key）",
     },
     ProviderPreset {
         id: "Google Cloud",

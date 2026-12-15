@@ -293,6 +293,9 @@ pub struct NewAgentSession<'a> {
 pub struct LlmConfig {
     /// API base URL (OpenAI-compatible)
     pub api_base: String,
+    /// Optional Bedrock runtime base URL override (custom endpoint or tests);
+    /// when empty the regional AWS endpoint is derived from `bedrock_region`.
+    pub bedrock_endpoint: Option<String>,
     /// API key
     pub api_key: String,
     /// Model name
@@ -375,6 +378,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             api_base: "https://api.minimaxi.com/v1".into(),
+            bedrock_endpoint: None,
             api_key: String::new(),
             model: "MiniMax-M3".into(),
             generation: GenerationParams::default(),
@@ -394,6 +398,7 @@ enum ChatProtocol {
     OpenAi,
     Anthropic,
     Responses,
+    Bedrock,
 }
 
 pub(crate) fn is_anthropic_endpoint(api_base: &str) -> bool {
@@ -432,6 +437,522 @@ pub(crate) fn anthropic_endpoint(api_base: &str) -> String {
         return format!("{base}/messages");
     }
     format!("{base}/v1/messages")
+}
+
+const BEDROCK_GUIDANCE: &str =
+    "Check the AWS region, auth mode, credentials/role permissions and network access, then retry.";
+
+/// Bedrock provider key parsed from the JSON API key the Bedrock modal stores
+/// (`auth_mode`, `bedrock_region`, credentials/role/API key).
+#[derive(Debug, Clone)]
+pub(crate) struct BedrockChatKey {
+    mode: String,
+    region: String,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    role_arn: Option<String>,
+    bearer_token: Option<String>,
+}
+
+/// Detect and validate a Bedrock JSON key. `None` means the key is not
+/// Bedrock-shaped and another chat protocol applies.
+pub(crate) fn bedrock_chat_key(api_key: &str) -> Option<Result<BedrockChatKey>> {
+    let value: serde_json::Value = serde_json::from_str(api_key.trim()).ok()?;
+    let object = value.as_object()?;
+    if !object.contains_key("auth_mode") && !object.contains_key("bedrock_region") {
+        return None;
+    }
+    Some(parse_bedrock_chat_key(object))
+}
+
+fn parse_bedrock_chat_key(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BedrockChatKey> {
+    use anyhow::bail;
+    let field = |name: &str| -> Option<String> {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let Some(mode) = field("auth_mode") else {
+        bail!("Bedrock auth_mode must be provided in the key");
+    };
+    let Some(region) = field("bedrock_region") else {
+        bail!("Bedrock region must be provided in the key");
+    };
+    if !crate::aws_sigv4::valid_region(&region) {
+        bail!("Provided region_name '{region}' doesn't match a supported format.");
+    }
+    let mut key = BedrockChatKey {
+        mode: mode.clone(),
+        region,
+        access_key: None,
+        secret_key: None,
+        role_arn: None,
+        bearer_token: None,
+    };
+    match mode.as_str() {
+        "access_key_secret" => {
+            let Some(access_key) = field("bedrock_ak") else {
+                bail!("Bedrock access key must be provided in the key");
+            };
+            let Some(secret_key) = field("bedrock_sk") else {
+                bail!("Bedrock secret key must be provided in the key");
+            };
+            key.access_key = Some(access_key);
+            key.secret_key = Some(secret_key);
+        }
+        "iam_role" => {
+            let Some(role_arn) = field("aws_role_arn") else {
+                bail!("Bedrock aws_role_arn must be provided in the key");
+            };
+            key.role_arn = Some(role_arn);
+        }
+        "assume_role" => {}
+        "bedrock_api_key" => {
+            let Some(token) = field("bedrock_api_key") else {
+                bail!("Bedrock API key must be provided");
+            };
+            key.bearer_token = Some(token);
+        }
+        other => bail!("Unsupported Bedrock auth_mode: {other}"),
+    }
+    Ok(key)
+}
+
+/// True for AWS Bedrock runtime bases or Bedrock-shaped JSON keys.
+pub(crate) fn is_bedrock_chat_endpoint(api_base: &str, api_key: &str) -> bool {
+    let base = api_base.trim().to_ascii_lowercase();
+    base.contains("bedrock-runtime.") || bedrock_chat_key(api_key).is_some()
+}
+
+fn percent_encode_path_segment(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+#[derive(Debug, Clone)]
+enum BedrockAuth {
+    SigV4(crate::aws_sigv4::AwsCredentials),
+    Bearer(String),
+}
+
+fn bedrock_converse_url(config: &LlmConfig, region: &str, stream: bool) -> String {
+    let action = if stream {
+        "converse-stream"
+    } else {
+        "converse"
+    };
+    let model = percent_encode_path_segment(&config.model);
+    let base = config
+        .bedrock_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://bedrock-runtime.{region}.amazonaws.com"));
+    format!("{}/model/{model}/{action}", base.trim_end_matches('/'))
+}
+
+fn bedrock_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut output: Vec<(String, String)> = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        if role == "system" || role == "developer" {
+            system_parts.push(content.to_string());
+            continue;
+        }
+        let role = if role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        if let Some((last_role, last_content)) = output.last_mut()
+            && last_role == role
+        {
+            last_content.push_str("\n\n");
+            last_content.push_str(content);
+            continue;
+        }
+        output.push((role.to_string(), content.to_string()));
+    }
+    let messages = output
+        .into_iter()
+        .map(|(role, content)| serde_json::json!({"role": role, "content": [{"text": content}]}))
+        .collect();
+    let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+    (system, messages)
+}
+
+fn bedrock_inference_config(generation: GenerationParams) -> serde_json::Value {
+    serde_json::json!({
+        "maxTokens": generation.max_tokens,
+        "temperature": generation.temperature,
+        "topP": generation.top_p,
+    })
+}
+
+fn build_bedrock_converse_body(
+    messages: &[ChatMessage],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let (system, messages) = bedrock_messages(messages);
+    let mut body = serde_json::json!({
+        "messages": messages,
+        "inferenceConfig": bedrock_inference_config(generation),
+    });
+    if let Some(system) = system {
+        body["system"] = serde_json::json!([{"text": system}]);
+    }
+    body
+}
+
+fn push_bedrock_message(
+    output: &mut Vec<(String, Vec<serde_json::Value>)>,
+    role: &str,
+    blocks: Vec<serde_json::Value>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some((last_role, last_blocks)) = output.last_mut()
+        && last_role == role
+    {
+        last_blocks.extend(blocks);
+        return;
+    }
+    output.push((role.to_string(), blocks));
+}
+
+fn bedrock_tool_messages(messages: &[ToolChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut output: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        match role.as_str() {
+            "system" | "developer" => {
+                if !content.is_empty() {
+                    system_parts.push(content.to_string());
+                }
+            }
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({"text": content}));
+                }
+                for call in &message.tool_calls {
+                    let input = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                        .ok()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    blocks.push(serde_json::json!({
+                        "toolUse": {
+                            "toolUseId": call.id,
+                            "name": call.function.name,
+                            "input": input,
+                        }
+                    }));
+                }
+                push_bedrock_message(&mut output, "assistant", blocks);
+            }
+            "tool" => {
+                let block = serde_json::json!({
+                    "toolResult": {
+                        "toolUseId": message.tool_call_id.clone().unwrap_or_default(),
+                        "content": [{"text": content}],
+                    }
+                });
+                push_bedrock_message(&mut output, "user", vec![block]);
+            }
+            _ => {
+                if !content.is_empty() {
+                    push_bedrock_message(
+                        &mut output,
+                        "user",
+                        vec![serde_json::json!({"text": content})],
+                    );
+                }
+            }
+        }
+    }
+    let messages = output
+        .into_iter()
+        .map(|(role, blocks)| serde_json::json!({"role": role, "content": blocks}))
+        .collect();
+    let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+    (system, messages)
+}
+
+fn bedrock_tool_config(tools: &[serde_json::Value]) -> Option<serde_json::Value> {
+    let mut mapped: Vec<serde_json::Value> = Vec::new();
+    for tool in tools {
+        let function = tool.get("function").unwrap_or(tool);
+        let Some(name) = function.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let mut spec = serde_json::json!({"name": name});
+        if let Some(description) = function
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            spec["description"] = serde_json::Value::String(description.to_string());
+        }
+        let schema = function
+            .get("parameters")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+        spec["inputSchema"] = serde_json::json!({"json": schema});
+        mapped.push(serde_json::json!({"toolSpec": spec}));
+    }
+    (!mapped.is_empty()).then(|| serde_json::json!({"tools": mapped, "toolChoice": {"auto": {}}}))
+}
+
+fn build_bedrock_tool_request_body(
+    messages: &[ToolChatMessage],
+    tools: &[serde_json::Value],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let (system, messages) = bedrock_tool_messages(messages);
+    let mut body = serde_json::json!({
+        "messages": messages,
+        "inferenceConfig": bedrock_inference_config(generation),
+    });
+    if let Some(system) = system {
+        body["system"] = serde_json::json!([{"text": system}]);
+    }
+    if let Some(tool_config) = bedrock_tool_config(tools) {
+        body["toolConfig"] = tool_config;
+    }
+    body
+}
+
+fn bedrock_token_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
+    TokenUsage {
+        prompt_tokens: usage
+            .get("inputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+        completion_tokens: usage
+            .get("outputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+        total_tokens: usage
+            .get("totalTokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+    }
+    .normalized()
+}
+
+fn bedrock_stop_reason_is_filtered(json: &serde_json::Value) -> bool {
+    matches!(
+        json.get("stopReason").and_then(serde_json::Value::as_str),
+        Some("content_filtered" | "guardrail_intervened")
+    )
+}
+
+fn parse_bedrock_converse(json: &serde_json::Value) -> Result<ChatCompletion> {
+    let mut content = String::new();
+    if let Some(blocks) = json
+        .pointer("/output/message/content")
+        .and_then(serde_json::Value::as_array)
+    {
+        for block in blocks {
+            if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                content.push_str(text);
+            }
+        }
+    }
+    if content.is_empty() {
+        content = if bedrock_stop_reason_is_filtered(json) {
+            CONTENT_REFUSAL_MESSAGE.to_string()
+        } else {
+            "(empty response)".to_string()
+        };
+    }
+    let usage = json.get("usage").and_then(bedrock_token_usage);
+    Ok(ChatCompletion { content, usage })
+}
+
+fn parse_bedrock_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(blocks) = json
+        .pointer("/output/message/content")
+        .and_then(serde_json::Value::as_array)
+    {
+        for block in blocks {
+            if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                content.push_str(text);
+            }
+            if let Some(tool_use) = block.get("toolUse") {
+                let id = tool_use
+                    .get("toolUseId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let name = tool_use
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let input = tool_use
+                    .get("input")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                tool_calls.push(ToolCall {
+                    id: id.to_string(),
+                    kind: "function".to_string(),
+                    function: ToolFunctionCall {
+                        name: name.to_string(),
+                        arguments: input.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(ToolChatCompletion {
+        content,
+        tool_calls,
+        usage: json.get("usage").and_then(bedrock_token_usage),
+    })
+}
+
+/// Parse the headers of one AWS EventStream frame; only string headers are
+/// kept (`:event-type`, `:message-type`, `:exception-type`).
+fn parse_bedrock_event_headers(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let name_len = bytes[index] as usize;
+        index += 1;
+        if index + name_len + 1 > bytes.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&bytes[index..index + name_len]).to_string();
+        index += name_len;
+        let kind = bytes[index];
+        index += 1;
+        let value = match kind {
+            0 => "true".to_string(),
+            1 => "false".to_string(),
+            2 if index < bytes.len() => {
+                index += 1;
+                String::new()
+            }
+            3 if index + 2 <= bytes.len() => {
+                index += 2;
+                String::new()
+            }
+            4 if index + 4 <= bytes.len() => {
+                index += 4;
+                String::new()
+            }
+            5 if index + 8 <= bytes.len() => {
+                index += 8;
+                String::new()
+            }
+            6 => {
+                if index + 2 > bytes.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
+                index += 2;
+                if index + len > bytes.len() {
+                    break;
+                }
+                index += len;
+                String::new()
+            }
+            7 => {
+                if index + 2 > bytes.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
+                index += 2;
+                if index + len > bytes.len() {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&bytes[index..index + len]).to_string();
+                index += len;
+                text
+            }
+            8 if index + 8 <= bytes.len() => {
+                index += 8;
+                String::new()
+            }
+            9 if index + 16 <= bytes.len() => {
+                index += 16;
+                String::new()
+            }
+            _ => break,
+        };
+        headers.push((name, value));
+    }
+    headers
+}
+
+/// Take one complete AWS EventStream frame off `buffer` and return its JSON
+/// payload; `Ok(None)` means more bytes are needed. Exception frames become an
+/// error naming the exception type (Bedrock throttling/validation failures).
+fn next_bedrock_event(buffer: &mut Vec<u8>) -> Result<Option<serde_json::Value>> {
+    if buffer.len() < 12 {
+        return Ok(None);
+    }
+    let total_len = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    let headers_len = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]) as usize;
+    if total_len < 16 || total_len > 16 * 1024 * 1024 || headers_len > total_len - 16 {
+        anyhow::bail!(
+            "invalid Bedrock event stream frame (length {total_len}, headers {headers_len})"
+        );
+    }
+    if buffer.len() < total_len {
+        return Ok(None);
+    }
+    let frame: Vec<u8> = buffer.drain(..total_len).collect();
+    let headers = parse_bedrock_event_headers(&frame[12..12 + headers_len]);
+    let payload = &frame[12 + headers_len..total_len - 4];
+    let payload: serde_json::Value =
+        serde_json::from_slice(payload).unwrap_or(serde_json::Value::Null);
+    let message_type = headers
+        .iter()
+        .find(|(name, _)| name == ":message-type")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    if message_type == "exception" {
+        let exception_type = headers
+            .iter()
+            .find(|(name, _)| name == ":exception-type")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("exception");
+        let message = payload
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| payload.get("Message").and_then(serde_json::Value::as_str))
+            .unwrap_or("unknown Bedrock stream error");
+        anyhow::bail!("Bedrock stream error ({exception_type}): {message}. {BEDROCK_GUIDANCE}");
+    }
+    Ok(Some(payload))
 }
 
 /// OpenAI-compatible chat completions URL; an MWS project root routes through
@@ -1118,13 +1639,187 @@ impl LlmClient {
     }
 
     fn chat_protocol(&self) -> ChatProtocol {
-        if is_responses_endpoint(&self.config.api_base) {
+        if is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
+            ChatProtocol::Bedrock
+        } else if is_responses_endpoint(&self.config.api_base) {
             ChatProtocol::Responses
         } else if is_anthropic_endpoint(&self.config.api_base) {
             ChatProtocol::Anthropic
         } else {
             ChatProtocol::OpenAi
         }
+    }
+
+    async fn bedrock_chat_auth(&self) -> Result<(String, BedrockAuth)> {
+        let key = match bedrock_chat_key(&self.config.api_key) {
+            Some(key) => key?,
+            None => anyhow::bail!(
+                "Bedrock auth_mode must be provided in the key (expected a JSON object with auth_mode and bedrock_region)"
+            ),
+        };
+        let region = key.region.clone();
+        let auth = match key.mode.as_str() {
+            "access_key_secret" => BedrockAuth::SigV4(crate::aws_sigv4::AwsCredentials {
+                region: region.clone(),
+                access_key: key.access_key.clone().unwrap_or_default(),
+                secret_key: key.secret_key.clone().unwrap_or_default(),
+                session_token: None,
+            }),
+            "assume_role" => {
+                BedrockAuth::SigV4(crate::aws_sigv4::env_credentials(&region, "assume_role")?)
+            }
+            "iam_role" => {
+                let role_arn = key.role_arn.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key")
+                })?;
+                BedrockAuth::SigV4(crate::aws_sigv4::assume_role(&region, role_arn).await?)
+            }
+            "bedrock_api_key" => BedrockAuth::Bearer(key.bearer_token.clone().unwrap_or_default()),
+            other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
+        };
+        Ok((region, auth))
+    }
+
+    async fn bedrock_post(
+        &self,
+        body: &serde_json::Value,
+        stream: bool,
+    ) -> Result<reqwest::Response> {
+        let (region, auth) = self.bedrock_chat_auth().await?;
+        let url = bedrock_converse_url(&self.config, &region, stream);
+        let payload = serde_json::to_vec(body)?;
+        let mut request = self.client.post(&url);
+        match auth {
+            BedrockAuth::Bearer(token) => {
+                request = request
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json");
+            }
+            BedrockAuth::SigV4(credentials) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default();
+                let headers = crate::aws_sigv4::sigv4_headers(
+                    "POST",
+                    &url,
+                    &region,
+                    "bedrock-runtime",
+                    &credentials,
+                    &payload,
+                    now,
+                    "application/json",
+                )?;
+                for (name, value) in &headers {
+                    request = request.header(name, value);
+                }
+            }
+        }
+        request.body(payload).send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Bedrock API request failed: {}. {BEDROCK_GUIDANCE}",
+                error.without_url()
+            )
+        })
+    }
+
+    fn bedrock_error(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
+        let message = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| value.get("Message").and_then(serde_json::Value::as_str))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| raw.chars().take(200).collect());
+        anyhow::anyhow!("Bedrock API error ({status}): {message}. {BEDROCK_GUIDANCE}")
+    }
+
+    async fn bedrock_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        let body = build_bedrock_converse_body(messages, generation);
+        let response = self.bedrock_post(&body, false).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(Self::bedrock_error(status, &text));
+        }
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Bedrock API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Bedrock API response failed: {error}. {BEDROCK_GUIDANCE}")
+        })?;
+        parse_bedrock_converse(&json)
+    }
+
+    async fn bedrock_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
+        let body = build_bedrock_converse_body(messages, generation);
+        let response = self.bedrock_post(&body, true).await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Self::bedrock_error(status, &text));
+        }
+        let mut full = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buffer.extend_from_slice(&chunk);
+            while let Some(payload) = next_bedrock_event(&mut buffer)? {
+                if let Some(delta) = payload
+                    .pointer("/contentBlockDelta/delta/text")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    full.push_str(delta);
+                    on_chunk(delta);
+                }
+            }
+        }
+        if full.is_empty() {
+            anyhow::bail!("Bedrock stream returned no text");
+        }
+        Ok(full)
+    }
+
+    async fn bedrock_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        let body = build_bedrock_tool_request_body(messages, tools, generation);
+        let response = self.bedrock_post(&body, false).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(Self::bedrock_error(status, &text));
+        }
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Bedrock API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Bedrock API response failed: {error}. {BEDROCK_GUIDANCE}")
+        })?;
+        parse_bedrock_tool_chat_completion(&json)
     }
 
     fn anthropic_request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
@@ -1429,6 +2124,9 @@ impl LlmClient {
     ) -> Result<ChatCompletion> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Bedrock => {
+                return self.bedrock_chat_completion(messages, generation).await;
+            }
             ChatProtocol::Anthropic => {
                 return self.anthropic_chat_completion(messages, generation).await;
             }
@@ -1482,6 +2180,11 @@ impl LlmClient {
     ) -> Result<String> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Bedrock => {
+                return self
+                    .bedrock_chat_stream(messages, generation, on_chunk)
+                    .await;
+            }
             ChatProtocol::Anthropic => {
                 return self
                     .anthropic_chat_stream(messages, generation, on_chunk)
@@ -1607,6 +2310,11 @@ impl LlmClient {
     ) -> Result<ToolChatCompletion> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Bedrock => {
+                return self
+                    .bedrock_tool_completion(messages, tools, generation)
+                    .await;
+            }
             ChatProtocol::Anthropic => {
                 return self
                     .anthropic_tool_completion(messages, tools, generation)

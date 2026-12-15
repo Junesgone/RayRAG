@@ -2,6 +2,34 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.28] - 2026-12-15
+
+AWS Bedrock native Converse chat.
+
+### Bedrock Converse chat
+
+- `LlmClient` detects AWS Bedrock (`bedrock-runtime` base URL or the Bedrock JSON
+  provider key with `auth_mode`/`bedrock_region`) and calls the native Converse
+  API instead of the OpenAI-compatible path: `/model/{modelId}/converse` for chat
+  and tool rounds, and `/model/{modelId}/converse-stream` for streaming (binary
+  AWS EventStream frames decoded incrementally; exception frames surface as errors
+  naming `:exception-type`).
+- Request mapping: system prompts become `system` blocks, consecutive same-role
+  turns coalesce, and generation parameters map to `inferenceConfig` (`maxTokens`,
+  `temperature`, `topP`). Tool rounds map OpenAI function tools to
+  `toolSpec`/`inputSchema`, assistant tool calls to `toolUse`, and tool results to
+  `toolResult`; responses map `toolUse` blocks back to OpenAI-style tool calls
+  and keep text plus token usage.
+- Auth modes match the Bedrock embedding client and upstream `chat_model.py`:
+  `access_key_secret` (SigV4), `iam_role` (STS AssumeRole), `assume_role` (ambient
+  AWS credentials) and `bedrock_api_key` (Bearer), with the same validation errors
+  (missing `auth_mode`/region/credentials, unsupported mode, invalid region).
+  Requests use the `bedrock_region` from the key to build the endpoint and sign
+  with `bedrock-runtime`; model IDs are path-encoded.
+- Added mock-server tests for SigV4 headers and request body, Bearer auth and
+  misconfiguration errors, EventStream streaming deltas, tool-use/tool-result
+  mapping and exception frames. Full library suite 2,672 passed.
+
 ## [0.130.27] - 2026-12-15
 
 Automatic port fallback, faster FPK readiness and API endpoint links with the actual port.
