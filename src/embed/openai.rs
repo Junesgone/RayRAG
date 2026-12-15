@@ -21,6 +21,9 @@ pub struct OpenAIEmbedder {
     api_base: String,
     api_key: String,
     model: String,
+    /// RAGFlow provider name when known (e.g. Ollama, HuggingFace); selects
+    /// provider-native embedding protocols before URL heuristics.
+    provider: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -32,10 +35,89 @@ struct EmbedRequest {
 }
 
 impl OpenAIEmbedder {
+    /// Ollama native embeddings (upstream `OllamaEmbed`): `POST /api/embed` with
+    /// a batch `input`, `truncate: true`, `options.use_mmap` and a list response;
+    /// the `<|endoftext|>` token is stripped like upstream.
+    async fn embed_ollama(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        use anyhow::Context;
+        let base = self.api_base.trim_end_matches('/');
+        let origin = base.strip_suffix("/v1").unwrap_or(base);
+        let url = format!("{origin}/api/embed");
+        let cleaned: Vec<String> = texts
+            .iter()
+            .map(|text| text.replace("<|endoftext|>", ""))
+            .collect();
+        let request = serde_json::json!({
+            "model": self.model,
+            "input": cleaned,
+            "truncate": true,
+            "options": {"use_mmap": true},
+            "keep_alive": -1,
+        });
+        let mut builder = self.client.post(&url).json(&request);
+        if !self.api_key.trim().is_empty() && self.api_key.trim() != "x" {
+            builder = builder.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let response = builder.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Ollama embedding request failed: {}. {GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Ollama embedding API returned HTTP {}. {GUIDANCE}",
+                response.status()
+            );
+        }
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Ollama embedding API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Ollama embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        let items = body
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Ollama embedding response is missing embeddings. {GUIDANCE}")
+            })?;
+        if items.len() != texts.len() {
+            anyhow::bail!(
+                "Ollama embedding API returned {} items for {} texts. {GUIDANCE}",
+                items.len(),
+                texts.len()
+            );
+        }
+        let mut ordered = Vec::with_capacity(texts.len());
+        let mut dimension = None;
+        for (position, item) in items.iter().enumerate() {
+            let vector = flatten_embedding(item).with_context(|| {
+                format!("Ollama embedding item {position} has an invalid or empty vector")
+            })?;
+            if vector.len() != *dimension.get_or_insert(vector.len()) {
+                anyhow::bail!(
+                    "Ollama embedding API returned inconsistent vector dimensions at item {position}. {GUIDANCE}"
+                );
+            }
+            ordered.push(vector);
+        }
+        Ok(ordered)
+    }
+
     /// Jina AI embeddings (upstream `JinaMultiVecEmbed`): `{"input":[{"text":…}]}`
     /// with `task: retrieval.passage` / `truncate` for v3/v4 and
     /// `return_multivector: true` mean-pooled for v4.
     async fn embed_jina(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_jina_with(texts, jina_task_for(false)).await
+    }
+
+    async fn embed_jina_with(&self, texts: &[&str], task: &'static str) -> Result<Vec<Vec<f32>>> {
         let url = embeddings_endpoint(&self.api_base);
         let multivector = self.model.contains("v4");
         let task_supported = multivector || self.model.contains("v3");
@@ -47,7 +129,7 @@ impl OpenAIEmbedder {
                     text: (*text).to_string(),
                 })
                 .collect(),
-            task: task_supported.then_some("retrieval.passage"),
+            task: task_supported.then_some(task),
             truncate: task_supported.then_some(true),
             return_multivector: multivector.then_some(true),
         };
@@ -128,12 +210,17 @@ impl OpenAIEmbedder {
     /// HuggingFace TEI `/embed` (upstream `HuggingFaceEmbed`): a batch
     /// `{"inputs": [...]}` request answered by an array of vectors.
     async fn embed_tei(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = self.api_base.clone();
+        self.embed_tei_at(&url, texts).await
+    }
+
+    async fn embed_tei_at(&self, url: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let request = TeiEmbedRequest {
             inputs: texts.iter().map(|text| text.to_string()).collect(),
         };
         let mut builder = self
             .client
-            .post(&self.api_base)
+            .post(url)
             .header("Content-Type", "application/json");
         if !self.api_key.trim().is_empty() {
             builder = builder.header("Authorization", format!("Bearer {}", self.api_key));
@@ -376,7 +463,16 @@ impl OpenAIEmbedder {
             api_base: api_base.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
+            provider: None,
         }
+    }
+
+    /// Name the RAGFlow provider so provider-native embedding protocols can be
+    /// selected even when the base URL was normalized (e.g. Ollama `/v1`).
+    pub fn with_provider(mut self, provider: &str) -> Self {
+        let provider = provider.trim();
+        self.provider = (!provider.is_empty()).then(|| provider.to_string());
+        self
     }
 }
 
@@ -499,6 +595,15 @@ fn parse_cohere_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> 
         ordered.push(vector);
     }
     Ok(ordered)
+}
+
+/// Jina v3/v4 task names: passages/documents vs queries.
+fn jina_task_for(query: bool) -> &'static str {
+    if query {
+        "retrieval.query"
+    } else {
+        "retrieval.passage"
+    }
 }
 
 /// Jina AI hosts use the native multimodal `/embeddings` request shape and
@@ -758,6 +863,15 @@ impl Embedder for OpenAIEmbedder {
         if let Some(key) = bedrock_embed_key(&self.api_key) {
             return self.embed_bedrock(texts, key?).await;
         }
+        if let Some(provider) = self.provider.as_deref() {
+            if provider.eq_ignore_ascii_case("Ollama") {
+                return self.embed_ollama(texts).await;
+            }
+            if provider.eq_ignore_ascii_case("HuggingFace") && !self.api_base.ends_with("/embed") {
+                let url = format!("{}/embed", self.api_base.trim_end_matches('/'));
+                return self.embed_tei_at(&url, texts).await;
+            }
+        }
         if is_cohere_embed_base(&self.api_base) {
             return self.embed_cohere(texts).await;
         }
@@ -794,6 +908,10 @@ impl Embedder for OpenAIEmbedder {
         }
         if is_voyage_embed_base(&self.api_base) {
             let mut vectors = self.embed_openai_with(&[text], Some("query")).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if is_jina_embed_base(&self.api_base) {
+            let mut vectors = self.embed_jina_with(&[text], jina_task_for(true)).await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
         let mut vectors = self.embed(&[text]).await?;

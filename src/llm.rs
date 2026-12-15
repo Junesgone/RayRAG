@@ -3327,9 +3327,9 @@ pub fn embedding_model_for(
         );
     }
     let base = resolve_base_url(provider, api_base, "https://api.openai.com/v1");
-    Ok(Box::new(crate::embed::OpenAIEmbedder::new(
-        &base, api_key, model,
-    )))
+    Ok(Box::new(
+        crate::embed::OpenAIEmbedder::new(&base, api_key, model).with_provider(provider),
+    ))
 }
 
 /// Create a rerank model for a provider — RAGFlow

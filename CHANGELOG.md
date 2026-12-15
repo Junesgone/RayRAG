@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.24] - 2026-12-15
+
+Provider-aware Ollama and HuggingFace TEI embeddings and Jina query tasks.
+
+### Provider-native embeddings
+
+- `OpenAIEmbedder::with_provider` (wired from `embedding_model_for`) lets known
+  RAGFlow providers pick native protocols: Ollama posts to `/api/embed` with a
+  batch `input`, `truncate: true`, `options.use_mmap`, `keep_alive: -1` and
+  `<|endoftext|>` stripped; HuggingFace posts to `{base}/embed` (TEI) when the
+  base does not already end in `/embed`.
+- Jina v3/v4 query embeddings now send `task: retrieval.query` (passages keep
+  `retrieval.passage`).
+- Added mock-server tests for Ollama `/api/embed` and HuggingFace TEI `/embed`;
+  full library suite 2,659 passed.
+
 ## [0.130.23] - 2026-12-15
 
 Query embeddings use provider-specific query input types.
