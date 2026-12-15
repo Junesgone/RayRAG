@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.27] - 2026-12-15
+
+Automatic port fallback, faster FPK readiness and API endpoint links with the actual port.
+
+### Port fallback and FPK startup
+
+- The server now binds its HTTP listener before restoring state and, when the
+  requested port is already in use, automatically tries the next port (up to +50)
+  and logs the actual address; the chosen port is written to `rayrag.port` next
+  to the static directory.
+- The FPK start script stops an orphaned RayRAG process from a previous start,
+  detects an occupied port, falls back to the next free port (9396, 9397, ...),
+  updates `RAYRAG_PORT`, `rayrag.port` and the installed fnOS desktop entry
+  (`ui/config`) to the actual port, and logs/announces the address. Readiness
+  now waits up to 900 seconds instead of 90 seconds (large state restores took
+  141-207s in the field) and stops a timed-out process instead of leaving it
+  running.
+- The fnOS manifest disables the platform port pre-check (`checkport=false`) so
+  the automatic fallback can run; docs, install/settings hints and README were
+  updated.
+- The RayRAG API settings page now shows the API base URL and an API Docs link
+  built from the current origin, including the actual port.
+
 ## [0.130.26] - 2026-12-15
 
 Docling native chunking with standard-conversion fallback.

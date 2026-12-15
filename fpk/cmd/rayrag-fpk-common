@@ -6,7 +6,8 @@ FPK_RUNTIME="${TRIM_APPDEST:-/var/apps/rayrag/target}/runtime"
 FPK_VAR="${TRIM_PKGVAR:-/tmp/rayrag-fpk-var}"
 FPK_LOG="${FPK_VAR}/rayrag-fpk.log"
 FPK_ENV="${FPK_VAR}/rayrag.env"
-FPK_SERVICE_PORT="${TRIM_SERVICE_PORT:-9395}"
+FPK_DEFAULT_PORT="9395"
+FPK_SERVICE_PORT="${TRIM_SERVICE_PORT:-$FPK_DEFAULT_PORT}"
 FPK_DB_PORT="55434"
 FPK_DB_USER="admin"
 FPK_DB_NAME="rayrag"
@@ -18,6 +19,7 @@ FPK_PGDATA="${FPK_SHARE}/pgdata"
 FPK_PGSOCK="${FPK_VAR}/pgsock"
 FPK_PGSQL="${FPK_RUNTIME}/pgsql"
 FPK_PIDFILE="${FPK_VAR}/rayrag.pid"
+FPK_PORTFILE="${FPK_VAR}/rayrag.port"
 FPK_APP_USER="${TRIM_USERNAME:-}"
 FPK_APP_GROUP="${TRIM_GROUPNAME:-}"
 export LD_LIBRARY_PATH="${FPK_RUNTIME}/lib:${FPK_PGSQL}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
@@ -176,7 +178,129 @@ rayrag_pid() {
 rayrag_running() {
   local pid
   pid=$(rayrag_pid)
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q "rayrag serve" || return 1
+  fi
+  return 0
+}
+
+port_in_use() {
+  local port="$1"
+  [ -n "$port" ] || return 1
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnH 2>/dev/null | awk '{print $4}' | grep -q ":${port}$"
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
+  fi
+}
+
+# Stop a RayRAG process left over from a previous start whose PID file is
+# missing or stale, so it cannot keep holding the service port.
+stop_orphan_rayrag() {
+  pgrep -f "$FPK_RUNTIME/rayrag serve" >/dev/null 2>&1 || return 0
+  log_msg "Stopping a RayRAG process left over from a previous start"
+  pkill -TERM -f "$FPK_RUNTIME/rayrag serve" 2>/dev/null || true
+  local i=0
+  while [ $i -lt 20 ] && pgrep -f "$FPK_RUNTIME/rayrag serve" >/dev/null 2>&1; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if pgrep -f "$FPK_RUNTIME/rayrag serve" >/dev/null 2>&1; then
+    pkill -KILL -f "$FPK_RUNTIME/rayrag serve" 2>/dev/null || true
+  fi
+  rm -f "$FPK_PIDFILE"
+  return 0
+}
+
+# Pick a free service port: reuse the previously recorded fallback port when it
+# is still free, otherwise start at the requested/default port and try +1, +2 …
+select_rayrag_port() {
+  local base="${TRIM_SERVICE_PORT:-$FPK_DEFAULT_PORT}"
+  if ! port_in_use "$base"; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  local saved=""
+  if [ -f "$FPK_PORTFILE" ]; then
+    saved=$(tr -cd '0-9' <"$FPK_PORTFILE" 2>/dev/null | head -c 6)
+  fi
+  if [ -n "$saved" ] && [ "$saved" != "$base" ] && [ "$saved" -gt 0 ] && ! port_in_use "$saved"; then
+    printf '%s\n' "$saved"
+    return 0
+  fi
+  local candidate="$base"
+  local attempts=0
+  while [ "$attempts" -le 100 ]; do
+    if [ "$candidate" -gt 65535 ]; then
+      return 1
+    fi
+    if ! port_in_use "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    candidate=$((candidate + 1))
+    attempts=$((attempts + 1))
+  done
+  return 1
+}
+
+record_service_port() {
+  local port="$1"
+  printf '%s\n' "$port" >"$FPK_PORTFILE" 2>/dev/null || true
+  if [ -f "$FPK_ENV" ]; then
+    local temporary
+    temporary=$(mktemp "$FPK_ENV.XXXXXX") || true
+    if [ -n "$temporary" ]; then
+      if awk -v p="$port" '
+        /^[[:space:]]*(export[[:space:]]+)?RAYRAG_PORT[[:space:]]*=/ { print "RAYRAG_PORT=" p; found = 1; next }
+        { print }
+        END { if (!found) print "RAYRAG_PORT=" p }
+      ' "$FPK_ENV" >"$temporary"; then
+        chmod 600 "$temporary" 2>/dev/null || true
+        mv -f "$temporary" "$FPK_ENV" || rm -f "$temporary"
+      else
+        rm -f "$temporary"
+      fi
+    fi
+  fi
+  if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
+    chown "$FPK_APP_USER:${FPK_APP_GROUP:-$FPK_APP_USER}" "$FPK_PORTFILE" "$FPK_ENV" 2>/dev/null || true
+  fi
+}
+
+# Keep the installed fnOS desktop entry in step with the actual port so the app
+# card and its links open http://<NAS-IP>:<port>.
+update_ui_entry_port() {
+  local port="$1"
+  local config="${TRIM_APPDEST:-}/ui/config"
+  if [ -z "${TRIM_APPDEST:-}" ] || [ ! -f "$config" ]; then
+    local script_dir
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    if [ -f "$script_dir/../app/ui/config" ]; then
+      config="$script_dir/../app/ui/config"
+    else
+      return 0
+    fi
+  fi
+  local current
+  current=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$config" | head -n 1)
+  [ -n "$current" ] || return 0
+  if [ "$current" = "$port" ]; then
+    return 0
+  fi
+  local temporary
+  temporary=$(mktemp "$config.XXXXXX") || return 0
+  if sed "s/\"port\"[[:space:]]*:[[:space:]]*\"$current\"/\"port\": \"$port\"/" "$config" >"$temporary"; then
+    chmod --reference="$config" "$temporary" 2>/dev/null || chmod 644 "$temporary" 2>/dev/null || true
+    if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
+      chown "$FPK_APP_USER:${FPK_APP_GROUP:-$FPK_APP_USER}" "$temporary" 2>/dev/null || true
+    fi
+    mv -f "$temporary" "$config" || rm -f "$temporary"
+  else
+    rm -f "$temporary"
+  fi
 }
 
 # TCP readiness probe without depending on curl: the server is ready when the
@@ -187,45 +311,99 @@ rayrag_ready() {
 }
 
 start_rayrag() {
-  if rayrag_running; then return 0; fi
   sync_static || return 1
   if [ ! -x "$FPK_RUNTIME/rayrag" ]; then
     fail_msg "RayRAG binary missing at $FPK_RUNTIME/rayrag"
     return 1
   fi
-  log_msg "Starting RayRAG on port $FPK_SERVICE_PORT"
-  cd "$FPK_DATA" || return 1
-  fix_ownership
-  if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
-    runuser -u "$FPK_APP_USER" -- env \
-      RAYRAG_ENV_FILE="$FPK_ENV" \
-      RAYRAG_STATIC_DIR="$FPK_DATA/static" \
-      RAYRAG_VECTOR_BACKEND=zvec \
-      "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+  local requested="${TRIM_SERVICE_PORT:-$FPK_DEFAULT_PORT}"
+  local started_pid=""
+  if rayrag_running; then
+    if [ -f "$FPK_PORTFILE" ]; then
+      local recorded
+      recorded=$(tr -cd '0-9' <"$FPK_PORTFILE" 2>/dev/null | head -c 6)
+      if [ -n "$recorded" ]; then
+        FPK_SERVICE_PORT="$recorded"
+      fi
+    fi
   else
-    env \
-      RAYRAG_ENV_FILE="$FPK_ENV" \
-      RAYRAG_STATIC_DIR="$FPK_DATA/static" \
-      RAYRAG_VECTOR_BACKEND=zvec \
-      "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+    # Free the port from an orphaned RayRAG process before selecting a port;
+    # otherwise the old process would keep the requested port busy.
+    stop_orphan_rayrag
+    rm -f "$FPK_PORTFILE" "$FPK_DATA/rayrag.port"
+    local selected
+    if ! selected=$(select_rayrag_port); then
+      fail_msg "No free port was found for RayRAG (tried $requested-$((requested + 100))). Stop the service using port $requested, then start RayRAG again."
+      return 1
+    fi
+    FPK_SERVICE_PORT="$selected"
+    if [ "$FPK_SERVICE_PORT" != "$requested" ]; then
+      local message="RayRAG port $requested is already in use; starting RayRAG on port $FPK_SERVICE_PORT instead (open http://<NAS-IP>:$FPK_SERVICE_PORT)."
+      log_msg "$message"
+      echo "$message"
+      if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$message" >>"$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+      fi
+    fi
+    record_service_port "$FPK_SERVICE_PORT"
+    update_ui_entry_port "$FPK_SERVICE_PORT"
+    log_msg "Starting RayRAG on port $FPK_SERVICE_PORT"
+    cd "$FPK_DATA" || return 1
+    fix_ownership
+    if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
+      runuser -u "$FPK_APP_USER" -- env \
+        RAYRAG_ENV_FILE="$FPK_ENV" \
+        RAYRAG_STATIC_DIR="$FPK_DATA/static" \
+        RAYRAG_VECTOR_BACKEND=zvec \
+        RAYRAG_PORT="$FPK_SERVICE_PORT" \
+        "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+    else
+      env \
+        RAYRAG_ENV_FILE="$FPK_ENV" \
+        RAYRAG_STATIC_DIR="$FPK_DATA/static" \
+        RAYRAG_VECTOR_BACKEND=zvec \
+        RAYRAG_PORT="$FPK_SERVICE_PORT" \
+        "$FPK_RUNTIME/rayrag" serve --port "$FPK_SERVICE_PORT" --static-dir "$FPK_DATA/static" >>"$FPK_VAR/rayrag.log" 2>&1 &
+    fi
+    started_pid=$!
+    echo "$started_pid" >"$FPK_PIDFILE"
   fi
-  echo $! >"$FPK_PIDFILE"
   local i=0
-  while [ $i -lt 90 ]; do
-    if ! rayrag_running; then
+  local ready_timeout=900
+  while [ $i -lt $ready_timeout ]; do
+    local server_port=""
+    if [ -f "$FPK_DATA/rayrag.port" ]; then
+      server_port=$(tr -cd '0-9' <"$FPK_DATA/rayrag.port" 2>/dev/null | head -c 6)
+    fi
+    if [ -n "$server_port" ] && [ "$server_port" != "$FPK_SERVICE_PORT" ]; then
+      FPK_SERVICE_PORT="$server_port"
+      record_service_port "$FPK_SERVICE_PORT"
+      update_ui_entry_port "$FPK_SERVICE_PORT"
+      local message="RayRAG reported listening on port $FPK_SERVICE_PORT; the app link has been updated."
+      log_msg "$message"
+      if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$message" >>"$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+      fi
+    fi
+    if [ -n "$started_pid" ] && ! kill -0 "$started_pid" 2>/dev/null; then
       fail_msg "RayRAG exited during startup (see $FPK_VAR/rayrag.log)"
       tail -n 20 "$FPK_VAR/rayrag.log" >>"$FPK_LOG" 2>/dev/null || true
       rm -f "$FPK_PIDFILE"
       return 1
     fi
-    if rayrag_ready; then
+    if rayrag_running && rayrag_ready; then
       log_msg "RayRAG is ready on port $FPK_SERVICE_PORT"
       return 0
+    fi
+    if [ $((i % 30)) -eq 0 ] && [ "$i" -gt 0 ]; then
+      log_msg "RayRAG is still starting on port $FPK_SERVICE_PORT (${i}s elapsed; large data stores can take a few minutes)"
     fi
     sleep 1
     i=$((i + 1))
   done
-  fail_msg "RayRAG did not become ready on port $FPK_SERVICE_PORT (see $FPK_VAR/rayrag.log)"
+  fail_msg "RayRAG did not become ready on port $FPK_SERVICE_PORT within ${ready_timeout}s (see $FPK_VAR/rayrag.log). Check the log for startup errors; the process has been stopped."
+  tail -n 20 "$FPK_VAR/rayrag.log" >>"$FPK_LOG" 2>/dev/null || true
+  stop_rayrag || true
   return 1
 }
 

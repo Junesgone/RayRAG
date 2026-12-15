@@ -28,7 +28,7 @@ guide detects the NAS resources, prefills the defaults and writes them to an edi
 **First login** Register your account. The first registration becomes the administrator (the first-run guide
 opens automatically and saves the configuration to the environment file).
 
-**Ports and data** Web UI: 9395 (can be changed in the manifest). Data: the `rayrag` shared
+**Ports and data** Web UI: 9395 by default; if 9395 is occupied RayRAG automatically starts on the next free port (9396, 9397, ...) and updates the app link to it. Data: the `rayrag` shared
 folder (`pgdata`, `data`, `rayrag.env`).
 
 **Support** https://github.com/Junesgone/RayRAG
@@ -55,7 +55,7 @@ RayRAG 是运行在飞牛 NAS 上的自托管检索增强生成服务。它兼�
 
 **首次登录** 在网页注册你的账户，首个注册账户成为管理员；首次引导会自动打开，并把配置写入 env 文件。
 
-**端口与数据** Web 界面：9395（可在 manifest 中调整）。数据：`rayrag` 共享目录（`pgdata`、`data`、`rayrag.env`）。
+**端口与数据** Web 界面：默认 9395；若 9395 已被占用，RayRAG 会自动改用下一个空闲端口（9396、9397…）并同步更新应用链接。数据：`rayrag` 共享目录（`pgdata`、`data`、`rayrag.env`）。
 
 **支持** https://github.com/Junesgone/RayRAG
 

@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.26
+version               = 0.130.27
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -11,7 +11,7 @@ distributor_url       = https://github.com/Junesgone/RayRAG
 desktop_uidir         = ui
 desktop_applaunchname = rayrag.main
 service_port          = 9395
-checkport             = true
+checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.26: Docling 原生分块请求先试、分块响应解析与标准转换回退；含 v0.130.25 的 MinerU 图片增强。
+changelog             = v0.130.27: 端口占用自动 +1 回退并同步应用链接/RAYRAG_PORT、遗留 RayRAG 进程清理、启动就绪等待延长到 15 分钟、API 页面显示实际端口链接；含 v0.130.26 的 Docling 原生分块。

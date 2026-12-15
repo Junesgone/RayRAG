@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "RayRAG installs PostgreSQL and zvec inside the app data directory and starts on port 9395. Register your account in the browser. The first registration becomes the administrator, and its password is synchronized to PostgreSQL."
+        "helpText": "RayRAG installs PostgreSQL and zvec inside the app data directory. It starts on port 9395, or automatically uses the next free port (9396, 9397, ...) when 9395 is already in use; the desktop entry and app link are updated to the actual port. Register your account in the browser. The first registration becomes the administrator, and its password is synchronized to PostgreSQL."
       },
       {
         "type": "password",

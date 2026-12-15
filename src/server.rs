@@ -8300,6 +8300,45 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     configure_cors(router)
 }
 
+/// Bind `0.0.0.0:{requested}` and fall back to `requested + 1`, `requested + 2`, …
+/// when the port is already in use (up to `attempts` extra ports).
+async fn bind_listener_with_fallback(
+    requested: u16,
+    attempts: u16,
+) -> std::io::Result<(tokio::net::TcpListener, u16)> {
+    let mut port = requested;
+    let limit = requested.saturating_add(attempts);
+    loop {
+        match tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await {
+            Ok(listener) => return Ok((listener, port)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && port < limit => {
+                tracing::warn!(
+                    port,
+                    requested,
+                    "RayRAG port {port} is already in use; trying the next port"
+                );
+                port += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn port_file_path(static_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(static_dir).join("../rayrag.port")
+}
+
+fn write_port_file(static_dir: &str, port: u16) {
+    let path = port_file_path(static_dir);
+    if let Err(error) = std::fs::write(&path, format!("{port}\n")) {
+        tracing::warn!(%error, path = %path.display(), "could not write the RayRAG port file");
+    }
+}
+
+fn remove_port_file(static_dir: &str) {
+    let _ = std::fs::remove_file(port_file_path(static_dir));
+}
+
 pub async fn run(
     port: u16,
     static_dir: &str,
@@ -8312,6 +8351,26 @@ pub async fn run(
     // A password rotation writes a state-volume credential file; it wins over an
     // unchanged compose environment value on the next start.
     crate::persistence::apply_persisted_postgres_url(static_dir)?;
+    // Bind the HTTP listener before the (potentially slow) state restore so the
+    // FPK start script and operators see the port immediately, and fall back to
+    // the next free port when the requested one is already occupied.
+    let requested_port = port;
+    let (listener, port) = match bind_listener_with_fallback(port, 50).await {
+        Ok(bound) => bound,
+        Err(error) => anyhow::bail!(
+            "Could not bind RayRAG port {requested_port} (also tried {}..{}): {error}. Stop the process using the port or set RAYRAG_PORT to a free port.",
+            requested_port.saturating_add(1),
+            requested_port.saturating_add(50)
+        ),
+    };
+    if port != requested_port {
+        tracing::warn!(
+            requested_port,
+            port,
+            "RayRAG port {requested_port} is already in use; listening on port {port} instead (open http://<NAS-IP>:{port})"
+        );
+    }
+    write_port_file(static_dir, port);
     let u = format!("{}/../users.json", static_dir);
     let k = format!("{}/../kbs.json", static_dir);
     let tenants_path = format!("{}/../tenants.json", static_dir);
@@ -8627,7 +8686,6 @@ pub async fn run(
         );
     }
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
     tracing::info!(
         "RayRAG {} on http://0.0.0.0:{}",
         crate::build_info::version_line(),
@@ -8646,6 +8704,7 @@ pub async fn run(
     )
     .with_graceful_shutdown(shutdown)
     .await?;
+    remove_port_file(static_dir);
     Ok(())
 }
 

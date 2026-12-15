@@ -5,7 +5,7 @@ open the desktop icon, and the Rust server starts with its own bundled PostgreSQ
 zvec vector store. No Docker, no external database, no MySQL.
 
 - Package ID: `rayrag`
-- Default port: **9395** (open `http://<NAS-IP>:9395`)
+- Default port: **9395** (open `http://<NAS-IP>:9395`). If 9395 is already in use, RayRAG automatically starts on the next free port (9396, 9397, ...), updates the desktop entry link to that port, and records it in `/vol1/@appdata/rayrag/rayrag.env` (`RAYRAG_PORT`) and `/vol1/@appdata/rayrag/rayrag-fpk.log`.
 - First login: **register any account**; the first registration becomes the administrator (the first-run guide then writes the configuration).
 - Data directory (visible in File Manager): `rayrag/` share on the volume you pick
 
@@ -22,7 +22,7 @@ zvec vector store. No Docker, no external database, no MySQL.
    written to the RayRAG environment file.
 4. Wait for the install to finish; the app card shows **Start**. RayRAG starts
    automatically after install.
-5. Click the RayRAG card (or open `http://<NAS-IP>:9395`) and register your account.
+5. Click the RayRAG card (it opens the port actually chosen, normally 9395; see `/vol1/@appdata/rayrag/rayrag.env` for `RAYRAG_PORT`) and register your account.
    The first registration becomes the administrator, and its password is synchronized
    to the bundled PostgreSQL role.
 
@@ -161,7 +161,8 @@ review only accepts packages signed by the certificate issued for this app.
 
 | Symptom | What to check |
 | --- | --- |
-| Card opens but the page cannot connect | `/var/apps/rayrag/var/rayrag.log` and the port in the manifest |
+| Card opens but the page cannot connect | `/var/apps/rayrag/var/rayrag.log`; the actual port is in `/var/apps/rayrag/var/rayrag.env` (`RAYRAG_PORT`) and `/var/apps/rayrag/var/rayrag.port` (also in `rayrag-fpk.log`) |
+| `RayRAG did not become ready on port 9395` | `rayrag-fpk.log` and `rayrag.log`. Port 9395 may be busy: RayRAG then automatically starts on the next free port (9396, 9397, ...) and updates the desktop entry link, `RAYRAG_PORT` and `rayrag.port`. Large data stores can also take several minutes to restore; the start script waits up to 15 minutes and stops any orphaned RayRAG process first |
 | App stops right after start | `/var/apps/rayrag/var/postgres.log` (database permissions/ports) |
 | Change the PostgreSQL password | Change the RayRAG administrator password in the profile page; before registration, use App Center Settings |
 | Need a clean database | stop the app, delete `/vol1/@appshare/rayrag/pgdata`, reinstall the `.fpk` |

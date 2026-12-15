@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "The bundled PostgreSQL role password is synchronized automatically with the RayRAG administrator account (the first registration and every later password change). This page only applies the initial password before that first account exists; afterwards the managed credential is kept. Model, retrieval and account settings live in the RayRAG first-run guide and settings pages."
+        "helpText": "The bundled PostgreSQL role password is synchronized automatically with the RayRAG administrator account (the first registration and every later password change). This page only applies the initial password before that first account exists; afterwards the managed credential is kept. Model, retrieval and account settings live in the RayRAG first-run guide and settings pages. If port 9395 is occupied when RayRAG starts, it automatically uses the next free port (9396, 9397, ...) and updates the app link; the actual port is written to rayrag-fpk.log and rayrag.env."
       },
       {
         "type": "password",
