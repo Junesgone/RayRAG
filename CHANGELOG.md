@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.34] - 2026-12-16
+
+Dataset upload picker and search-question validation fixes.
+
+### File upload and search input
+
+- On the dataset / knowledge-base Files panels the **Add file** button now opens
+  the browser file picker (`pickUpload()` → hidden `input[type=file]`) and uploads
+  automatically when files are selected (`onchange` → `uploadDoc()`), resetting
+  the input afterwards so the same file can be chosen again. Previously the
+  button called `uploadDoc()` directly, so with no pre-selected file the click
+  silently did nothing and the label never opened a picker.
+- The search home page now shows an inline validation message ("Please enter
+  your question" / "请输入您的问题") when submitting an empty query, focuses the
+  input, and clears the message on typing; previously `doSearch()` returned
+  silently.
+- Added regression markers in the knowledge-base detail, dataset page and search
+  detail tests. Full library suite 2,686 passed.
+
 ## [0.130.33] - 2026-12-16
 
 Replicate provider connection verification.
