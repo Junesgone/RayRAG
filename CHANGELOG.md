@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.30] - 2026-12-15
+
+Gemini OpenAI-compatible base normalization and stale file bulk-bar fixes.
+
+### Gemini base and file bulk bar
+
+- The Gemini provider preset now points at the OpenAI-compatible base
+  `https://generativelanguage.googleapis.com/v1beta/openai`. Chat, vision (which
+  goes through the chat endpoint helper) and embedding URL builders move legacy
+  `.../v1beta` bases onto the `/openai` layer, so saved provider instances stop
+  calling non-existent `/v1beta/chat/completions` and `/v1beta/embeddings` routes.
+- The files page now refreshes the bulk selection bar when a dataset has no rows
+  or loading fails (calling `updateFileBatch()` before the early returns), clears
+  stale selection state, and disables the select-all checkbox while no rows are
+  rendered (with a disabled style). This fixes dead select-all clicks and a stale
+  "Selected N" bar after switching to an empty dataset or filtering everything
+  out.
+- Added URL normalization assertions (chat completions and embeddings) and files
+  page markers. Full library suite 2,676 passed.
+
 ## [0.130.29] - 2026-12-15
 
 AWS Bedrock Converse vision (image-to-text).

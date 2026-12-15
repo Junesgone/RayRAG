@@ -1071,7 +1071,8 @@ pub(crate) fn chat_completions_url(api_base: &str) -> String {
     {
         return endpoint;
     }
-    let base = api_base.trim_end_matches('/');
+    let normalized = crate::url_utils::normalize_gemini_openai_base(api_base);
+    let base = normalized.trim_end_matches('/');
     // A full `/chat/completions` endpoint is accepted as-is (same rule as the
     // Anthropic and Responses base URLs).
     if base.ends_with("/chat/completions") {

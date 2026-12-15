@@ -592,7 +592,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "Gemini",
         name: "Gemini",
-        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         api_key_env: "GEMINI_API_KEY",
         dialect: ProviderDialect::OpenAiCompatible,
         domestic: false,
@@ -602,7 +602,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::ImageToText,
         ],
         models: &["gemini-2.5-pro", "gemini-2.5-flash", "text-embedding-004"],
-        note: "Google Gemini",
+        note: "Google Gemini（OpenAI 兼容 /v1beta/openai；聊天/embedding/视觉）",
     },
     ProviderPreset {
         id: "xAI",

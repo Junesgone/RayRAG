@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.29
+version               = 0.130.30
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.29: AWS Bedrock 原生 Converse 视觉（内联图片块、四种认证、image2text 模型类型）；含 v0.130.28 的 Bedrock 聊天/流式/工具。
+changelog             = v0.130.30: Gemini 改用官方 OpenAI 兼容层 /v1beta/openai（兼容旧基址）并修复文件页批量栏/全选在空列表下的残留与无响应；含 v0.130.29 的 Bedrock 视觉。

@@ -705,8 +705,9 @@ fn is_voyage_embed_base(api_base: &str) -> bool {
 /// Append `/embeddings` unless the configured base URL already points at the
 /// embeddings endpoint (upstream provider bases often include it).
 fn embeddings_endpoint(api_base: &str) -> String {
+    let api_base = crate::url_utils::normalize_gemini_openai_base(api_base);
     if api_base.ends_with("/embeddings") {
-        api_base.to_string()
+        api_base
     } else {
         format!("{api_base}/embeddings")
     }

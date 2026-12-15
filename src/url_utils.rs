@@ -57,4 +57,24 @@ pub fn append_api_path(url: &str, endpoint: &str) -> String {
     parsed.to_string()
 }
 
+/// Normalize Google Gemini Chat/Embedding base URLs onto the OpenAI-compatible
+/// layer under `/v1beta/openai`.
+///
+/// The provider preset stores the OpenAI-compatible base; older saved provider
+/// instances kept the bare `https://generativelanguage.googleapis.com/v1beta`
+/// base, which has no `/chat/completions` or `/embeddings` route.
+pub fn normalize_gemini_openai_base(api_base: &str) -> String {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("generativelanguage.googleapis.com") {
+        if lower.ends_with("/v1beta") {
+            return format!("{trimmed}/openai");
+        }
+        if lower.ends_with("/v1beta/openai") {
+            return trimmed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 
