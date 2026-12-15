@@ -931,7 +931,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::ImageToText],
         models: &["anthropic.claude-sonnet-4-20250514"],
-        note: "AWS Bedrock 原生 Converse API（聊天/流式/工具/视觉，AWS SigV4 或 Bedrock API Key）",
+        note: "AWS Bedrock 原生 Converse API（聊天/流式/工具/视觉，AWS SigV4 或 Bedrock API Key；验证以最小 Converse/invoke 探测）",
     },
     ProviderPreset {
         id: "Google Cloud",

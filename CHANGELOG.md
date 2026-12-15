@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.35] - 2026-12-16
+
+Bedrock provider capability verification.
+
+### Bedrock verification
+
+- The Bedrock provider's Verify action now probes the configured models with
+  the native APIs instead of the OpenAI-compatible chat path: one minimal
+  Converse request (`maxTokens: 1`) per chat/vision model and one `invoke_model`
+  request (`inputText` for `amazon.*`, `texts`/`input_type` for Cohere) per
+  embedding model, using the shared SigV4/Bedrock API key helpers and the
+  region from the provider key.
+- Missing/invalid `auth_mode`, region or credentials still fail before any
+  request; per-model HTTP/auth failures are reported as
+  `Fail to access model(name): ...` with the provider error detail. Added a
+  mock-server test covering Converse, `invoke_model`, a 403 model failure and a
+  plain-key configuration error. Full library suite 2,687 passed.
+
 ## [0.130.34] - 2026-12-16
 
 Dataset upload picker and search-question validation fixes.

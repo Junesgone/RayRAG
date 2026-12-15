@@ -254,6 +254,114 @@ pub async fn discover_provider_models(
     Ok(merged.into_values().collect())
 }
 
+fn is_bedrock_provider(provider_id: &str, provider_name: &str) -> bool {
+    provider_id.eq_ignore_ascii_case("Bedrock") || provider_name.eq_ignore_ascii_case("Bedrock")
+}
+
+/// Probe Bedrock credentials by issuing one minimal Converse call per chat
+/// model and one `invoke_model` call per embedding model, matching the
+/// capability probe contract used for OpenAI-compatible providers.
+async fn verify_bedrock_capabilities(
+    api_base: &str,
+    api_key: Option<&str>,
+    models: &[(String, Vec<ModelCapability>)],
+) -> Result<()> {
+    let (region, auth) = crate::llm::resolve_bedrock_chat_auth(api_key.unwrap_or_default()).await?;
+    let base = api_base.trim();
+    let lower = base.to_ascii_lowercase();
+    let custom_base = if base.is_empty()
+        || lower.contains("bedrock-runtime")
+        || lower.contains("amazonaws.com")
+    {
+        None
+    } else {
+        Some(base)
+    };
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut errors = Vec::new();
+    for (model_name, capabilities) in models {
+        let wants_chat = capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                ModelCapability::Chat | ModelCapability::ImageToText
+            )
+        });
+        let wants_embedding = capabilities
+            .iter()
+            .any(|capability| matches!(capability, ModelCapability::Embedding));
+        if wants_chat {
+            let url = crate::llm::bedrock_converse_url_for(model_name, custom_base, &region, false);
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": [{"text": "ping"}]}],
+                "inferenceConfig": {"maxTokens": 1}
+            });
+            let payload = serde_json::to_vec(&body)?;
+            match crate::llm::send_bedrock_request(&client, &url, &region, &auth, &payload).await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        let text = response.text().await.unwrap_or_default();
+                        errors.push(format!(
+                            "Fail to access model({model_name}): {}",
+                            crate::llm::bedrock_http_error(status, &text)
+                        ));
+                    } else {
+                        let parsed: std::result::Result<serde_json::Value, anyhow::Error> =
+                            crate::common::cmd_timeout::read_json_limited(
+                                response,
+                                crate::common::cmd_timeout::body_limit_bytes(),
+                                "Bedrock verification",
+                            )
+                            .await;
+                        if let Err(error) = parsed {
+                            errors.push(format!(
+                                "Fail to access model({model_name}): {error}. Check the Bedrock response format and model availability."
+                            ));
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("Fail to access model({model_name}): {error}")),
+            }
+        }
+        if wants_embedding {
+            let endpoint_base = custom_base
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://bedrock-runtime.{region}.amazonaws.com"));
+            let url = format!(
+                "{}/model/{model_name}/invoke",
+                endpoint_base.trim_end_matches('/')
+            );
+            let body = if model_name.starts_with("amazon.") {
+                serde_json::json!({"inputText": "ping"})
+            } else {
+                serde_json::json!({"texts": ["ping"], "input_type": "search_document"})
+            };
+            let payload = serde_json::to_vec(&body)?;
+            match crate::llm::send_bedrock_request(&client, &url, &region, &auth, &payload).await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        let text = response.text().await.unwrap_or_default();
+                        errors.push(format!(
+                            "Fail to access model({model_name}): {}",
+                            crate::llm::bedrock_http_error(status, &text)
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!("Fail to access model({model_name}): {error}")),
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("\n"))
+    }
+}
+
 /// Probe the provider's authenticated model-list endpoint for the Model
 /// providers `Verify` button. RAGFlow probes one live model per capability;
 /// this Rust slice uses the provider-native catalog endpoint so verification
@@ -264,6 +372,10 @@ pub async fn verify_provider_connection(
     api_base: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    if is_bedrock_provider(provider_id, provider_name) {
+        let _ = crate::llm::resolve_bedrock_chat_auth(api_key.unwrap_or_default()).await?;
+        return Ok(());
+    }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let base = normalize_inference_base(provider_id, provider_name, api_base);
     let url = if dialect == ProviderDialect::Replicate {
@@ -310,6 +422,9 @@ pub async fn verify_provider_capabilities(
 ) -> Result<()> {
     if models.is_empty() {
         return verify_provider_connection(provider_id, provider_name, api_base, api_key).await;
+    }
+    if is_bedrock_provider(provider_id, provider_name) {
+        return verify_bedrock_capabilities(api_base, api_key, models).await;
     }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let chat_ok = matches!(
