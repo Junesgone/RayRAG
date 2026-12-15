@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.26] - 2026-12-15
+
+Docling native chunking with standard-conversion fallback.
+
+### Docling native chunking
+
+- PDF conversion against a remote `docling-serve` now asks for native
+  chunking first (`do_chunking: true`, `chunking_options`: 512 max tokens, 50
+  overlap, `sentencepiece` tokenizer) and reads chunk text from a top-level
+  array, `results[].text`, `results[].chunk.text` or `chunks[].text`, matching
+  upstream `_parse_pdf_remote`.
+- When the server rejects chunking (e.g. HTTP 422) or returns no usable
+  chunks, the client falls back to the standard `json`/`md`/`text` payload on
+  both `/v1` and `/v1alpha` endpoints; non-PDF formats keep the standard
+  payload.
+- Added chunk-shape, native-chunking and fallback mock tests; full library
+  suite 2,664 passed.
+
 ## [0.130.25] - 2026-12-15
 
 MinerU image extraction and vision-model enrichment.

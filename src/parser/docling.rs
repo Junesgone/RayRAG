@@ -193,37 +193,84 @@ impl DoclingClient {
             )
         })?;
         let encoded = BASE64.encode(data);
-        let payload = json!({
-            "sources": [{
-                "kind": "file",
-                "filename": file_name,
-                "base64_string": encoded,
-            }],
-            "options": {
-                "from_formats": [format],
-                // RAGFlow's docling client asks for json+md+text; some
-                // docling-serve versions only populate json_content.md_content.
-                "to_formats": ["json", "md", "text"],
-                // OCR is only meaningful for scanned PDFs and images; running
-                // it on DOCX/XLSX would waste CPU and distort embedded text.
-                "do_ocr": format == "pdf",
-                "force_ocr": false,
-                "table_mode": "fast",
-                "image_export_mode": "placeholder",
-            }
+        let mut options = json!({
+            "from_formats": [format],
+            // RAGFlow's docling client asks for json+md+text; some
+            // docling-serve versions only populate json_content.md_content.
+            "to_formats": ["json", "md", "text"],
+            // OCR is only meaningful for scanned PDFs and images; running
+            // it on DOCX/XLSX would waste CPU and distort embedded text.
+            "do_ocr": format == "pdf",
+            "force_ocr": false,
+            "table_mode": "fast",
+            "image_export_mode": "placeholder",
         });
-
-        let mut last_error = None;
-        for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
-            match self.convert_once(endpoint, &payload).await {
-                Ok(output) => return Ok(output),
-                Err(error) => last_error = Some(error),
+        let sources = json!([{
+            "kind": "file",
+            "filename": file_name,
+            "base64_string": encoded,
+        }]);
+        // Upstream `_parse_pdf_remote` asks for native Docling chunking first
+        // (512-token chunks, 50 overlap, sentencepiece tokenizer) and falls
+        // back to a standard conversion payload when the server rejects it or
+        // ignores the chunking options.
+        let chunked_payload = if format == "pdf" {
+            let mut chunk_options = options.clone();
+            chunk_options["do_chunking"] = json!(true);
+            chunk_options["chunking_options"] = json!({
+                "max_tokens": 512,
+                "overlap": 50,
+                "tokenizer": "sentencepiece",
+            });
+            Some(json!({"sources": sources, "options": chunk_options}))
+        } else {
+            None
+        };
+        options["do_chunking"] = json!(false);
+        let standard_payload = json!({"sources": sources, "options": options});
+        let mut chunk_errors: Vec<String> = Vec::new();
+        if let Some(payload) = &chunked_payload {
+            for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
+                match self.post_convert(endpoint, payload).await {
+                    Ok(body) => {
+                        if let Some(chunks) = chunks_from_response(&body) {
+                            return Ok(DoclingOutput { content: chunks });
+                        }
+                        // Server ignored the chunking request (or returned no
+                        // usable chunks): parse the same body as a standard
+                        // conversion before falling back to a full retry.
+                        match output_from_response(&body) {
+                            Ok(output) => return Ok(output),
+                            Err(error) => {
+                                chunk_errors.push(format!("{endpoint}: {error}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        chunk_errors.push(format!("{endpoint}: {error}"));
+                    }
+                }
             }
         }
-        let error = last_error
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "unknown error".to_owned());
-        anyhow::bail!("Docling conversion failed: {error}")
+        let mut last_error = None;
+        for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
+            match self.post_convert(endpoint, &standard_payload).await {
+                Ok(body) => match output_from_response(&body) {
+                    Ok(output) => return Ok(output),
+                    Err(error) => last_error = Some(error.to_string()),
+                },
+                Err(error) => last_error = Some(error.to_string()),
+            }
+        }
+        let mut message = last_error.unwrap_or_else(|| "unknown error".to_owned());
+        if !chunk_errors.is_empty() {
+            message = format!(
+                "{message} (native chunking attempts: {})",
+                chunk_errors.join(" | ")
+            );
+        }
+        anyhow::bail!("Docling conversion failed: {message}")
     }
 
     /// Backwards-compatible PDF entry point used by the CLI and tests.
@@ -231,7 +278,7 @@ impl DoclingClient {
         self.parse_file(file_name, data).await
     }
 
-    async fn convert_once(&self, endpoint: &str, payload: &Value) -> Result<DoclingOutput> {
+    async fn post_convert(&self, endpoint: &str, payload: &Value) -> Result<String> {
         let mut request = self
             .client
             .post(format!("{}{}", self.config.server_url(), endpoint))
@@ -251,14 +298,53 @@ impl DoclingClient {
         if !status.is_success() {
             anyhow::bail!("Docling HTTP {status}: {body}");
         }
-        let payload = serde_json::from_str::<DoclingResponse>(&body)
-            .map_err(|error| anyhow::anyhow!("Docling response decode: {error}"))?;
-        let content = payload.content();
-        if content.trim().is_empty() {
-            anyhow::bail!("Docling returned no usable document content");
-        }
-        Ok(DoclingOutput { content })
+        Ok(body)
     }
+}
+
+/// Extract native Docling chunk text: a top-level array, `results[].text`, or
+/// `results[].chunk.text` / `chunks[].text` (upstream `_parse_pdf_remote`).
+fn chunks_from_response(body: &str) -> Option<String> {
+    let payload: Value = serde_json::from_str(body).ok()?;
+    let items: Vec<&Value> = if let Some(array) = payload.as_array() {
+        array.iter().collect()
+    } else if let Some(results) = payload.get("results").and_then(Value::as_array) {
+        results.iter().collect()
+    } else if let Some(chunks) = payload.get("chunks").and_then(Value::as_array) {
+        chunks.iter().collect()
+    } else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    for item in items {
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("chunk")
+                    .and_then(|chunk| chunk.get("text"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_default()
+            .trim();
+        if !text.is_empty() {
+            texts.push(text.to_string());
+        }
+    }
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+fn output_from_response(body: &str) -> Result<DoclingOutput> {
+    let payload = serde_json::from_str::<DoclingResponse>(body)
+        .map_err(|error| anyhow::anyhow!("Docling response decode: {error}"))?;
+    let content = payload.content();
+    if content.trim().is_empty() {
+        anyhow::bail!("Docling returned no usable document content");
+    }
+    Ok(DoclingOutput { content })
 }
 
 #[derive(Deserialize, Default)]
