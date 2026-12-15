@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.31] - 2026-12-15
+
+Streaming reasoning content, truncation notices and Gemini compatibility notes.
+
+### Streaming reasoning and truncation
+
+- OpenAI-compatible streaming now surfaces `reasoning_content` (or its `reasoning`
+  alias) deltas like upstream `_async_chat_streamly`: the thinking chain is wrapped
+  in `<think>...</think>` (opening the tag on the first reasoning delta, closing it
+  before the first answer delta or at stream end) and forwarded chunk by chunk.
+- When a stream frame carries `finish_reason: "length"`, the stream appends
+  RAGFlow's truncation notice, choosing the Chinese notice when more than 20% of
+  the answer (or generated text) is CJK ideographs and the English notice
+  otherwise; the notice is emitted once and added to the returned full text.
+- Coverage ledger notes now record Gemini's `/v1beta/openai` normalization for
+  chat, vision and embeddings. Added streaming reasoning/truncation tests and a
+  Chinese-ratio unit test. Full library suite 2,679 passed.
+
 ## [0.130.30] - 2026-12-15
 
 Gemini OpenAI-compatible base normalization and stale file bulk-bar fixes.

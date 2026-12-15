@@ -2266,6 +2266,10 @@ impl LlmClient {
         let mut buffer = String::new();
         let mut filtered = false;
         let mut refusal = String::new();
+        let mut reasoning_start = false;
+        let mut answer = String::new();
+        let mut generated_text = String::new();
+        let mut length_notified = false;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -2289,11 +2293,11 @@ impl LlmClient {
                             if let Some(error) = value.get("error") {
                                 tracing::warn!(%error, "Model stream returned an error frame");
                             }
-                            if value
+                            let finish_reason = value
                                 .pointer("/choices/0/finish_reason")
                                 .and_then(serde_json::Value::as_str)
-                                == Some("content_filter")
-                            {
+                                .unwrap_or_default();
+                            if finish_reason == "content_filter" {
                                 filtered = true;
                             }
                             if let Some(text) = value
@@ -2302,12 +2306,68 @@ impl LlmClient {
                             {
                                 refusal.push_str(text);
                             }
-                            if let Some(delta) = value
+                            let reasoning = value
+                                .pointer("/choices/0/delta/reasoning_content")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    value
+                                        .pointer("/choices/0/delta/reasoning")
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .filter(|text| !text.is_empty());
+                            let content = value
                                 .pointer("/choices/0/delta/content")
-                                .and_then(|content| content.as_str())
-                            {
-                                full.push_str(delta);
-                                on_chunk(delta);
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            if let Some(reasoning) = reasoning {
+                                if !reasoning_start {
+                                    reasoning_start = true;
+                                    full.push_str("<think>");
+                                    on_chunk("<think>");
+                                }
+                                full.push_str(reasoning);
+                                on_chunk(reasoning);
+                                generated_text.push_str(reasoning);
+                                if !content.is_empty() {
+                                    reasoning_start = false;
+                                    full.push_str("</think>");
+                                    on_chunk("</think>");
+                                    full.push_str(content);
+                                    on_chunk(content);
+                                    answer.push_str(content);
+                                    generated_text.push_str(content);
+                                }
+                            } else {
+                                if reasoning_start && !content.is_empty() {
+                                    reasoning_start = false;
+                                    full.push_str("</think>");
+                                    on_chunk("</think>");
+                                }
+                                if !content.is_empty() {
+                                    full.push_str(content);
+                                    on_chunk(content);
+                                    answer.push_str(content);
+                                    generated_text.push_str(content);
+                                }
+                            }
+                            if finish_reason == "length" && !length_notified {
+                                if reasoning_start {
+                                    reasoning_start = false;
+                                    full.push_str("</think>");
+                                    on_chunk("</think>");
+                                }
+                                length_notified = true;
+                                let notice = if is_chinese_ratio(if answer.is_empty() {
+                                    &generated_text
+                                } else {
+                                    &answer
+                                }) {
+                                    LENGTH_NOTIFICATION_CN
+                                } else {
+                                    LENGTH_NOTIFICATION_EN
+                                };
+                                full.push_str(notice);
+                                on_chunk(notice);
                             }
                         }
                         Err(error) => {
@@ -2320,6 +2380,10 @@ impl LlmClient {
                     }
                 }
             }
+        }
+        if reasoning_start {
+            full.push_str("</think>");
+            on_chunk("</think>");
         }
         if filtered || !refusal.is_empty() {
             let text = if refusal.is_empty() {
@@ -2719,6 +2783,25 @@ fn apply_deepseek_options(
 /// the UI would display "(empty response)" and the refusal would be silent.
 const CONTENT_REFUSAL_MESSAGE: &str =
     "The model declined this request because it did not pass the provider's content safety check.";
+
+/// RAGFlow's streaming truncation notices (Chinese when the answer is mostly CJK).
+const LENGTH_NOTIFICATION_CN: &str =
+    "······\n由于大模型的上下文窗口大小限制，回答已经被大模型截断。";
+const LENGTH_NOTIFICATION_EN: &str =
+    "...\nThe answer is truncated by your chosen LLM due to its limitation on context length.";
+
+/// Approximate upstream `rag.nlp.is_chinese`: more than 20% CJK ideographs.
+fn is_chinese_ratio(text: &str) -> bool {
+    let mut chinese = 0usize;
+    let mut total = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            chinese += 1;
+        }
+    }
+    total > 0 && (chinese as f64 / total as f64) > 0.2
+}
 
 fn finish_reason_is_content_filter(json: &serde_json::Value) -> bool {
     json.pointer("/choices/0/finish_reason")
