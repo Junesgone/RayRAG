@@ -565,12 +565,50 @@ impl Pipeline {
                             "MinerU parser settings are invalid for {name}: {error}. {guidance}"
                         )
                     })?;
-            let output = client
+            let mut output = client
                 .parse_pdf(name, data, &options)
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("MinerU parsing failed for {name}: {error}. {guidance}")
                 })?;
+            // Upstream `_enhance_images_with_vlm`: describe MinerU figure/chart
+            // resources with the tenant vision model and fold the description
+            // into the matching image section. Failures keep the caption only.
+            if let Some(vision) = &self.vision
+                && !output.images.is_empty()
+            {
+                let prompt = crate::parser::figure::figure_describe_prompt();
+                let mut descriptions = Vec::new();
+                for image in &output.images {
+                    let image_mime = mineru_image_mime(&image.bytes);
+                    match crate::parser::figure::describe_image_bytes(
+                        vision,
+                        &image.bytes,
+                        image_mime,
+                        Some(&prompt),
+                    )
+                    .await
+                    {
+                        Ok(description) if !description.trim().is_empty() => {
+                            descriptions.push((image.marker_index, description.trim().to_string()));
+                        }
+                        Ok(_) => tracing::warn!(
+                            %name,
+                            marker_index = image.marker_index,
+                            "MinerU image VLM returned an empty description; keeping caption only"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            %name,
+                            marker_index = image.marker_index,
+                            "MinerU image VLM description failed; keeping caption only"
+                        ),
+                    }
+                }
+                if !descriptions.is_empty() {
+                    output.content = append_image_descriptions(&output.content, &descriptions);
+                }
+            }
             return Ok(parser::new_document(name, output.content, mime, data.len()));
         }
 
@@ -1006,6 +1044,52 @@ fn is_monkeyocrv2_layout(layout_recognize: &str) -> bool {
 fn is_mistral_ocr_layout(layout_recognize: &str) -> bool {
     let normalized = layout_recognize.trim().to_ascii_lowercase();
     normalized == "mistral ocr" || normalized.ends_with("@mistral ocr")
+}
+
+/// MIME type from image magic bytes for MinerU figure resources.
+fn mineru_image_mime(data: &[u8]) -> &'static str {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', ..] if data.get(8..12) == Some(b"WEBP") => "image/webp",
+        [b'R', b'I', b'F', b'F', ..] => "image/tiff",
+        [b'B', b'M', ..] => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+/// Append VLM descriptions to the selected `<!--IMAGE_START-->` sections of a
+/// MinerU content string (descriptions are `(marker_index, text)` pairs).
+fn append_image_descriptions(content: &str, descriptions: &[(usize, String)]) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut marker_index = 0usize;
+    while let Some(start) = rest.find("<!--IMAGE_START-->") {
+        let (before, after_start) = rest.split_at(start);
+        result.push_str(before);
+        let Some(end_offset) = after_start.find("<!--IMAGE_END-->") else {
+            result.push_str(after_start);
+            return result;
+        };
+        let block = &after_start[..end_offset];
+        if let Some((_, description)) = descriptions
+            .iter()
+            .find(|(index, _)| *index == marker_index)
+        {
+            result.push_str(block.trim_end_matches('\n'));
+            result.push('\n');
+            result.push_str(description);
+            result.push('\n');
+        } else {
+            result.push_str(block);
+        }
+        result.push_str("<!--IMAGE_END-->");
+        rest = &after_start[end_offset + "<!--IMAGE_END-->".len()..];
+        marker_index += 1;
+    }
+    result.push_str(rest);
+    result
 }
 
 

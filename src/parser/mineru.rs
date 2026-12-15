@@ -8,6 +8,7 @@
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ const MINERU_BACKENDS: [&str; 10] = [
 ];
 const MINERU_PARSE_METHODS: [&str; 3] = ["auto", "txt", "ocr"];
 const MINERU_ZIP_JSON_LIMIT: u64 = 64 * 1024 * 1024;
+const MINERU_ZIP_IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
 
 /// RAGFlow-compatible configuration for the local MinerU HTTP service.
 #[derive(Clone)]
@@ -264,12 +266,22 @@ impl MinerURequestOptions {
     }
 }
 
+/// One image/chart resource extracted from a MinerU ZIP archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinerUImage {
+    /// 0-based index of the `<!--IMAGE_START-->` marker in the converted content.
+    pub marker_index: usize,
+    pub bytes: Vec<u8>,
+}
+
 /// MinerU result normalized for RayRAG's marker-aware parser pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinerUOutput {
     pub content: String,
     pub structured: bool,
     pub block_count: usize,
+    /// Image/chart resources aligned with the image markers in `content`.
+    pub images: Vec<MinerUImage>,
 }
 
 /// HTTP client supporting both fixed RAGFlow MinerU service protocols.
@@ -419,6 +431,7 @@ impl MinerUClient {
             content: markdown,
             structured: false,
             block_count: 0,
+            images: Vec::new(),
         })
     }
 
@@ -548,16 +561,69 @@ fn output_from_zip(body: &[u8], upload_name: &str, table_enable: bool) -> Result
     entry
         .read_to_string(&mut json)
         .map_err(|error| anyhow::anyhow!("MinerU content-list read: {error}"))?;
+    drop(entry);
     let outputs: Value = serde_json::from_str(&json)
         .map_err(|error| anyhow::anyhow!("MinerU content-list decode: {error}"))?;
     let outputs = outputs
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("MinerU content-list root must be an array"))?;
-    convert_content_list(outputs, table_enable)
+    let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for output in outputs {
+        let kind = output
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(kind, "image" | "chart")
+            && let Some(path) = output.get("img_path").and_then(Value::as_str)
+        {
+            needed.insert(normalize_image_key(path));
+        }
+    }
+    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    if !needed.is_empty() {
+        for index in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(index) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().replace('\\', "/");
+            let base_name = name.rsplit('/').next().unwrap_or_default();
+            if !needed.contains(base_name) || images.contains_key(base_name) {
+                continue;
+            }
+            if entry.size() > MINERU_ZIP_IMAGE_LIMIT {
+                tracing::warn!(
+                    image = base_name,
+                    size = entry.size(),
+                    "MinerU ZIP image exceeds limit; skipping VLM enrichment"
+                );
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if entry.read_to_end(&mut bytes).is_err() {
+                tracing::warn!(image = base_name, "MinerU ZIP image could not be read");
+                continue;
+            }
+            images.insert(base_name.to_owned(), bytes);
+        }
+    }
+    convert_content_list_with_images(outputs, table_enable, &images)
 }
 
 fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUOutput> {
+    convert_content_list_with_images(outputs, table_enable, &HashMap::new())
+}
+
+fn convert_content_list_with_images(
+    outputs: &[Value],
+    table_enable: bool,
+    image_bytes: &HashMap<String, Vec<u8>>,
+) -> Result<MinerUOutput> {
     let mut blocks = Vec::new();
+    let mut images = Vec::new();
+    let mut image_markers = 0usize;
     for output in outputs {
         let content_type = output
             .get("type")
@@ -626,18 +692,34 @@ fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUO
         } else {
             sanitize_section_text(&section)?
         };
-        if section.is_empty() {
+        let image_key = output
+            .get("img_path")
+            .and_then(Value::as_str)
+            .map(normalize_image_key);
+        let existing_image = match marker {
+            Some("image") => image_key.as_deref().and_then(|key| image_bytes.get(key)),
+            _ => None,
+        };
+        if section.is_empty() && existing_image.is_none() {
             continue;
         }
-        blocks.push(match marker {
+        match marker {
             Some("table") => {
-                format!("<!--TABLE_START-->\n{section}\n<!--TABLE_END-->")
+                blocks.push(format!("<!--TABLE_START-->\n{section}\n<!--TABLE_END-->"))
             }
             Some("image") => {
-                format!("<!--IMAGE_START-->\n{section}\n<!--IMAGE_END-->")
+                let marker_index = image_markers;
+                image_markers += 1;
+                if let Some(bytes) = existing_image {
+                    images.push(MinerUImage {
+                        marker_index,
+                        bytes: bytes.clone(),
+                    });
+                }
+                blocks.push(format!("<!--IMAGE_START-->\n{section}\n<!--IMAGE_END-->"));
             }
-            _ => section,
-        });
+            _ => blocks.push(section),
+        }
     }
     if blocks.is_empty() {
         anyhow::bail!("MinerU returned no usable content blocks");
@@ -646,7 +728,17 @@ fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUO
         block_count: blocks.len(),
         content: blocks.join("\n\n"),
         structured: true,
+        images,
     })
+}
+
+/// Basename key shared by content-list `img_path` values and ZIP entries.
+fn normalize_image_key(path: &str) -> String {
+    path.replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn mineru_string_list(value: Option<&Value>) -> Vec<&str> {

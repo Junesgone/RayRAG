@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.25] - 2026-12-15
+
+MinerU image extraction and vision-model enrichment.
+
+### MinerU figure enrichment
+
+- MinerU ZIP results now extract image/chart resources referenced by `img_path`
+  (basename matching, 20 MB per-image limit) and expose them as
+  `MinerUOutput.images` aligned with the `<!--IMAGE_START-->` marker index.
+- When a tenant vision model is configured, the PDF pipeline describes each
+  MinerU image through `describe_image_bytes` and appends the description to
+  the matching image section, matching upstream `_enhance_images_with_vlm`;
+  failures keep the caption only and are logged.
+- Captionless MinerU images with a readable resource now still emit an image
+  marker so the vision description can populate it.
+- Added marker alignment, ZIP extraction and description-append tests; full
+  library suite 2,661 passed.
+
 ## [0.130.24] - 2026-12-15
 
 Provider-aware Ollama and HuggingFace TEI embeddings and Jina query tasks.
