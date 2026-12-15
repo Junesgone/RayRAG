@@ -2,6 +2,31 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.32] - 2026-12-16
+
+Replicate Predictions API chat, streaming and embeddings.
+
+### Replicate chat and embedding
+
+- Chat clients for the Replicate provider (or `api.replicate.com` bases) now use
+  the native Predictions API instead of the OpenAI-compatible path:
+  `owner/name` models post to `/models/{owner}/{name}/predictions`, version hashes
+  or `owner/name:hash` post to `/predictions` with a `version` field, and the
+  upstream input shape is used (`system_prompt`, the last five `role:content`
+  lines as `prompt`, plus max_tokens/temperature/top_p).
+- Non-streaming calls poll the prediction until `succeeded`/`failed`/`canceled`
+  (bounded 10-minute wait) and join string/array/`text` outputs; streaming reads
+  the prediction `urls.stream` SSE `output`/`done`/`error` events, falling back
+  to polling if the stream produces no text or no stream URL is given.
+- Replicate embeddings use the same Predictions API with `input.texts` in batches
+  of 16, polling and vector shape/dimension validation; query embeddings reuse
+  the same path. The provider preset now advertises Chat + Embedding and notes
+  that tool calling is unsupported (tool rounds return an explicit error).
+- `LlmConfig` gained an optional provider name (`ResolvedTenantModel::llm_client`
+  fills it), letting Replicate use custom/proxy bases; tests cover model/version
+  endpoints, polling, SSE streaming, failures, tool limitation and embedding
+  shapes. Full library suite 2,685 passed.
+
 ## [0.130.31] - 2026-12-15
 
 Streaming reasoning content, truncation notices and Gemini compatibility notes.

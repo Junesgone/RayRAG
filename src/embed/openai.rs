@@ -393,6 +393,70 @@ impl OpenAIEmbedder {
         Ok(ordered)
     }
 
+    /// Replicate embedding (upstream `ReplicateEmbed`): one `client.run` per
+    /// batch of 16 texts with `input.texts`; the prediction output is an array
+    /// of vectors.
+    async fn embed_replicate(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let base = self.api_base.trim().trim_end_matches('/');
+        let (url, version) = crate::llm::replicate_predictions_endpoint(base, &self.model);
+        let mut ordered: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(16) {
+            let mut body = serde_json::json!({"input": {"texts": batch}});
+            if let Some(version) = &version {
+                body["version"] = serde_json::Value::String(version.clone());
+            }
+            let mut request = self.client.post(&url).json(&body);
+            if !self.api_key.trim().is_empty() {
+                request = request.bearer_auth(self.api_key.trim());
+            }
+            let response = request.send().await.map_err(|error| {
+                anyhow::anyhow!(
+                    "Replicate embedding request failed: {}. {GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+            let status = response.status();
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                return Err(crate::llm::replicate_error_message(status, &text));
+            }
+            let prediction: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Replicate embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Replicate embedding API response failed: {error}. {GUIDANCE}")
+            })?;
+            let prediction =
+                if prediction.get("status").and_then(Value::as_str) == Some("succeeded") {
+                    prediction
+                } else {
+                    crate::llm::wait_replicate_prediction(
+                        &self.client,
+                        base,
+                        self.api_key.trim(),
+                        prediction,
+                    )
+                    .await?
+                };
+            let output = prediction.get("output").cloned().unwrap_or(Value::Null);
+            let vectors = parse_replicate_embedding_output(&output).map_err(|error| {
+                anyhow::anyhow!("Replicate embedding for '{}': {error}", self.model)
+            })?;
+            ordered.extend(vectors);
+        }
+        if ordered.len() != texts.len() {
+            anyhow::bail!(
+                "Replicate embedding API returned {} vectors for {} texts. {GUIDANCE}",
+                ordered.len(),
+                texts.len()
+            );
+        }
+        Ok(ordered)
+    }
+
     /// Cohere embedding (upstream `CoHereEmbed`): `/v2/embed` in batches of
     /// 16 with `input_type: search_document`, `embedding_types: ["float"]`
     /// and `truncate: END`.
@@ -702,6 +766,49 @@ fn is_voyage_embed_base(api_base: &str) -> bool {
     api_base.to_ascii_lowercase().contains("voyageai.com")
 }
 
+/// True for Replicate provider instances or the default Replicate base.
+fn is_replicate_embed_base(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("Replicate"))
+        || api_base.to_ascii_lowercase().contains("api.replicate.com")
+}
+
+fn parse_replicate_embedding_output(output: &Value) -> Result<Vec<Vec<f32>>> {
+    use anyhow::bail;
+    let Some(items) = output.as_array() else {
+        bail!("Replicate embedding output is not an array. {GUIDANCE}");
+    };
+    let mut vectors = Vec::with_capacity(items.len());
+    let mut dimension: Option<usize> = None;
+    for item in items {
+        let Some(values) = item.as_array() else {
+            bail!("Replicate embedding item is not an array of numbers. {GUIDANCE}");
+        };
+        let mut vector = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(number) = value.as_f64() else {
+                bail!("Replicate embedding vector contains a non-numeric value. {GUIDANCE}");
+            };
+            let number = number as f32;
+            if !number.is_finite() {
+                bail!("Replicate embedding vector contains a non-finite value. {GUIDANCE}");
+            }
+            vector.push(number);
+        }
+        if vector.is_empty() {
+            bail!("Replicate embedding API returned an empty vector. {GUIDANCE}");
+        }
+        match dimension {
+            Some(expected) if expected != vector.len() => {
+                bail!("Replicate embedding API returned inconsistent vector dimensions. {GUIDANCE}")
+            }
+            None => dimension = Some(vector.len()),
+            _ => {}
+        }
+        vectors.push(vector);
+    }
+    Ok(vectors)
+}
+
 /// Append `/embeddings` unless the configured base URL already points at the
 /// embeddings endpoint (upstream provider bases often include it).
 fn embeddings_endpoint(api_base: &str) -> String {
@@ -872,6 +979,9 @@ impl Embedder for OpenAIEmbedder {
                 let url = format!("{}/embed", self.api_base.trim_end_matches('/'));
                 return self.embed_tei_at(&url, texts).await;
             }
+        }
+        if is_replicate_embed_base(&self.api_base, self.provider.as_deref()) {
+            return self.embed_replicate(texts).await;
         }
         if is_cohere_embed_base(&self.api_base) {
             return self.embed_cohere(texts).await;

@@ -224,6 +224,7 @@ impl ResolvedTenantModel {
             &self.api_base,
         );
         LlmClient::new(LlmConfig {
+            provider: Some(self.provider_name.clone()),
             api_base,
             api_key,
             model: self.model_name.clone(),

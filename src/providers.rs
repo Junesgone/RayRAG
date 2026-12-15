@@ -784,9 +784,9 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: "REPLICATE_API_KEY",
         dialect: ProviderDialect::Replicate,
         domestic: false,
-        kinds: &[ProviderKind::Chat, ProviderKind::ImageToText],
+        kinds: &[ProviderKind::Chat, ProviderKind::Embedding],
         models: &["meta/meta-llama-3-70b-instruct"],
-        note: "Replicate; 模型发现不适用, 使用静态模型列表",
+        note: "Replicate 原生 Predictions API（聊天/流式/embedding；tool calling 暂不支持），模型发现不适用",
     },
     ProviderPreset {
         id: "siliconflow_intl",

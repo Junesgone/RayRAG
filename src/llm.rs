@@ -291,6 +291,9 @@ pub struct NewAgentSession<'a> {
 /// LLM client configuration.
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
+    /// Provider name when known (e.g. Replicate); some protocols cannot be
+    /// inferred from the base URL alone.
+    pub provider: Option<String>,
     /// API base URL (OpenAI-compatible)
     pub api_base: String,
     /// Optional Bedrock runtime base URL override (custom endpoint or tests);
@@ -377,6 +380,7 @@ fn is_deepseek_app_model(model: &str) -> bool {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            provider: None,
             api_base: "https://api.minimaxi.com/v1".into(),
             bedrock_endpoint: None,
             api_key: String::new(),
@@ -399,6 +403,7 @@ enum ChatProtocol {
     Anthropic,
     Responses,
     Bedrock,
+    Replicate,
 }
 
 pub(crate) fn is_anthropic_endpoint(api_base: &str) -> bool {
@@ -1061,6 +1066,124 @@ fn next_bedrock_event(buffer: &mut Vec<u8>) -> Result<Option<serde_json::Value>>
         anyhow::bail!("Bedrock stream error ({exception_type}): {message}. {BEDROCK_GUIDANCE}");
     }
     Ok(Some(payload))
+}
+
+const REPLICATE_GUIDANCE: &str =
+    "Check the Replicate API token, model name, model input schema and network access, then retry.";
+
+/// True for Replicate's Predictions API (provider name or default base).
+pub(crate) fn is_replicate_endpoint(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("Replicate"))
+        || api_base.to_ascii_lowercase().contains("api.replicate.com")
+}
+
+/// Replicate prediction target: a `owner/name` model posts to
+/// `/models/{owner}/{name}/predictions`; a version hash or `owner/name:hash`
+/// posts to `/predictions` with a `version` field.
+pub(crate) fn replicate_predictions_endpoint(base: &str, model: &str) -> (String, Option<String>) {
+    let base = base.trim().trim_end_matches('/');
+    if let Some((slug, version)) = model.split_once(':')
+        && slug.contains('/')
+        && !version.trim().is_empty()
+    {
+        return (
+            format!("{base}/predictions"),
+            Some(version.trim().to_string()),
+        );
+    }
+    if model.contains('/') {
+        return (format!("{base}/models/{model}/predictions"), None);
+    }
+    (
+        format!("{base}/predictions"),
+        Some(model.trim().to_string()),
+    )
+}
+
+/// RAGFlow `ReplicateChat` input shape: the first system message becomes
+/// `system_prompt`, the last five non-system turns become `role:content` lines
+/// in `prompt`, plus the generation parameters.
+fn build_replicate_input(
+    messages: &[ChatMessage],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        if role == "system" || role == "developer" {
+            system_parts.push(content.to_string());
+            continue;
+        }
+        let role = if role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        lines.push(format!("{role}:{content}"));
+    }
+    let skip = lines.len().saturating_sub(5);
+    let prompt = lines[skip..].join("\n");
+    serde_json::json!({
+        "system_prompt": system_parts.join("\n\n"),
+        "prompt": prompt,
+        "max_tokens": generation.max_tokens,
+        "temperature": generation.temperature,
+        "top_p": generation.top_p,
+    })
+}
+
+pub(crate) fn replicate_error_message(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
+    let message = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("title").and_then(serde_json::Value::as_str))
+                .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
+                .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.chars().take(200).collect());
+    anyhow::anyhow!("Replicate API error ({status}): {message}. {REPLICATE_GUIDANCE}")
+}
+
+fn replicate_output_text(prediction: &serde_json::Value) -> Result<String> {
+    match prediction.get("output") {
+        Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut text = String::new();
+            for item in items {
+                match item {
+                    serde_json::Value::String(part) => text.push_str(part),
+                    serde_json::Value::Object(object) => {
+                        let part = object
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| object.get("content").and_then(serde_json::Value::as_str));
+                        match part {
+                            Some(part) => text.push_str(part),
+                            None => anyhow::bail!(
+                                "Replicate output item is not text. {REPLICATE_GUIDANCE}"
+                            ),
+                        }
+                    }
+                    serde_json::Value::Null => {}
+                    _ => anyhow::bail!("Replicate output item is not text. {REPLICATE_GUIDANCE}"),
+                }
+            }
+            Ok(text)
+        }
+        Some(serde_json::Value::Null) | None => {
+            anyhow::bail!("Replicate prediction returned no output. {REPLICATE_GUIDANCE}")
+        }
+        Some(_) => anyhow::bail!("Replicate output is not text. {REPLICATE_GUIDANCE}"),
+    }
 }
 
 /// OpenAI-compatible chat completions URL; an MWS project root routes through
@@ -1728,6 +1851,76 @@ pub struct LlmClient {
     client: reqwest::Client,
 }
 
+pub(crate) async fn wait_replicate_prediction(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    mut prediction: serde_json::Value,
+) -> Result<serde_json::Value> {
+    for _ in 0..1200 {
+        match prediction
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+        {
+            "succeeded" => return Ok(prediction),
+            "failed" | "canceled" => {
+                let status = prediction
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("failed");
+                let message = prediction
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("prediction did not succeed");
+                anyhow::bail!("Replicate prediction {status}: {message}. {REPLICATE_GUIDANCE}");
+            }
+            _ => {}
+        }
+        let url = prediction
+            .pointer("/urls/get")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                prediction
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| format!("{base}/predictions/{id}"))
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Replicate prediction has no id or polling URL. {REPLICATE_GUIDANCE}"
+                )
+            })?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut request = client.get(&url);
+        if !api_key.is_empty() {
+            request = request.bearer_auth(api_key);
+        }
+        let response = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Replicate polling request failed: {}. {REPLICATE_GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        let status_code = response.status();
+        if !status_code.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(replicate_error_message(status_code, &text));
+        }
+        prediction = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Replicate API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Replicate polling response failed: {error}. {REPLICATE_GUIDANCE}")
+        })?;
+    }
+    anyhow::bail!("Replicate prediction did not finish within 10 minutes. {REPLICATE_GUIDANCE}")
+}
+
 impl LlmClient {
     /// Create a new LLM client.
     ///
@@ -1748,7 +1941,9 @@ impl LlmClient {
     }
 
     fn chat_protocol(&self) -> ChatProtocol {
-        if is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
+        if is_replicate_endpoint(&self.config.api_base, self.config.provider.as_deref()) {
+            ChatProtocol::Replicate
+        } else if is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
             ChatProtocol::Bedrock
         } else if is_responses_endpoint(&self.config.api_base) {
             ChatProtocol::Responses
@@ -1772,6 +1967,195 @@ impl LlmClient {
 
     fn bedrock_error(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
         bedrock_http_error(status, raw)
+    }
+
+    async fn replicate_create_prediction(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let base = self.config.api_base.trim().trim_end_matches('/');
+        let (url, version) = replicate_predictions_endpoint(base, &self.config.model);
+        let mut body = serde_json::json!({"input": input});
+        if let Some(version) = version {
+            body["version"] = serde_json::Value::String(version);
+        }
+        let mut request = self.client.post(&url).json(&body);
+        if !self.config.api_key.trim().is_empty() {
+            request = request.bearer_auth(self.config.api_key.trim());
+        }
+        let response = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Replicate request failed: {}. {REPLICATE_GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(replicate_error_message(status, &text));
+        }
+        crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Replicate API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Replicate API response failed: {error}. {REPLICATE_GUIDANCE}")
+        })
+    }
+
+    async fn replicate_wait_prediction(
+        &self,
+        prediction: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        wait_replicate_prediction(
+            &self.client,
+            self.config.api_base.trim().trim_end_matches('/'),
+            self.config.api_key.trim(),
+            prediction,
+        )
+        .await
+    }
+
+    async fn replicate_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        let input = build_replicate_input(messages, generation);
+        let prediction = self.replicate_create_prediction(&input).await?;
+        let prediction = self.replicate_wait_prediction(prediction).await?;
+        let content = replicate_output_text(&prediction)?;
+        if content.is_empty() {
+            anyhow::bail!("Replicate prediction returned empty output. {REPLICATE_GUIDANCE}");
+        }
+        Ok(ChatCompletion {
+            content,
+            usage: None,
+        })
+    }
+
+    async fn replicate_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
+        let input = build_replicate_input(messages, generation);
+        let prediction = self.replicate_create_prediction(&input).await?;
+        if prediction.get("status").and_then(serde_json::Value::as_str) == Some("succeeded") {
+            let text = replicate_output_text(&prediction)?;
+            if !text.is_empty() {
+                on_chunk(&text);
+            }
+            return Ok(text);
+        }
+        let stream_url = prediction
+            .pointer("/urls/stream")
+            .and_then(serde_json::Value::as_str)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
+        let Some(stream_url) = stream_url else {
+            let prediction = self.replicate_wait_prediction(prediction).await?;
+            let text = replicate_output_text(&prediction)?;
+            if !text.is_empty() {
+                on_chunk(&text);
+            }
+            return Ok(text);
+        };
+        let mut request = self
+            .client
+            .get(&stream_url)
+            .header("Accept", "text/event-stream");
+        if !self.config.api_key.trim().is_empty() {
+            request = request.bearer_auth(self.config.api_key.trim());
+        }
+        let response = request.send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "Replicate stream request failed: {}. {REPLICATE_GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Replicate stream error ({status}): {text}. {REPLICATE_GUIDANCE}");
+        }
+        let mut full = String::new();
+        let mut buffer = String::new();
+        let mut event_name = String::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(newline) = buffer.find('\n') {
+                let line: String = buffer.drain(..=newline).collect();
+                let line = line.trim_end_matches(['\r', '\n']).trim();
+                if let Some(event) = line.strip_prefix("event:") {
+                    event_name = event.trim().to_string();
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let value = serde_json::from_str::<serde_json::Value>(data)
+                    .unwrap_or_else(|_| serde_json::Value::String(data.to_string()));
+                match event_name.as_str() {
+                    "error" => {
+                        let message = value
+                            .get("detail")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
+                            .or_else(|| value.as_str())
+                            .unwrap_or("stream error");
+                        anyhow::bail!("Replicate stream error: {message}. {REPLICATE_GUIDANCE}");
+                    }
+                    "done" => {}
+                    _ => {
+                        if let Some(text) = value.as_str() {
+                            if !text.is_empty() {
+                                full.push_str(text);
+                                on_chunk(text);
+                            }
+                        } else if let Some(text) =
+                            value.get("output").and_then(serde_json::Value::as_str)
+                        {
+                            if !text.is_empty() && !full.ends_with(text) {
+                                full.push_str(text);
+                                on_chunk(text);
+                            }
+                        }
+                    }
+                }
+                event_name.clear();
+            }
+        }
+        if full.is_empty() {
+            let prediction = self.replicate_wait_prediction(prediction).await?;
+            let text = replicate_output_text(&prediction)?;
+            if !text.is_empty() {
+                on_chunk(&text);
+            }
+            return Ok(text);
+        }
+        Ok(full)
+    }
+
+    async fn replicate_tool_completion(
+        &self,
+        _messages: &[ToolChatMessage],
+        _tools: &[serde_json::Value],
+        _generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        anyhow::bail!(
+            "Replicate chat models do not support native tool calling. Use an OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {REPLICATE_GUIDANCE}"
+        )
     }
 
     async fn bedrock_chat_completion(
@@ -2161,6 +2545,9 @@ impl LlmClient {
     ) -> Result<ChatCompletion> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Replicate => {
+                return self.replicate_chat_completion(messages, generation).await;
+            }
             ChatProtocol::Bedrock => {
                 return self.bedrock_chat_completion(messages, generation).await;
             }
@@ -2217,6 +2604,11 @@ impl LlmClient {
     ) -> Result<String> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Replicate => {
+                return self
+                    .replicate_chat_stream(messages, generation, on_chunk)
+                    .await;
+            }
             ChatProtocol::Bedrock => {
                 return self
                     .bedrock_chat_stream(messages, generation, on_chunk)
@@ -2411,6 +2803,11 @@ impl LlmClient {
     ) -> Result<ToolChatCompletion> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
+            ChatProtocol::Replicate => {
+                return self
+                    .replicate_tool_completion(messages, tools, generation)
+                    .await;
+            }
             ChatProtocol::Bedrock => {
                 return self
                     .bedrock_tool_completion(messages, tools, generation)
