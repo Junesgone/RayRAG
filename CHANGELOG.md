@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.33] - 2026-12-16
+
+Replicate provider connection verification.
+
+### Replicate verification
+
+- Provider connection verification for Replicate now probes
+  `GET {api_base}/account` with the Bearer token instead of failing with
+  "not supported yet"; capability verification for Replicate uses the same
+  account probe so an invalid token or unreachable base is reported instead of
+  silently succeeding.
+- Added a mock-server test covering the account probe (200 and 401 paths) and
+  the provider-preset note update. Full library suite 2,686 passed.
+
 ## [0.130.32] - 2026-12-16
 
 Replicate Predictions API chat, streaming and embeddings.

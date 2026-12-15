@@ -265,11 +265,10 @@ pub async fn verify_provider_connection(
     api_key: Option<&str>,
 ) -> Result<()> {
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
-    if dialect == ProviderDialect::Replicate {
-        anyhow::bail!("Provider connection verification is not supported for Replicate yet");
-    }
     let base = normalize_inference_base(provider_id, provider_name, api_base);
-    let url = if matches!(dialect, ProviderDialect::Ollama | ProviderDialect::LocalAi) {
+    let url = if dialect == ProviderDialect::Replicate {
+        parse_http_base(&base)?.join("account")?
+    } else if matches!(dialect, ProviderDialect::Ollama | ProviderDialect::LocalAi) {
         parse_http_base(&base)?.join("api/tags")?
     } else {
         model_list_url(dialect, &base)?
@@ -340,6 +339,9 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::NewApi
             | ProviderDialect::Xinference
     );
+    if dialect == ProviderDialect::Replicate {
+        return verify_provider_connection(provider_id, provider_name, api_base, api_key).await;
+    }
     if !chat_ok {
         return Ok(());
     }

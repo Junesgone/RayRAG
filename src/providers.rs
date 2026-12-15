@@ -786,7 +786,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::Embedding],
         models: &["meta/meta-llama-3-70b-instruct"],
-        note: "Replicate 原生 Predictions API（聊天/流式/embedding；tool calling 暂不支持），模型发现不适用",
+        note: "Replicate 原生 Predictions API（聊天/流式/embedding；tool calling 暂不支持），连接验证走 /v1/account，模型发现不适用",
     },
     ProviderPreset {
         id: "siliconflow_intl",

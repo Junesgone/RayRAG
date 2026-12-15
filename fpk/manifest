@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.32
+version               = 0.130.33
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.32: Replicate 原生 Predictions API 聊天/流式/embedding（轮询与 SSE、批量向量校验）；含 v0.130.31 的流式 reasoning/截断提示。
+changelog             = v0.130.33: Replicate 连接/能力验证改走 GET /v1/account（无效 token 与不可达 base 明确报错，消除静默通过）；含 v0.130.32 的 Replicate Predictions API。
