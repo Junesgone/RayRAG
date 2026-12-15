@@ -418,10 +418,9 @@ pub async fn search_nav(
     let query_embedding: Option<Vec<f32>> =
         match crate::server::kb_embedder_for(&state, &[kb_id.clone()]) {
             Ok(embedder) => embedder
-                .embed(&[q.as_str()])
+                .embed_query(q.as_str())
                 .await
                 .ok()
-                .and_then(|mut vectors| vectors.drain(..).next())
                 .filter(|vector| !vector.is_empty()),
             Err(_) => None,
         };
@@ -589,10 +588,10 @@ async fn nav_chunk_scores(
 ) -> Vec<(String, f64, String)> {
     let embedding = match crate::server::kb_embedder_for(state, &[kb_id.to_string()]) {
         Ok(embedder) => embedder
-            .embed(&[question])
+            .embed_query(question)
             .await
             .ok()
-            .and_then(|mut vectors| vectors.drain(..).next()),
+            .filter(|vector| !vector.is_empty()),
         Err(_) => None,
     };
     let kb_ids = [kb_id.to_string()];

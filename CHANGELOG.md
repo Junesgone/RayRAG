@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.23] - 2026-12-15
+
+Query embeddings use provider-specific query input types.
+
+### Query embeddings
+
+- Added `Embedder::embed_query` (default reuses `embed`) and switched search,
+  retrieval tests, evaluation, dataset navigation, chat/RAG retrieval, skill
+  search, GraphRAG queries, knowledge-wiki queries and the CLI search path to
+  it.
+- Cohere hosts now send `input_type: search_query`, Voyage hosts send
+  `input_type: query` and Bedrock Cohere models send `input_type: search_query`
+  for queries (previously all used the document input type), matching upstream
+  `encode_queries`.
+- Added a trait-default test; full library suite 2,656 passed.
+
 ## [0.130.22] - 2026-12-15
 
 Jina AI native embeddings with v4 multi-vector pooling.

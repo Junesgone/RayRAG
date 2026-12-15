@@ -169,6 +169,15 @@ impl OpenAIEmbedder {
     /// call; Titan uses `inputText` and `embedding`, Cohere uses `texts`/
     /// `input_type` and `embeddings[0]`.
     async fn embed_bedrock(&self, texts: &[&str], key: BedrockEmbedKey) -> Result<Vec<Vec<f32>>> {
+        self.embed_bedrock_with(texts, key, "search_document").await
+    }
+
+    async fn embed_bedrock_with(
+        &self,
+        texts: &[&str],
+        key: BedrockEmbedKey,
+        input_type: &'static str,
+    ) -> Result<Vec<Vec<f32>>> {
         let is_amazon = self.model.starts_with("amazon.");
         let is_cohere = self.model.starts_with("cohere.");
         if !is_amazon && !is_cohere {
@@ -217,7 +226,7 @@ impl OpenAIEmbedder {
             let body = if is_amazon {
                 serde_json::json!({"inputText": text})
             } else {
-                serde_json::json!({"texts": [text], "input_type": "search_document"})
+                serde_json::json!({"texts": [text], "input_type": input_type})
             };
             let payload = serde_json::to_vec(&body)?;
             let mut request = client.post(&url);
@@ -301,6 +310,14 @@ impl OpenAIEmbedder {
     /// 16 with `input_type: search_document`, `embedding_types: ["float"]`
     /// and `truncate: END`.
     async fn embed_cohere(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_cohere_with(texts, "search_document").await
+    }
+
+    async fn embed_cohere_with(
+        &self,
+        texts: &[&str],
+        input_type: &'static str,
+    ) -> Result<Vec<Vec<f32>>> {
         let url = cohere_endpoint(&self.api_base);
         let batches = texts.len().div_ceil(16);
         let mut ordered = Vec::with_capacity(texts.len());
@@ -308,7 +325,7 @@ impl OpenAIEmbedder {
             let request = CohereEmbedRequest {
                 model: self.model.clone(),
                 texts: batch.iter().map(|text| text.to_string()).collect(),
-                input_type: "search_document",
+                input_type,
                 embedding_types: vec!["float"],
                 truncate: "END",
             };
@@ -753,6 +770,45 @@ impl Embedder for OpenAIEmbedder {
         if is_jina_embed_base(&self.api_base) {
             return self.embed_jina(texts).await;
         }
+        self.embed_openai_with(
+            texts,
+            is_voyage_embed_base(&self.api_base).then_some("document"),
+        )
+        .await
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+        if let Some(key) = bedrock_embed_key(&self.api_key) {
+            let key = key?;
+            let input_type = if self.model.starts_with("cohere.") {
+                "search_query"
+            } else {
+                "search_document"
+            };
+            let mut vectors = self.embed_bedrock_with(&[text], key, input_type).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if is_cohere_embed_base(&self.api_base) {
+            let mut vectors = self.embed_cohere_with(&[text], "search_query").await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if is_voyage_embed_base(&self.api_base) {
+            let mut vectors = self.embed_openai_with(&[text], Some("query")).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        let mut vectors = self.embed(&[text]).await?;
+        Ok(vectors.drain(..).next().unwrap_or_default())
+    }
+}
+
+impl OpenAIEmbedder {
+    /// Shared OpenAI-compatible `/embeddings` request (MWS gateway, Voyage
+    /// `input_type`, bounded response read and shape validation).
+    async fn embed_openai_with(
+        &self,
+        texts: &[&str],
+        input_type: Option<&'static str>,
+    ) -> Result<Vec<Vec<f32>>> {
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
             .unwrap_or_else(|| embeddings_endpoint(&self.api_base));
@@ -762,9 +818,7 @@ impl Embedder for OpenAIEmbedder {
         let req = EmbedRequest {
             model: self.model.clone(),
             input: texts.iter().map(|t| t.to_string()).collect(),
-            // Voyage AI expects an `input_type`; upstream `VoyageEmbed` sends
-            // `document` for ingestion batches.
-            input_type: is_voyage_embed_base(&self.api_base).then_some("document"),
+            input_type,
         };
 
         let resp = self

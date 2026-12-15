@@ -475,8 +475,7 @@ async fn main() -> anyhow::Result<()> {
                     rayrag::embed::CandleConfig::from_local(&model_path),
                 )
                 .await?;
-                let embs = embedder.embed(&[&query]).await?;
-                embs.into_iter().next().unwrap_or_default()
+                embedder.embed_query(&query).await?
             };
 
             // Search

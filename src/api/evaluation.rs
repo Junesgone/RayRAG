@@ -585,11 +585,8 @@ async fn execute_retrieval_evaluation(
     for case in cases {
         let started = Instant::now();
         let embedding = if let Some(embedder) = &embedder {
-            embedder
-                .embed(&[case.question.as_str()])
-                .await?
-                .into_iter()
-                .next()
+            let vector = embedder.embed_query(case.question.as_str()).await?;
+            (!vector.is_empty()).then_some(vector)
         } else {
             None
         };

@@ -112,8 +112,8 @@ pub async fn weighted_search(
 
     let embedding: Option<Vec<f32>> = if vector_weight > 0.0 {
         match kb_embedder_for(&state, kb_ids) {
-            Ok(embedder) => match embedder.embed(&[&body.question]).await {
-                Ok(embeddings) => embeddings.into_iter().next(),
+            Ok(embedder) => match embedder.embed_query(&body.question).await {
+                Ok(vector) => (!vector.is_empty()).then_some(vector),
                 Err(_) => None,
             },
             Err(error) => {
@@ -318,8 +318,8 @@ pub async fn weighted_search(
             .filter(|text| !text.is_empty() && *text != body.question)
         {
             let embedding = match kb_embedder_for(&state, kb_ids) {
-                Ok(embedder) => match embedder.embed(&[translation]).await {
-                    Ok(mut embeddings) => embeddings.pop(),
+                Ok(embedder) => match embedder.embed_query(translation).await {
+                    Ok(vector) => (!vector.is_empty()).then_some(vector),
                     Err(_) => None,
                 },
                 Err(_) => None,
@@ -517,8 +517,8 @@ pub async fn dify_retrieval(
 
     let embedding: Option<Vec<f32>> = if vector_weight > 0.0 {
         match kb_embedder_for(&state, std::slice::from_ref(&body.knowledge_id)) {
-            Ok(embedder) => match embedder.embed(&[&body.query]).await {
-                Ok(embeddings) => embeddings.into_iter().next(),
+            Ok(embedder) => match embedder.embed_query(&body.query).await {
+                Ok(vector) => (!vector.is_empty()).then_some(vector),
                 Err(_) => None,
             },
             Err(error) => {

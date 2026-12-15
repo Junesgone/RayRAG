@@ -2596,8 +2596,8 @@ pub async fn wiki_rank_topic_candidates(
     }
     let embd = embd.unwrap();
     let query_text = wiki_topic_query_text(page_title, claims, source_chunks, existing_page);
-    let query_vector = match embd.embed(&[query_text.as_str()]).await {
-        Ok(vectors) if !vectors.is_empty() => vectors.into_iter().next().unwrap_or_default(),
+    let query_vector = match embd.embed_query(query_text.as_str()).await {
+        Ok(vector) if !vector.is_empty() => vector,
         _ => {
             return candidates
                 .into_iter()

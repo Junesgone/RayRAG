@@ -38,6 +38,15 @@ pub trait Embedder: Send + Sync {
     /// Generate embeddings for a batch of text chunks.
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 
+    /// Embed a single search query. Providers with distinct query/document
+    /// input types (Cohere `search_query`, Voyage `query`, Bedrock Cohere) use
+    /// this so retrieval matches upstream `encode_queries`; the default reuses
+    /// `embed`.
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+        let mut vectors = self.embed(&[text]).await?;
+        Ok(vectors.drain(..).next().unwrap_or_default())
+    }
+
     /// Embed a list of texts in provider-sized batches, preserving order.
     ///
     /// This is the same `_batched_encode` contract as RAGFlow: callers that hold

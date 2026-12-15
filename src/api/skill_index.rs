@@ -805,11 +805,10 @@ pub async fn search_skills(
         && config.vector_similarity_weight > 0.0
         && !config.embd_id.is_empty()
         && let Ok(embedder) = skill_embedder_for(&state, &auth.user_id, &config.embd_id)
-        && let Ok(mut embeddings) = embedder.embed(&[request.query.as_str()]).await
-        && embeddings.len() == 1
-        && !embeddings[0].is_empty()
+        && let Ok(vector) = embedder.embed_query(request.query.as_str()).await
+        && !vector.is_empty()
     {
-        query_vector = embeddings.pop();
+        query_vector = Some(vector);
     }
     let response =
         state

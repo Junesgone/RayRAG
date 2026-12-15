@@ -2057,18 +2057,13 @@ pub(crate) async fn generate_chat_answer(
         Vec::new()
     } else {
         let embedder = kb_embedder_for(state, kb_ids)?;
-        match embedder.embed(&[question]).await {
-            Ok(embeddings) => embeddings
-                .into_iter()
-                .next()
-                .map(|query_vector| {
-                    state
-                        .engine
-                        .read()
-                        .unwrap()
-                        .search_kbs(&query_vector, 5, kb_ids)
-                })
-                .unwrap_or_default(),
+        match embedder.embed_query(question).await {
+            Ok(query_vector) if !query_vector.is_empty() => state
+                .engine
+                .read()
+                .unwrap()
+                .search_kbs(&query_vector, 5, kb_ids),
+            Ok(_) => Vec::new(),
             Err(error) => {
                 // Answering with zero retrieved context is a wrong answer presented as a
                 // normal one: the model speaks confidently about documents it never saw.
@@ -3982,10 +3977,8 @@ pub async fn search_memory_messages(
         Ok(embedder) => embedder,
         Err(error) => return memory_bad_request(error),
     };
-    let query_vector = match embedder.embed(&[question]).await {
-        Ok(mut embeddings) if embeddings.len() == 1 && !embeddings[0].is_empty() => {
-            embeddings.remove(0)
-        }
+    let query_vector = match embedder.embed_query(question).await {
+        Ok(vector) if !vector.is_empty() => vector,
         Ok(_) => {
             return memory_bad_request(anyhow::anyhow!(
                 "Embedding model returned an invalid vector"
@@ -6938,21 +6931,18 @@ impl crate::agent::WorkflowRetriever for AgentWorkflowRetriever<'_> {
         )
         .await?;
         let vector_weight = (1.0 - request.keywords_similarity_weight).clamp(0.0, 1.0);
-        let embedding = if vector_weight > 0.0 {
-            Some(
-                kb_embedder_for(self.state, &request.kb_ids)?
-                    .embed(&[request.query.as_str()])
+        let embedding =
+            if vector_weight > 0.0 {
+                let vector = kb_embedder_for(self.state, &request.kb_ids)?
+                    .embed_query(request.query.as_str())
                     .await
-                    .context("Embedding the Retrieval query failed")?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Embedding provider returned no query vector")
-                    })?,
-            )
-        } else {
-            None
-        };
+                    .context("Embedding the Retrieval query failed")?;
+                Some((!vector.is_empty()).then_some(vector).ok_or_else(|| {
+                    anyhow::anyhow!("Embedding provider returned no query vector")
+                })?)
+            } else {
+                None
+            };
         let mut candidates =
             self.state
                 .engine

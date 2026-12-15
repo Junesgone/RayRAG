@@ -4429,8 +4429,8 @@ async fn query_graphrag(
             || !entity_embeddings.is_empty()
             || !relation_embeddings.is_empty();
         let query_embedding = match (state.embedder.as_ref(), has_any_embeddings) {
-            (Some(embedder), false) => match embedder.embed(&[question]).await {
-                Ok(mut vectors) if !vectors.is_empty() => vectors.pop(),
+            (Some(embedder), false) => match embedder.embed_query(question).await {
+                Ok(vector) if !vector.is_empty() => Some(vector),
                 Ok(_) => None,
                 Err(error) => {
                     tracing::warn!(%error, dataset_id, "GraphRAG query embedding failed");
@@ -5829,8 +5829,8 @@ async fn retrieval(
             Ok(embedder) => embedder,
             Err(error) => return api_error(StatusCode::BAD_REQUEST, &error.to_string()),
         };
-        match emb.embed(&[q]).await {
-            Ok(embeddings) => embeddings.into_iter().next(),
+        match emb.embed_query(q).await {
+            Ok(vector) => (!vector.is_empty()).then_some(vector),
             Err(_) => None,
         }
     } else {
