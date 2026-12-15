@@ -542,26 +542,134 @@ fn percent_encode_path_segment(value: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-enum BedrockAuth {
+pub(crate) enum BedrockAuth {
     SigV4(crate::aws_sigv4::AwsCredentials),
     Bearer(String),
 }
 
-fn bedrock_converse_url(config: &LlmConfig, region: &str, stream: bool) -> String {
+/// Resolve the AWS region and credentials/auth method from a Bedrock JSON key.
+pub(crate) async fn resolve_bedrock_chat_auth(api_key: &str) -> Result<(String, BedrockAuth)> {
+    let key = match bedrock_chat_key(api_key) {
+        Some(key) => key?,
+        None => anyhow::bail!(
+            "Bedrock auth_mode must be provided in the key (expected a JSON object with auth_mode and bedrock_region)"
+        ),
+    };
+    let region = key.region.clone();
+    let auth = match key.mode.as_str() {
+        "access_key_secret" => BedrockAuth::SigV4(crate::aws_sigv4::AwsCredentials {
+            region: region.clone(),
+            access_key: key.access_key.clone().unwrap_or_default(),
+            secret_key: key.secret_key.clone().unwrap_or_default(),
+            session_token: None,
+        }),
+        "assume_role" => {
+            BedrockAuth::SigV4(crate::aws_sigv4::env_credentials(&region, "assume_role")?)
+        }
+        "iam_role" => {
+            let role_arn = key.role_arn.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key")
+            })?;
+            BedrockAuth::SigV4(crate::aws_sigv4::assume_role(&region, role_arn).await?)
+        }
+        "bedrock_api_key" => BedrockAuth::Bearer(key.bearer_token.clone().unwrap_or_default()),
+        other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
+    };
+    Ok((region, auth))
+}
+
+/// Build a Converse endpoint URL. base_override (custom endpoint or test
+/// server) wins over the regional https://bedrock-runtime.{region}.amazonaws.com.
+pub(crate) fn bedrock_converse_url_for(
+    model: &str,
+    base_override: Option<&str>,
+    region: &str,
+    stream: bool,
+) -> String {
     let action = if stream {
         "converse-stream"
     } else {
         "converse"
     };
-    let model = percent_encode_path_segment(&config.model);
-    let base = config
-        .bedrock_endpoint
-        .as_deref()
+    let model = percent_encode_path_segment(model);
+    let base = base_override
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("https://bedrock-runtime.{region}.amazonaws.com"));
     format!("{}/model/{model}/{action}", base.trim_end_matches('/'))
+}
+
+fn bedrock_converse_url(config: &LlmConfig, region: &str, stream: bool) -> String {
+    bedrock_converse_url_for(
+        &config.model,
+        config.bedrock_endpoint.as_deref(),
+        region,
+        stream,
+    )
+}
+
+/// Send one JSON request to a Bedrock Converse endpoint with SigV4 or a
+/// Bedrock API key (Authorization: Bearer ...).
+pub(crate) async fn send_bedrock_request(
+    client: &reqwest::Client,
+    url: &str,
+    region: &str,
+    auth: &BedrockAuth,
+    payload: &[u8],
+) -> Result<reqwest::Response> {
+    let mut request = client.post(url);
+    match auth {
+        BedrockAuth::Bearer(token) => {
+            request = request
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json");
+        }
+        BedrockAuth::SigV4(credentials) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default();
+            let headers = crate::aws_sigv4::sigv4_headers(
+                "POST",
+                url,
+                region,
+                "bedrock-runtime",
+                credentials,
+                payload,
+                now,
+                "application/json",
+            )?;
+            for (name, value) in &headers {
+                request = request.header(name, value);
+            }
+        }
+    }
+    request
+        .body(payload.to_vec())
+        .send()
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Bedrock API request failed: {}. {BEDROCK_GUIDANCE}",
+                error.without_url()
+            )
+        })
+}
+
+/// Format an AWS Bedrock HTTP error body (message JSON or plain text).
+pub(crate) fn bedrock_http_error(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
+    let message = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("Message").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.chars().take(200).collect());
+    anyhow::anyhow!("Bedrock API error ({status}): {message}. {BEDROCK_GUIDANCE}")
 }
 
 fn bedrock_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
@@ -773,7 +881,7 @@ fn bedrock_stop_reason_is_filtered(json: &serde_json::Value) -> bool {
     )
 }
 
-fn parse_bedrock_converse(json: &serde_json::Value) -> Result<ChatCompletion> {
+pub(crate) fn parse_bedrock_converse(json: &serde_json::Value) -> Result<ChatCompletion> {
     let mut content = String::new();
     if let Some(blocks) = json
         .pointer("/output/message/content")
@@ -1650,91 +1758,19 @@ impl LlmClient {
         }
     }
 
-    async fn bedrock_chat_auth(&self) -> Result<(String, BedrockAuth)> {
-        let key = match bedrock_chat_key(&self.config.api_key) {
-            Some(key) => key?,
-            None => anyhow::bail!(
-                "Bedrock auth_mode must be provided in the key (expected a JSON object with auth_mode and bedrock_region)"
-            ),
-        };
-        let region = key.region.clone();
-        let auth = match key.mode.as_str() {
-            "access_key_secret" => BedrockAuth::SigV4(crate::aws_sigv4::AwsCredentials {
-                region: region.clone(),
-                access_key: key.access_key.clone().unwrap_or_default(),
-                secret_key: key.secret_key.clone().unwrap_or_default(),
-                session_token: None,
-            }),
-            "assume_role" => {
-                BedrockAuth::SigV4(crate::aws_sigv4::env_credentials(&region, "assume_role")?)
-            }
-            "iam_role" => {
-                let role_arn = key.role_arn.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("Bedrock aws_role_arn must be provided in the key")
-                })?;
-                BedrockAuth::SigV4(crate::aws_sigv4::assume_role(&region, role_arn).await?)
-            }
-            "bedrock_api_key" => BedrockAuth::Bearer(key.bearer_token.clone().unwrap_or_default()),
-            other => anyhow::bail!("Unsupported Bedrock auth_mode: {other}"),
-        };
-        Ok((region, auth))
-    }
-
     async fn bedrock_post(
         &self,
         body: &serde_json::Value,
         stream: bool,
     ) -> Result<reqwest::Response> {
-        let (region, auth) = self.bedrock_chat_auth().await?;
+        let (region, auth) = resolve_bedrock_chat_auth(&self.config.api_key).await?;
         let url = bedrock_converse_url(&self.config, &region, stream);
         let payload = serde_json::to_vec(body)?;
-        let mut request = self.client.post(&url);
-        match auth {
-            BedrockAuth::Bearer(token) => {
-                request = request
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("Content-Type", "application/json");
-            }
-            BedrockAuth::SigV4(credentials) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or_default();
-                let headers = crate::aws_sigv4::sigv4_headers(
-                    "POST",
-                    &url,
-                    &region,
-                    "bedrock-runtime",
-                    &credentials,
-                    &payload,
-                    now,
-                    "application/json",
-                )?;
-                for (name, value) in &headers {
-                    request = request.header(name, value);
-                }
-            }
-        }
-        request.body(payload).send().await.map_err(|error| {
-            anyhow::anyhow!(
-                "Bedrock API request failed: {}. {BEDROCK_GUIDANCE}",
-                error.without_url()
-            )
-        })
+        send_bedrock_request(&self.client, &url, &region, &auth, &payload).await
     }
 
     fn bedrock_error(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
-        let message = serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| value.get("Message").and_then(serde_json::Value::as_str))
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| raw.chars().take(200).collect());
-        anyhow::anyhow!("Bedrock API error ({status}): {message}. {BEDROCK_GUIDANCE}")
+        bedrock_http_error(status, raw)
     }
 
     async fn bedrock_chat_completion(

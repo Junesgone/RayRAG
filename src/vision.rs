@@ -1,4 +1,5 @@
-//! Vision (image-to-text) model client — OpenAI-compatible VLM endpoints.
+//! Vision (image-to-text) model client — OpenAI-compatible VLM endpoints plus
+//! native Anthropic Messages, OpenAI Responses and AWS Bedrock Converse shapes.
 //!
 //! Mirrors RAGFlow's `rag/llm/cv_model.py` (GptV4 and its subclasses):
 //! every vision provider is an OpenAI-compatible chat completion with an
@@ -115,6 +116,9 @@ impl VisionClient {
 
     async fn describe_inner(&self, image: &str, prompt: Option<&str>) -> Result<VisionDescription> {
         let system_prompt = prompt.unwrap_or(VISION_LLM_DESCRIBE_PROMPT);
+        if crate::llm::is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
+            return self.post_bedrock(&[image.to_string()], system_prompt).await;
+        }
         if crate::llm::is_responses_endpoint(&self.config.api_base) {
             let content = Self::responses_content(&[image.to_string()], system_prompt);
             return self.post_responses(content).await;
@@ -138,6 +142,9 @@ impl VisionClient {
     ) -> Result<VisionDescription> {
         if images.is_empty() {
             anyhow::bail!("Vision request needs at least one image");
+        }
+        if crate::llm::is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
+            return self.post_bedrock(images, prompt).await;
         }
         if crate::llm::is_responses_endpoint(&self.config.api_base) {
             let content = Self::responses_content(images, prompt);
@@ -364,6 +371,102 @@ impl VisionClient {
             status,
             crate::llm::parse_responses_chat_completion(&json)?,
         )
+    }
+
+    /// Convert one image input into a Bedrock Converse image content block.
+    /// Data URLs keep their MIME type; a bare base64 string is treated as PNG.
+    fn bedrock_image_block(image: &str) -> Result<Value> {
+        let trimmed = image.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Bedrock vision image is empty");
+        }
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let Some((meta, data)) = rest.split_once(',') else {
+                anyhow::bail!("Bedrock vision image data URL is missing its comma separator");
+            };
+            let mime = meta
+                .split(';')
+                .next()
+                .unwrap_or("image/png")
+                .trim()
+                .to_ascii_lowercase();
+            let format = match mime.as_str() {
+                "image/jpeg" | "image/jpg" => "jpeg",
+                "image/png" => "png",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                other => anyhow::bail!(
+                    "Bedrock vision does not support image type '{other}' (use PNG, JPEG, GIF or WebP)"
+                ),
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                anyhow::bail!("Bedrock vision image data URL has no base64 payload");
+            }
+            return Ok(json!({
+                "image": {"format": format, "source": {"bytes": data}}
+            }));
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            anyhow::bail!(
+                "Bedrock vision requires an inline base64/data-URL image; remote image URLs are not supported. Fetch the image first or use an OpenAI-compatible vision endpoint."
+            );
+        }
+        Ok(json!({
+            "image": {"format": "png", "source": {"bytes": trimmed}}
+        }))
+    }
+
+    fn bedrock_vision_body(images: &[String], prompt: &str) -> Result<Value> {
+        let mut content = vec![json!({"text": prompt})];
+        for image in images {
+            content.push(Self::bedrock_image_block(image)?);
+        }
+        Ok(json!({
+            "messages": [{"role": "user", "content": content}],
+            "inferenceConfig": {"maxTokens": 2048},
+        }))
+    }
+
+    /// Bedrock Converse vision call: inline base64 image blocks, signed with
+    /// SigV4 (or a Bedrock API key) exactly like the text client.
+    async fn post_bedrock(&self, images: &[String], prompt: &str) -> Result<VisionDescription> {
+        let (region, auth) = crate::llm::resolve_bedrock_chat_auth(&self.config.api_key).await?;
+        let base = self.config.api_base.trim();
+        let lower = base.to_ascii_lowercase();
+        // A configured custom gateway is honored; the provider preset
+        // (bedrock-runtime.*.amazonaws.com) is rebuilt from the key region.
+        let custom_base = if base.is_empty()
+            || lower.contains("bedrock-runtime")
+            || lower.contains("amazonaws.com")
+        {
+            None
+        } else {
+            Some(base)
+        };
+        let url =
+            crate::llm::bedrock_converse_url_for(&self.config.model, custom_base, &region, false);
+        let body = Self::bedrock_vision_body(images, prompt)?;
+        let payload = serde_json::to_vec(&body)?;
+        let response =
+            crate::llm::send_bedrock_request(&self.client, &url, &region, &auth, &payload).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(crate::llm::bedrock_http_error(status, &text));
+        }
+        let json: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Bedrock vision API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Bedrock vision response could not be read as JSON: {error}. Check the image-to-text model's API base URL and Bedrock Converse response format"
+            )
+        })?;
+        Self::vision_description_from_completion(status, crate::llm::parse_bedrock_converse(&json)?)
     }
 
     fn vision_description_from_completion(

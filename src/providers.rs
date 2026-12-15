@@ -929,9 +929,9 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: "AWS_ACCESS_KEY_ID",
         dialect: ProviderDialect::OpenAiCompatible,
         domestic: false,
-        kinds: &[ProviderKind::Chat],
+        kinds: &[ProviderKind::Chat, ProviderKind::ImageToText],
         models: &["anthropic.claude-sonnet-4-20250514"],
-        note: "AWS Bedrock 原生 Converse API（聊天/流式/工具，AWS SigV4 或 Bedrock API Key）",
+        note: "AWS Bedrock 原生 Converse API（聊天/流式/工具/视觉，AWS SigV4 或 Bedrock API Key）",
     },
     ProviderPreset {
         id: "Google Cloud",

@@ -2,6 +2,31 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.29] - 2026-12-15
+
+AWS Bedrock Converse vision (image-to-text).
+
+### Bedrock Converse vision
+
+- `src/vision.rs` now routes Bedrock bases or Bedrock JSON keys to the native
+  Converse API: inline image content blocks (`image.format` png/jpeg/gif/webp
+  with base64 `source.bytes`), the prompt as a text block,
+  `inferenceConfig.maxTokens` 2048, and `output.message.content[].text` parsing
+  with usage totals.
+- Data URLs keep their MIME type; a bare base64 string is treated as PNG. Remote
+  image URLs fail with a clear error (Bedrock Converse accepts inline bytes or
+  S3, not HTTP URLs) instead of sending an unsupported payload.
+- Shared Bedrock auth/signing/URL/error helpers
+  (`resolve_bedrock_chat_auth`, `bedrock_converse_url_for`,
+  `send_bedrock_request`, `bedrock_http_error`) are reused by vision, so all four
+  auth modes (`access_key_secret`, `iam_role`, `assume_role`, `bedrock_api_key`),
+  regional endpoints and custom gateway bases work the same way as text chat.
+- Bedrock provider preset now advertises ImageToText and the Bedrock provider
+  modal offers an Image2Text model type.
+- Added vision tests for image block validation, a mock-server Converse request
+  (SigV4 headers, multi-image data URLs, usage) and missing `auth_mode` errors.
+  Full library suite 2,675 passed.
+
 ## [0.130.28] - 2026-12-15
 
 AWS Bedrock native Converse chat.
