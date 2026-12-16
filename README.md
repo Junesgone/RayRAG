@@ -461,6 +461,15 @@ are a file-manager copy. Build your own package with \`./fpk/build-fpk.sh\` (det
 [\`fpk/README.md\`](fpk/README.md)); the default portable-PostgreSQL download uses the
 Aliyun Maven mirror, reachable in mainland China.
 
+**CPU compatibility:** the x86_64 package includes a `rayrag-json` fallback. CPUs
+without AVX2 (for example Intel Celeron N5105/N5095/N6005) automatically start RayRAG
+with the portable JSON vector index instead of loading the zvec prebuilt, which would
+raise SIGILL during startup. zvec remains the default on AVX2-capable machines; the
+JSON fallback is slower but keeps the app usable. The Docker image ships the same
+fallback: on an x86_64 host without AVX2 the entrypoint selects `rayrag-json` and sets
+`RAYRAG_VECTOR_BACKEND=json` automatically (set `RAYRAG_FORCE_JSON=1` to exercise the
+fallback on an AVX2 host).
+
 ---
 
 ## 8. What is inside

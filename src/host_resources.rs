@@ -193,20 +193,88 @@ pub fn parse_nvidia_smi_csv(content: &str) -> Vec<GpuInfo> {
     gpus
 }
 
+/// Optional hardware probes must never hold up server startup. On hosts where
+/// the GPU driver is busy (for example while an LLM owns the card),
+/// `nvidia-smi` can block in an uninterruptible state; wait at most this long
+/// (or `RAYRAG_CMD_TIMEOUT` when the operator configured something shorter).
+const GPU_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Run a short probe command with a hard timeout, collecting stdout.
+///
+/// The child's stdin is closed and stderr is discarded so a blocked driver
+/// cannot hold a terminal open. On timeout the child is killed and reaped on a
+/// detached thread (a killed process stuck in the driver may not exit at once,
+/// and the HTTP server must not wait for it).
+fn run_bounded_stdout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = pipe.read_to_end(&mut stdout);
+                }
+                return Some((status, stdout));
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    tracing::warn!(
+                        program,
+                        timeout_ms = timeout.as_millis(),
+                        "hardware probe command timed out; continuing without its result"
+                    );
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return None;
+            }
+        }
+    }
+}
+
 /// Detect NVIDIA GPUs via `nvidia-smi` (best effort: missing driver or binary
-/// yields an empty list).
+/// yields an empty list; a hung driver is bounded by the probe timeout).
 pub fn detect_gpus() -> Vec<GpuInfo> {
-    let output = std::process::Command::new("nvidia-smi")
-        .args([
+    let timeout = std::time::Duration::from_secs(
+        crate::common::cmd_timeout::seconds().min(GPU_PROBE_TIMEOUT_SECS),
+    );
+    let Some((status, stdout)) = run_bounded_stdout(
+        "nvidia-smi",
+        &[
             "--query-gpu=name,memory.total",
             "--format=csv,noheader,nounits",
-        ])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_nvidia_smi_csv(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
+        ],
+        timeout,
+    ) else {
+        return Vec::new();
+    };
+    if status.success() {
+        parse_nvidia_smi_csv(&String::from_utf8_lossy(&stdout))
+    } else {
+        Vec::new()
     }
 }
 

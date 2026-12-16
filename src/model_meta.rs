@@ -254,6 +254,84 @@ pub async fn discover_provider_models(
     Ok(merged.into_values().collect())
 }
 
+fn is_anthropic_provider(provider_id: &str, provider_name: &str, api_base: &str) -> bool {
+    provider_id.eq_ignore_ascii_case("Anthropic")
+        || provider_name.eq_ignore_ascii_case("Anthropic")
+        || crate::llm::is_anthropic_endpoint(api_base)
+}
+
+async fn verify_anthropic_capabilities(
+    api_base: &str,
+    api_key: Option<&str>,
+    models: &[(String, Vec<ModelCapability>)],
+) -> Result<()> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let key = api_key.unwrap_or_default().trim();
+    let url = crate::llm::anthropic_endpoint(api_base);
+    let mut errors = Vec::new();
+    for (model_name, capabilities) in models {
+        let wants_chat = capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                ModelCapability::Chat | ModelCapability::ImageToText
+            )
+        });
+        if !wants_chat {
+            continue;
+        }
+        let mut request = client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": model_name,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}]
+            }));
+        if !key.is_empty() {
+            request = request.header("x-api-key", key);
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    let text = response.text().await.unwrap_or_default();
+                    let message = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| text.chars().take(200).collect());
+                    errors.push(format!(
+                        "Fail to access model({model_name}): Anthropic Messages probe returned HTTP {status}: {message}"
+                    ));
+                } else {
+                    let parsed: std::result::Result<Value, reqwest::Error> = response.json().await;
+                    if let Err(error) = parsed {
+                        errors.push(format!(
+                            "Fail to access model({model_name}): Anthropic probe returned invalid JSON: {error}"
+                        ));
+                    }
+                }
+            }
+            Err(error) => errors.push(format!(
+                "Fail to access model({model_name}): {}",
+                error.without_url()
+            )),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("\n"))
+    }
+}
+
 fn is_bedrock_provider(provider_id: &str, provider_name: &str) -> bool {
     provider_id.eq_ignore_ascii_case("Bedrock") || provider_name.eq_ignore_ascii_case("Bedrock")
 }
@@ -376,6 +454,41 @@ pub async fn verify_provider_connection(
         let _ = crate::llm::resolve_bedrock_chat_auth(api_key.unwrap_or_default()).await?;
         return Ok(());
     }
+    if is_anthropic_provider(provider_id, provider_name, api_base) {
+        let base = normalize_inference_base(provider_id, provider_name, api_base);
+        let base = base.trim_end_matches('/');
+        let root = base
+            .strip_suffix("/v1/messages")
+            .or_else(|| base.strip_suffix("/messages"))
+            .unwrap_or(base);
+        let url = if root.ends_with("/v1") {
+            format!("{root}/models")
+        } else {
+            format!("{root}/v1/models")
+        };
+        let timeout = std::env::var("LLM_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 120);
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5.min(timeout)))
+            .timeout(Duration::from_secs(timeout))
+            .build()?;
+        let mut request = client.get(url).header("anthropic-version", "2023-06-01");
+        if let Some(key) = normalize_provider_api_key(provider_id, provider_name, api_key)
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        {
+            request = request.header("x-api-key", key);
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Provider verification returned HTTP {}", response.status());
+        }
+        let _: Value = response.json().await?;
+        return Ok(());
+    }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let base = normalize_inference_base(provider_id, provider_name, api_base);
     let url = if dialect == ProviderDialect::Replicate {
@@ -425,6 +538,9 @@ pub async fn verify_provider_capabilities(
     }
     if is_bedrock_provider(provider_id, provider_name) {
         return verify_bedrock_capabilities(api_base, api_key, models).await;
+    }
+    if is_anthropic_provider(provider_id, provider_name, api_base) {
+        return verify_anthropic_capabilities(api_base, api_key, models).await;
     }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let chat_ok = matches!(

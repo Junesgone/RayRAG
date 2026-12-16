@@ -2,6 +2,59 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.36] - 2026-12-16
+
+Anthropic provider verification and the non-AVX CPU fallback for FPK and Docker.
+
+### Anthropic verification
+
+- The Anthropic provider's Verify action now uses the native Messages API:
+  `verify_provider_connection` probes `GET {base}/v1/models` with `x-api-key` and
+  `anthropic-version: 2023-06-01`, and `verify_provider_capabilities` sends one
+  minimal Messages request (`max_tokens: 1`, user "Hi") per chat/vision model
+  instead of calling an OpenAI-compatible `/chat/completions` path that Anthropic
+  does not serve.
+- Per-model failures surface the Anthropic error detail as
+  `Fail to access model(name): Anthropic Messages probe returned HTTP ...`;
+  non-chat capabilities are skipped. The provider note records the verification
+  endpoints. Added a mock-server test covering the models probe, Messages probe
+  headers/body, a 401 model error and the provider note. Full library suite
+  2,688 passed.
+
+### Non-AVX CPU fallback (FPK and Docker)
+
+- The x86_64 FPK now bundles a no-zvec `rayrag-json` binary next to the normal
+  `rayrag`. At startup the FPK script checks `/proc/cpuinfo` for `avx2` and
+  automatically runs `rayrag-json` with `RAYRAG_VECTOR_BACKEND=json` on CPUs
+  without AVX2 (Intel Celeron N5105/N5095/N6005 and other Tremont-class NAS
+  devices), where loading the published zvec prebuilt would raise SIGILL before
+  any log line is written. zvec remains the default on AVX2-capable machines;
+  set `RAYRAG_FPK_FORCE_JSON=1` to exercise the fallback on an AVX2 host.
+- `rayrag-fpk.log` now records the vector backend at start/ready, and startup
+  failures include the child exit status and signal hint (for example
+  `status 132 (SIGILL 132: unsupported CPU instruction ...)`) instead of only
+  "exited during startup". Stop/orphan cleanup recognizes both binaries so a
+  fallback process cannot keep the service port.
+- `fpk/build-fpk.sh` builds and packages `rayrag-json` on x86_64 by default
+  (`RAYRAG_FPK_BUILD_JSON=0` skips it); the Docker image builds the same
+  fallback and its entrypoint selects it on non-AVX2 x86_64 hosts (or with
+  `RAYRAG_FORCE_JSON=1`). README, README.zh-CN and fpk/README document the CPU
+  requirement and degraded JSON-index mode. The published zvec prebuilt still
+  requires AVX2; a baseline zvec build remains tracked upstream.
+
+### Bounded GPU probe at startup
+
+- `host_resources::detect_gpus()` no longer runs `nvidia-smi` without a limit.
+  The probe is capped at `min(RAYRAG_CMD_TIMEOUT, 5 seconds)`, kills the child
+  and reaps it on a detached thread when the driver does not answer, and logs a
+  warning before continuing without GPU information. This prevents the server
+  from binding the port early and then hanging before HTTP startup when the GPU
+  driver is busy (for example while a local LLM owns the card).
+- Added tests for successful probe output, bounded timeout and non-blocking
+  `detect_gpus()`; removed a duplicate `#[test]` attribute on the existing
+  `nvidia_smi_csv_parses_names_and_memory` test. Full library suite 2,690
+  passed.
+
 ## [0.130.35] - 2026-12-16
 
 Bedrock provider capability verification.

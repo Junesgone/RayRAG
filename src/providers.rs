@@ -587,7 +587,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::ImageToText],
         models: &["claude-sonnet-4", "claude-3-5-haiku"],
-        note: "Anthropic Claude; 原生 Messages API 文本聊天（流式/非流式）",
+        note: "Anthropic Claude; 原生 Messages API 文本聊天（流式/非流式/工具/视觉；验证走 Messages 与 Models API）",
     },
     ProviderPreset {
         id: "Gemini",

@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.35
+version               = 0.130.36
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.35: Bedrock 连接/能力验证改走原生 Converse 与 invoke_model 探测（逐模型错误明细、配置校验失败即报）；含 v0.130.34 的上传选择器与搜索校验修复。
+changelog             = v0.130.36: Anthropic 原生验证探测；无 AVX2 的 x86_64 NAS 自动切换 rayrag-json（JSON 向量索引）启动并记录退出状态/SIGILL；Docker 同步后备；含 v0.130.35 的 Bedrock 验证探测。

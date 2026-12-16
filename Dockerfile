@@ -84,7 +84,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     fi; \
     ZVEC_LIB_DIR=/opt/zvec/lib LIBRARY_PATH=/opt/zvec/lib ZVEC_STRICT_LIB=1 \
       cargo build --release --features "${RAYRAG_FEATURES}"; \
-    install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-built
+    install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-built; \
+    if echo ",${RAYRAG_FEATURES}," | grep -q ',zvec-backend,'; then \
+      echo "== building JSON-index fallback binary (no zvec)"; \
+      cargo build --release --no-default-features --features postgres-backend; \
+    fi; \
+    install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-json-built
 
 FROM ${RUNTIME_IMAGE}
 
@@ -102,6 +107,7 @@ ENV RAYRAG_CHROMIUM_BIN=/usr/bin/chromium
 
 WORKDIR /app
 COPY --from=builder /usr/local/bin/rayrag-built /usr/local/bin/rayrag
+COPY --from=builder /usr/local/bin/rayrag-json-built /usr/local/bin/rayrag-json
 COPY --from=builder /opt/zvec/lib /opt/zvec/lib
 COPY web/static /opt/rayrag-static
 COPY docker-entrypoint.sh /usr/local/bin/rayrag-entrypoint
