@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.37] - 2026-12-16
+
+Chat-app conversation creation and agent save feedback.
+
+### Chat app detail and agent editor
+
+- The chat app detail page's **+ New conversation** button now creates a session
+  through `POST /api/v1/chats/{app_id}/sessions` with the localized
+  "New conversation" name and redirects to `/chat/{session_id}`. Previously it
+  posted `{question, app_id}` to `POST /api/v1/chats`, which creates a chat
+  assistant and answers `name is required` (code 102), so the user only saw an
+  alert and no conversation was created. Failures now use the page's visible
+  global error instead of a blocking alert.
+- The agent editor's **Save** action no longer blocks on `alert('Saved')`; it
+  updates the inline autosave status on success and reports invalid JSON or
+  save failures through the visible global error handler.
+- Added assertions in the chat app detail and agent detail page tests. Full
+  library suite 2,690 passed.
+
 ## [0.130.36] - 2026-12-16
 
 Anthropic provider verification and the non-AVX CPU fallback for FPK and Docker.
