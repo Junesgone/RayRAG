@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.41] - 2026-12-17
+
+Ollama and LocalAI provider verification.
+
+### Ollama and LocalAI verification
+
+- Capability verification for Ollama and LocalAI no longer returns success
+  silently. Chat/vision models are probed through `/v1/chat/completions`
+  (OpenAI-compatible route), and Ollama embeddings are probed through the native
+  `POST {origin}/api/embed` request (`model`, `input`, `truncate`, `options.use_mmap`,
+  `keep_alive`), validating a non-empty `embeddings[0]` vector. LocalAI
+  embeddings keep the `/v1/embeddings` probe.
+- `probe_ollama_embedding` honours an `OLLAMA_API_KEY` bearer when it is neither
+  empty nor the placeholder `x`; chat and embedding probe failures now surface
+  as `Fail to access model(Ollama/<model>): ...`.
+- Added `ollama_verification_probes_chat_and_native_embeddings` (paths, request
+  body, 401 chat failure and empty-vector embedding failure). Provider notes
+  updated. Full library suite 2,694 passed.
+
 ## [0.130.40] - 2026-12-17
 
 Provider rerank verification and Azure/Cohere embedding/verification fixes.

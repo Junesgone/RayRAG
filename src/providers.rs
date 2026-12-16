@@ -424,7 +424,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::ImageToText,
         ],
         models: &["qwen3:32b", "bge-m3"],
-        note: "Ollama 本地; 发现走 /api/tags + /api/show",
+        note: "Ollama 本地; 发现走 /api/tags + /api/show；验证 chat 走 /v1/chat/completions、embedding 走原生 /api/embed",
     },
     ProviderPreset {
         id: "Xinference",
@@ -457,7 +457,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::ImageToText,
         ],
         models: &["gpt-4"],
-        note: "LocalAI 本地 OpenAI 兼容",
+        note: "LocalAI 本地 OpenAI 兼容；验证走 /v1/chat/completions 与 /v1/embeddings",
     },
     ProviderPreset {
         id: "LM-Studio",

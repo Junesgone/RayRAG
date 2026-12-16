@@ -694,6 +694,8 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::Xinference
             | ProviderDialect::OpenRouter
             | ProviderDialect::VolcEngine
+            | ProviderDialect::Ollama
+            | ProviderDialect::LocalAi
     );
     let embed_ok = matches!(
         dialect,
@@ -703,6 +705,8 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::NewApi
             | ProviderDialect::Xinference
             | ProviderDialect::OpenRouter
+            | ProviderDialect::Ollama
+            | ProviderDialect::LocalAi
     );
     let rerank_ok = matches!(
         dialect,
@@ -741,7 +745,11 @@ pub async fn verify_provider_capabilities(
                 }
                 ModelCapability::Embedding if embed_ok => {
                     probed = true;
-                    probe_embedding_model(&client, &base, model_name, bearer).await
+                    if dialect == ProviderDialect::Ollama {
+                        probe_ollama_embedding(&client, &base, model_name, bearer).await
+                    } else {
+                        probe_embedding_model(&client, &base, model_name, bearer).await
+                    }
                 }
                 ModelCapability::Rerank if rerank_ok => {
                     probed = true;
@@ -801,6 +809,42 @@ async fn probe_cohere_embedding(
     let payload: Value = response.json().await?;
     let non_empty = payload
         .pointer("/embeddings/float")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_array)
+        .is_some_and(|embedding| !embedding.is_empty());
+    if !non_empty {
+        anyhow::bail!("embedding probe returned an empty vector");
+    }
+    Ok(())
+}
+
+async fn probe_ollama_embedding(
+    client: &Client,
+    api_base: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
+    let origin = base.strip_suffix("/v1").unwrap_or(base);
+    let url = format!("{origin}/api/embed");
+    let mut request = client.post(url).json(&serde_json::json!({
+        "model": model,
+        "input": ["Test if the api key is available"],
+        "truncate": true,
+        "options": {"use_mmap": true},
+        "keep_alive": -1,
+    }));
+    if let Some(key) = api_key.filter(|key| !key.is_empty() && *key != "x") {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        anyhow::bail!("embedding probe returned HTTP {}", response.status());
+    }
+    let payload: Value = response.json().await?;
+    let non_empty = payload
+        .get("embeddings")
         .and_then(Value::as_array)
         .and_then(|rows| rows.first())
         .and_then(Value::as_array)
