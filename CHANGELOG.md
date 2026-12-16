@@ -2,6 +2,28 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.51] - 2026-12-17
+
+Outlook / Microsoft 365 mail data source.
+
+### Outlook data source
+
+- **Outlook connector**: implemented `OutlookConnector` in
+  `src/data_source/outlook.rs` — Microsoft Graph client-credentials token,
+  mailbox user discovery (`/users`) or configured `user_ids`, mail folder
+  delta queries (`/users/{id}/mailFolders/{folder}/messages/delta`), message
+  mapping (From/To/Cc/Subject headers, plain/HTML body stripping, received
+  timestamp) and metadata (`user_id`, `folder`, `from`, `to`, `cc`,
+  `has_attachments`, `conversation_id`, `web_link`).
+- **Wiring**: form fields `credentials.tenant_id`, `credentials.client_id`,
+  `credentials.client_secret`, `folder` and `user_ids` stay available to the
+  connector and `batch_size` maps to `max_items`; connect, file preview and
+  sync use the Outlook connector.
+- **Tests**: added a mock Outlook test (client-credentials form, Graph Bearer,
+  configured user validation, delta messages, removed-message skip, HTML
+  stripping, headers and metadata) plus folder default/HTML test and config
+  mapping test. Full library suite 2,724 passed.
+
 ## [0.130.50] - 2026-12-17
 
 SharePoint Online document libraries data source.

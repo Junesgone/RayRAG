@@ -26,6 +26,8 @@ pub enum DocumentSource {
     OneDrive,
     /// SharePoint Online document libraries (RAGFlow `sharepoint_connector.py`).
     SharePoint,
+    /// Outlook / Microsoft 365 mail (RAGFlow `outlook_connector.py`).
+    Outlook,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -71,6 +73,7 @@ impl DocumentSource {
             DocumentSource::Asana => "asana",
             DocumentSource::OneDrive => "onedrive",
             DocumentSource::SharePoint => "sharepoint",
+            DocumentSource::Outlook => "outlook",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -99,6 +102,7 @@ impl DocumentSource {
             "asana" => Some(DocumentSource::Asana),
             "onedrive" => Some(DocumentSource::OneDrive),
             "sharepoint" => Some(DocumentSource::SharePoint),
+            "outlook" => Some(DocumentSource::Outlook),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -199,6 +203,9 @@ pub use onedrive::OneDriveConnector;
 
 pub mod sharepoint;
 pub use sharepoint::SharePointConnector;
+
+pub mod outlook;
+pub use outlook::OutlookConnector;
 
 pub mod blob;
 pub mod form_fields;
