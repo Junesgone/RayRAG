@@ -745,7 +745,15 @@ pub async fn verify_provider_capabilities(
                 }
                 ModelCapability::Rerank if rerank_ok => {
                     probed = true;
-                    probe_rerank_model(&client, &base, model_name, bearer).await
+                    probe_rerank_model(
+                        &client,
+                        provider_id,
+                        provider_name,
+                        &base,
+                        model_name,
+                        bearer,
+                    )
+                    .await
                 }
                 ModelCapability::Embedding | ModelCapability::Rerank => Ok(()),
                 ModelCapability::Ocr
@@ -877,18 +885,78 @@ async fn probe_embedding_model(
     Ok(())
 }
 
+fn rerank_probe_origin(api_base: &str, default_host: &str) -> String {
+    match api_base.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}")
+        }
+        None => default_host.to_string(),
+    }
+}
+
 async fn probe_rerank_model(
     client: &Client,
+    provider_id: &str,
+    provider_name: &str,
     api_base: &str,
     model: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
-    let url = openai_v1_base(parse_http_base(api_base)?).join("rerank")?;
-    let mut request = client.post(url).json(&serde_json::json!({
-        "model": model,
-        "query": "What's the weather?",
-        "documents": ["Is it sunny today?"],
-    }));
+    let provider = format!("{provider_id} {provider_name}").to_ascii_lowercase();
+    let base_lower = api_base.to_ascii_lowercase();
+    let cohere = provider.contains("cohere") || base_lower.contains("cohere.com");
+    let dashscope = provider.contains("tongyi")
+        || provider.contains("qianwen")
+        || provider.contains("dashscope")
+        || base_lower.contains("dashscope")
+        || base_lower.contains("/services/rerank/");
+    let (url, body) = if cohere {
+        (
+            format!(
+                "{}/v1/rerank",
+                rerank_probe_origin(api_base, "https://api.cohere.com")
+            ),
+            serde_json::json!({
+                "model": model,
+                "query": "What's the weather?",
+                "documents": ["Is it sunny today?"],
+                "top_n": 1,
+            }),
+        )
+    } else if dashscope {
+        let url = if base_lower.contains("/services/rerank/") {
+            api_base.trim_end_matches('/').to_string()
+        } else {
+            format!(
+                "{}/api/v1/services/rerank/text-rerank/text-rerank",
+                rerank_probe_origin(api_base, "https://dashscope.aliyuncs.com")
+            )
+        };
+        (
+            url,
+            serde_json::json!({
+                "model": model,
+                "input": {
+                    "query": "What's the weather?",
+                    "documents": ["Is it sunny today?"],
+                },
+                "parameters": {"top_n": 1, "return_documents": false},
+            }),
+        )
+    } else {
+        (
+            openai_v1_base(parse_http_base(api_base)?)
+                .join("rerank")?
+                .to_string(),
+            serde_json::json!({
+                "model": model,
+                "query": "What's the weather?",
+                "documents": ["Is it sunny today?"],
+            }),
+        )
+    };
+    let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     }
@@ -897,10 +965,12 @@ async fn probe_rerank_model(
         anyhow::bail!("rerank probe returned HTTP {}", response.status());
     }
     let payload: Value = response.json().await?;
-    let non_empty = payload
-        .get("results")
-        .and_then(Value::as_array)
-        .is_some_and(|results| !results.is_empty());
+    let results = if dashscope {
+        payload.pointer("/output/results").and_then(Value::as_array)
+    } else {
+        payload.get("results").and_then(Value::as_array)
+    };
+    let non_empty = results.is_some_and(|results| !results.is_empty());
     if !non_empty {
         anyhow::bail!("rerank probe returned no results");
     }

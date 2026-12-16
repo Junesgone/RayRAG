@@ -2,6 +2,33 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.40] - 2026-12-17
+
+Provider rerank verification and Azure/Cohere embedding/verification fixes.
+
+### Rerank, Azure and Cohere verification
+
+- **Azure-OpenAI**: capability verification resolves deployment URLs through the
+  shared `azure_openai` helpers (`/openai/deployments/{deployment}/chat/completions`
+  and `/embeddings`), sends the `api-key` header and the `api-version` from the
+  JSON/plain key (default `2024-02-01`), and surfaces Azure error messages per
+  model; connection-only verification asks for a selected deployment model.
+- **Cohere embeddings**: embedding capability verification uses the native
+  `/v2/embed` request (`model`, `texts`, `input_type: search_document`,
+  `embedding_types: ["float"]`, `truncate: END`) and validates the
+  `embeddings.float[0]` vector; chat still probes
+  `/compatibility/v1/chat/completions`.
+- **Cohere rerank**: rerank capability verification now calls
+  `{origin}/v1/rerank` with the model/query/documents/`top_n` body and checks a
+  non-empty `results` array instead of probing `/compatibility/v1/rerank`.
+- **Tongyi-Qianwen / DashScope rerank**: rerank capability verification calls the
+  native TextReRank endpoint (`/api/v1/services/rerank/text-rerank/text-rerank`
+  with `input.query`/`input.documents` and `parameters.top_n`) and checks
+  `output.results`, matching the runtime reranker path.
+- Added mock-server tests for Azure deployment probes, Cohere native embedding
+  probes and Cohere/DashScope rerank probes (headers, bodies, error and empty
+  result paths). Provider preset notes updated. Full library suite 2,693 passed.
+
 ## [0.130.39] - 2026-12-16
 
 Azure OpenAI and Cohere provider verification.

@@ -232,7 +232,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "gte-rerank-v2",
             "qwen3-rerank",
         ],
-        note: "阿里云百炼/通义千问: DashScope compatible-mode OpenAI 兼容（rerank 走原生 TextReRank 接口）",
+        note: "阿里云百炼/通义千问: DashScope compatible-mode OpenAI 兼容（rerank 走原生 TextReRank 接口；验证 rerank 走原生接口）",
     },
     ProviderPreset {
         id: "VolcEngine",
@@ -669,7 +669,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "rerank-multilingual-v3.0",
             "embed-english-v3.0",
         ],
-        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank；验证 embedding 走原生 /v2/embed",
+        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank；验证 embedding 走原生 /v2/embed、rerank 走 /v1/rerank",
     },
     ProviderPreset {
         id: "Jina",
