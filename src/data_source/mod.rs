@@ -1,6 +1,6 @@
 //! External data source connectors — mirrors RAGFlow `common/data_source/`.
 //!
-//! MVP: GitLab connector (token auth). Blob/Box/etc. are follow-ups.
+//! Includes GitLab and GitHub connectors (token auth) plus the connector registry.
 //! The connector fetches external content and converts it into connector
 //! documents that can be synced into a knowledge base.
 
@@ -10,6 +10,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentSource {
     GitLab,
+    /// GitHub repositories, issues and pull requests (RAGFlow `github` connector).
+    GitHub,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -47,6 +49,7 @@ impl DocumentSource {
     pub fn as_str(&self) -> &'static str {
         match self {
             DocumentSource::GitLab => "gitlab",
+            DocumentSource::GitHub => "github",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -67,6 +70,7 @@ impl DocumentSource {
     pub fn from_str(value: &str) -> Option<Self> {
         match value {
             "gitlab" => Some(DocumentSource::GitLab),
+            "github" => Some(DocumentSource::GitHub),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -143,6 +147,9 @@ pub struct SourceOptions {
 
 pub mod gitlab;
 pub use gitlab::GitLabConnector;
+
+pub mod github;
+pub use github::GitHubConnector;
 
 pub mod blob;
 pub mod form_fields;

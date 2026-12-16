@@ -2,6 +2,34 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.43] - 2026-12-17
+
+GitHub data source connector and GitLab connection/file listing.
+
+### GitHub data source and GitLab connection
+
+- **GitHub data source**: implemented `GitHubConnector` in
+  `src/data_source/github.rs` and wired it into data source creation, sync,
+  connect and file listing. It authenticates with a GitHub personal access
+  token, reads the repository default branch and recursive Git tree, downloads
+  blobs through the Git blobs API (base64/utf-8), and optionally converts pull
+  requests and issues (with comments) into Markdown documents with
+  `type`/`state`/`web_url` metadata.
+- **Config mapping**: the data source config form's `repository_owner`,
+  `repository_name`, `credentials.github_access_token` and
+  `include_pull_requests` now fold onto the flat source record as
+  `target=owner/repo`, token and PR/include flags.
+- **GitLab data source**: `connect` (validate project/default branch) and
+  `list files` (tree preview) now work for GitLab instead of failing because the
+  legacy connector was missing from the connector registry.
+- **Flat API creation**: creating GitLab or GitHub sources with flat fields
+  (`url`/`token`/`target`) no longer fails in `ConnectorRegistry::create`;
+  the required fields are validated directly and the legacy connectors handle
+  the rest.
+- **Tests**: added GitHub connector tests (API base/enterprise shape, target
+  validation, mock tree/blob/issues/comments fetch) and a GitHub config mapping
+  test. Full library suite 2,699 passed.
+
 ## [0.130.42] - 2026-12-17
 
 Gemini and VolcEngine capability verification fixes.

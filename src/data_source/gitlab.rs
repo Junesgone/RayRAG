@@ -193,6 +193,64 @@ impl GitLabConnector {
         Ok(value.as_array().cloned().unwrap_or_default())
     }
 
+    /// Validate the instance URL, project id and default branch.
+    pub async fn validate(&self, options: &SourceOptions) -> Result<()> {
+        let project_id = self.resolve_project_id(options).await?;
+        let _ = self.default_branch(options, project_id).await?;
+        Ok(())
+    }
+
+    /// List project files as remote entries for the preview API.
+    pub async fn list_files(
+        &self,
+        options: &SourceOptions,
+    ) -> Result<Vec<crate::connectors::RemoteFile>> {
+        let project_id = self.resolve_project_id(options).await?;
+        let branch = self.default_branch(options, project_id).await?;
+        let base = self.base(options)?;
+        let tree = self.list_tree(options, project_id, &branch).await?;
+        let mut files = Vec::new();
+        for item in tree {
+            if item.get("type").and_then(Value::as_str) != Some("blob") {
+                continue;
+            }
+            if files.len() >= options.max_items.max(1) {
+                break;
+            }
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if path.is_empty() {
+                continue;
+            }
+            let ext = std::path::Path::new(&path)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let mut metadata = HashMap::new();
+            metadata.insert("type".into(), "CodeFile".into());
+            metadata.insert("path".into(), path.clone());
+            let sha = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            files.push(crate::connectors::RemoteFile {
+                id: format!("{base}/{path}"),
+                name: path.clone(),
+                path,
+                extension: ext,
+                size_bytes: item.get("size").and_then(Value::as_u64).unwrap_or_default(),
+                updated_at: String::new(),
+                fingerprint: sha,
+                metadata,
+            });
+        }
+        Ok(files)
+    }
+
     /// Fetch all selectable content of a project as connector documents.
     pub async fn fetch(&self, options: &SourceOptions) -> Result<Vec<ConnectorDoc>> {
         let project_id = self.resolve_project_id(options).await?;

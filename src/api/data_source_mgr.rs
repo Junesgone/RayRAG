@@ -1,7 +1,7 @@
 //! Data source manager — configures and syncs external connectors
 //! (GitLab MVP). Mirrors RAGFlow's connector admin surface.
 
-use crate::data_source::{GitLabConnector, SourceOptions};
+use crate::data_source::{GitHubConnector, GitLabConnector, SourceOptions};
 use anyhow::Result;
 use axum::Json;
 use axum::extract::{Extension, State};
@@ -257,8 +257,16 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
     if let Some(url) = url {
         record.url = url;
     }
-    let owner = get("config.project_owner");
-    let project = get("config.project_name");
+    let owner = ["config.project_owner", "config.repository_owner"]
+        .iter()
+        .map(|key| get(key))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    let project = ["config.project_name", "config.repository_name"]
+        .iter()
+        .map(|key| get(key))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
     if !owner.is_empty() && !project.is_empty() {
         record.target = format!("{owner}/{project}");
     } else {
@@ -320,6 +328,7 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
     });
     let single = [
         "config.credentials.gitlab_access_token",
+        "config.credentials.github_access_token",
         "config.credentials.token",
         "config.credentials.access_token",
         "config.credentials.api_token",
@@ -339,7 +348,8 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
     if let Some(token) = token {
         record.token = token;
     }
-    record.include_merge_requests = get("config.include_mrs") == "true";
+    record.include_merge_requests =
+        get("config.include_mrs") == "true" || get("config.include_pull_requests") == "true";
     record.include_issues = get("config.include_issues") == "true";
     if let Ok(batch) = get("config.batch_size").parse::<usize>() {
         record.max_items = batch.max(1);
@@ -718,21 +728,25 @@ pub async fn create_data_source(
                 ),
             ));
         }
-        // Every kind is then built, so the kinds that validate in their constructor report their own reason.
-        crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
-            let message = error.to_string();
-            // Some advertised kinds have no connector in this build at all. Refusing here is deliberate: before
-            // this check the record was stored and only failed at sync time, with the same reason but after the
-            // user had been told the source was created. Say so plainly instead.
-            if message.contains("unsupported connector kind") {
-                data_source_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("{kind}: no connector is available for this source type, so it was not created"),
-                )
-            } else {
-                data_source_error(StatusCode::BAD_REQUEST, message)
-            }
-        })?;
+        // GitLab and GitHub use the legacy src/data_source connectors and are
+        // validated by the field checks above rather than ConnectorRegistry.
+        if !matches!(kind.as_str(), "gitlab" | "github") {
+            // Every kind is then built, so the kinds that validate in their constructor report their own reason.
+            crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
+                let message = error.to_string();
+                // Some advertised kinds have no connector in this build at all. Refusing here is deliberate: before
+                // this check the record was stored and only failed at sync time, with the same reason but after the
+                // user had been told the source was created. Say so plainly instead.
+                if message.contains("unsupported connector kind") {
+                    data_source_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{kind}: no connector is available for this source type, so it was not created"),
+                    )
+                } else {
+                    data_source_error(StatusCode::BAD_REQUEST, message)
+                }
+            })?;
+        }
     }
     store
         .insert(record.clone())
@@ -1336,14 +1350,14 @@ pub(crate) async fn perform_sync(
 
     let connector_result: std::result::Result<crate::connectors::SyncBatch, (StatusCode, String)> =
         match record.kind.as_str() {
-            // Legacy path: GitLab connector lives in src/data_source/.
-            "gitlab" => {
-                let docs = GitLabConnector::new()
-                    .fetch(&options)
-                    .await
-                    .map_err(|error| {
-                        (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}"))
-                    })?;
+            // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
+            "gitlab" | "github" => {
+                let docs = if record.kind == "gitlab" {
+                    GitLabConnector::new().fetch(&options).await
+                } else {
+                    GitHubConnector::new().fetch(&options).await
+                }
+                .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
                 Ok(crate::connectors::SyncBatch {
                     docs,
@@ -1642,9 +1656,24 @@ pub async fn connect_data_source(
         .get(&id)
         .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
     let options = record.to_options();
-    let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
-        .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
-    if let Err(error) = connector.load_credentials().await {
+    let validation: std::result::Result<(), anyhow::Error> = match record.kind.as_str() {
+        "gitlab" => {
+            crate::data_source::GitLabConnector::new()
+                .validate(&options)
+                .await
+        }
+        "github" => {
+            crate::data_source::GitHubConnector::new()
+                .validate(&options)
+                .await
+        }
+        _ => {
+            let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
+                .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+            connector.load_credentials().await
+        }
+    };
+    if let Err(error) = validation {
         let _ = store.append_sync_log(
             &id,
             &record,
@@ -1725,9 +1754,24 @@ pub async fn list_data_source_files(
         .get(&id)
         .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
     let options = record.to_options();
-    let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
-        .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
-    let files = connector.list_files().await.map_err(|error| {
+    let files = match record.kind.as_str() {
+        "gitlab" => {
+            crate::data_source::GitLabConnector::new()
+                .list_files(&options)
+                .await
+        }
+        "github" => {
+            crate::data_source::GitHubConnector::new()
+                .list_files(&options)
+                .await
+        }
+        _ => {
+            let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
+                .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+            connector.list_files().await
+        }
+    }
+    .map_err(|error| {
         data_source_error(StatusCode::BAD_GATEWAY, format!("list failed: {error:#}"))
     })?;
     let preview: Vec<serde_json::Value> = files
@@ -1780,6 +1824,8 @@ fn deferred_validation_fields(kind: &str) -> &'static [&'static str] {
         "s3" | "gcs" | "oracle" | "r2" => &["url", "token", "target"],
         "azure_blob" | "webdav" | "feishu" => &["url", "token"],
         "confluence" => &["url", "target", "token"],
+        "gitlab" => &["url", "token", "target"],
+        "github" => &["token", "target"],
         _ => &[],
     }
 }
