@@ -1,7 +1,9 @@
 //! Data source manager — configures and syncs external connectors
 //! (GitLab MVP). Mirrors RAGFlow's connector admin surface.
 
-use crate::data_source::{BitbucketConnector, GitHubConnector, GitLabConnector, SourceOptions};
+use crate::data_source::{
+    BitbucketConnector, DropboxConnector, GitHubConnector, GitLabConnector, SourceOptions,
+};
 use anyhow::Result;
 use axum::Json;
 use axum::extract::{Extension, State};
@@ -339,6 +341,7 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
         "config.credentials.api_token",
         "config.credentials.api_key",
         "config.credentials.notion_integration_token",
+        "config.credentials.dropbox_access_token",
         "config.credentials.secret_key",
         "config.token",
     ]
@@ -735,7 +738,7 @@ pub async fn create_data_source(
         }
         // GitLab and GitHub use the legacy src/data_source connectors and are
         // validated by the field checks above rather than ConnectorRegistry.
-        if !matches!(kind.as_str(), "gitlab" | "github" | "bitbucket") {
+        if !matches!(kind.as_str(), "gitlab" | "github" | "bitbucket" | "dropbox") {
             // Every kind is then built, so the kinds that validate in their constructor report their own reason.
             crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
                 let message = error.to_string();
@@ -1356,11 +1359,12 @@ pub(crate) async fn perform_sync(
     let connector_result: std::result::Result<crate::connectors::SyncBatch, (StatusCode, String)> =
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
-            "gitlab" | "github" | "bitbucket" => {
+            "gitlab" | "github" | "bitbucket" | "dropbox" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
-                    _ => BitbucketConnector::new().fetch(&options).await,
+                    "bitbucket" => BitbucketConnector::new().fetch(&options).await,
+                    _ => DropboxConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1677,6 +1681,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "dropbox" => {
+            crate::data_source::DropboxConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1780,6 +1789,11 @@ pub async fn list_data_source_files(
                 .list_files(&options)
                 .await
         }
+        "dropbox" => {
+            crate::data_source::DropboxConnector::new()
+                .list_files(&options)
+                .await
+        }
         _ => {
             let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1842,6 +1856,7 @@ fn deferred_validation_fields(kind: &str) -> &'static [&'static str] {
         "gitlab" => &["url", "token", "target"],
         "github" => &["token", "target"],
         "bitbucket" => &["token", "target"],
+        "dropbox" => &["token"],
         _ => &[],
     }
 }

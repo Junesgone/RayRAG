@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.45] - 2026-12-17
+
+Dropbox recursive file data source.
+
+### Dropbox data source
+
+- **Dropbox connector**: implemented `DropboxConnector` in
+  `src/data_source/dropbox.rs` — bearer access token, `files/list_folder` with
+  `list_folder/continue` pagination, recursive folder listing, content
+  downloads via `files/download` with the `Dropbox-API-Arg` header, duplicate
+  file names disambiguated with the RAGFlow path form (`a / readme.md`), and
+  metadata/path/updated timestamps preserved.
+- **Wiring**: the data source form's `credentials.dropbox_access_token` maps to
+  the token and `batch_size` to `max_items`; flat-field creation (`token`),
+  connect, file preview and sync all use the Dropbox connector.
+- **Tests**: added Dropbox API base/custom endpoint test, a mock list_folder +
+  continue + download pagination test (Bearer header, recursive flag, duplicate
+  semantic identifiers, raw bytes), and a config mapping test. Full library
+  suite 2,706 passed.
+
 ## [0.130.44] - 2026-12-17
 
 Bitbucket Cloud pull request data source.

@@ -14,6 +14,8 @@ pub enum DocumentSource {
     GitHub,
     /// Bitbucket Cloud pull requests (RAGFlow `bitbucket` connector).
     Bitbucket,
+    /// Dropbox files and folders (RAGFlow `dropbox_connector.py`).
+    Dropbox,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -53,6 +55,7 @@ impl DocumentSource {
             DocumentSource::GitLab => "gitlab",
             DocumentSource::GitHub => "github",
             DocumentSource::Bitbucket => "bitbucket",
+            DocumentSource::Dropbox => "dropbox",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -75,6 +78,7 @@ impl DocumentSource {
             "gitlab" => Some(DocumentSource::GitLab),
             "github" => Some(DocumentSource::GitHub),
             "bitbucket" => Some(DocumentSource::Bitbucket),
+            "dropbox" => Some(DocumentSource::Dropbox),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -157,6 +161,9 @@ pub use github::GitHubConnector;
 
 pub mod bitbucket;
 pub use bitbucket::BitbucketConnector;
+
+pub mod dropbox;
+pub use dropbox::DropboxConnector;
 
 pub mod blob;
 pub mod form_fields;
