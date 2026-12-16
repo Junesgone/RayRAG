@@ -756,7 +756,14 @@ pub async fn create_data_source(
         // validated by the field checks above rather than ConnectorRegistry.
         if !matches!(
             kind.as_str(),
-            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
+            "gitlab"
+                | "github"
+                | "bitbucket"
+                | "dropbox"
+                | "seafile"
+                | "zendesk"
+                | "asana"
+                | "onedrive"
         ) {
             // Every kind is then built, so the kinds that validate in their constructor report their own reason.
             crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {

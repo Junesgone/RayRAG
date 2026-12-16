@@ -19,6 +19,9 @@ OneDrive files data source via Microsoft Graph.
   connector and `batch_size` maps to `max_items`; flat creation
   (`token=tenant:client_id:client_secret`), connect, file preview and sync use
   the OneDrive connector.
+- **Flat creation**: the legacy-kind validation bypass now includes `onedrive`
+  so flat-field creation (`type=onedrive`, `token`) works instead of failing in
+  `ConnectorRegistry::create`.
 - **Tests**: added a mock OneDrive test (client-credentials form body, Graph
   Bearer token, drives + delta listing, extension filtering, content download
   and metadata), a base/credential shape test, and a config mapping test. Full
