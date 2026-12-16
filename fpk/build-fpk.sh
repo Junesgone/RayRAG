@@ -12,7 +12,9 @@
 #   RAYRAG_FPK_BINARY       prebuilt rayrag binary (default: target/release/rayrag,
 #                           or target/aarch64-unknown-linux-gnu/release/rayrag for arm)
 #   RAYRAG_ZVEC_LIB         libzvec_c_api.so path
-#                           (default: $HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so,
+#                           (default: vendor/zvec-baseline/x86_64/libzvec_c_api.so
+#                           for x86_64 when present, else
+#                           $HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so;
 #                           or .../0.9.0-aarch64/libzvec_c_api.so for arm)
 #   RAYRAG_FPK_BUILD_JSON   build the no-zvec JSON-index fallback for x86_64
 #                           (default: 1; set 0 to skip)
@@ -43,7 +45,15 @@ case "$ARCH_RAW" in
         PG_TXZ=postgres-linux-x86_64.txz
         FPK_STRIP=strip
         BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/release/rayrag}"
-        ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so"
+        # Prefer the vendored x86-64-v2 baseline library so the FPK runs on
+        # no-AVX2 NAS CPUs (N5105/Tremont) while retaining runtime-dispatched
+        # AVX2/AVX-512 kernels on capable hosts.
+        VENDOR_BASELINE="$ROOT/vendor/zvec-baseline/x86_64/libzvec_c_api.so"
+        if [ -f "$VENDOR_BASELINE" ]; then
+            ZVEC_DEFAULT="$VENDOR_BASELINE"
+        else
+            ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.9.0/libzvec_c_api.so"
+        fi
         PG_DIR="$CACHE_DIR/pgsql"
         ;;
     aarch64|arm64|arm)
@@ -54,6 +64,7 @@ case "$ARCH_RAW" in
         PG_TXZ=postgres-linux-arm_64.txz
         FPK_STRIP=aarch64-linux-gnu-strip
         BINARY="${RAYRAG_FPK_BINARY:-$ROOT/target/$FPK_TRIPLE/release/rayrag}"
+        VENDOR_BASELINE=""
         ZVEC_DEFAULT="$HOME/.local/lib/zvec/0.9.0-aarch64/libzvec_c_api.so"
         PG_DIR="$CACHE_DIR/pgsql-$FPK_ARCH"
         ;;
@@ -63,6 +74,14 @@ case "$ARCH_RAW" in
         ;;
 esac
 ZVEC_LIB="${RAYRAG_ZVEC_LIB:-$ZVEC_DEFAULT}"
+# The FPK startup script checks this marker before choosing the JSON fallback
+# on CPUs without AVX2: a baseline zvec library runs there directly.
+BASELINE_ZVEC=0
+if [ "$FPK_ARCH" = "x86_64" ] && [ -f "$VENDOR_BASELINE" ] && [ -f "$ZVEC_LIB" ]; then
+    if [ "$(sha256sum "$ZVEC_LIB" | awk '{print $1}')" = "$(sha256sum "$VENDOR_BASELINE" | awk '{print $1}')" ]; then
+        BASELINE_ZVEC=1
+    fi
+fi
 JSON_BINARY="${RAYRAG_FPK_JSON_BINARY:-$ROOT/target/release/rayrag-json}"
 BUILD_JSON="${RAYRAG_FPK_BUILD_JSON:-1}"
 PG_VERSION="${RAYRAG_FPK_PG_VERSION:-18.7.0}"
@@ -178,6 +197,9 @@ if [ "$FPK_ARCH" = "x86_64" ] && [ "$BUILD_JSON" != "0" ]; then
 fi
 cp -a web/static "$STAGE/app/runtime/static"
 cp -a "$ZVEC_LIB" "$STAGE/app/runtime/lib/libzvec_c_api.so"
+if [ "$BASELINE_ZVEC" = "1" ]; then
+    : > "$STAGE/app/runtime/lib/.baseline-zvec"
+fi
 cp -a "$PG_DIR" "$STAGE/app/runtime/pgsql"
 find "$STAGE/cmd" -type f -exec chmod 755 {} +
 chmod 644 "$STAGE/manifest" "$STAGE/NOTICE" "$STAGE/config/privilege" "$STAGE/config/resource" "$STAGE/wizard/install" "$STAGE/wizard/config" "$STAGE/app/ui/config" "$STAGE/LICENSE"

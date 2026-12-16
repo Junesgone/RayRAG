@@ -13,16 +13,25 @@ cp -a /opt/rayrag-static/. /app/web/static/
 # (Tremont/N5105 and similar) loading it raises SIGILL before any log line can
 # be written, so fall back to the bundled JSON-index binary instead.
 binary=rayrag
-if [ "$(uname -m)" = "x86_64" ]; then
-  if [ "${RAYRAG_FORCE_JSON:-0}" = "1" ] || ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
-    if [ -x /usr/local/bin/rayrag-json ]; then
-      echo "rayrag-entrypoint: CPU lacks AVX2 (or RAYRAG_FORCE_JSON=1); using the JSON-index fallback (rayrag-json)" >&2
-      binary=rayrag-json
-      export RAYRAG_VECTOR_BACKEND=json
-    else
-      echo "rayrag-entrypoint: CPU lacks AVX2 and /usr/local/bin/rayrag-json is missing" >&2
-      exit 1
-    fi
+if [ "${RAYRAG_FORCE_JSON:-0}" = "1" ]; then
+  if [ -x /usr/local/bin/rayrag-json ]; then
+    echo "rayrag-entrypoint: RAYRAG_FORCE_JSON=1; using the JSON-index fallback (rayrag-json)" >&2
+    binary=rayrag-json
+    export RAYRAG_VECTOR_BACKEND=json
+  else
+    echo "rayrag-entrypoint: RAYRAG_FORCE_JSON=1 but /usr/local/bin/rayrag-json is missing" >&2
+    exit 1
+  fi
+elif [ "$(uname -m)" = "x86_64" ] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+  if [ -f /opt/zvec/lib/.baseline-zvec ]; then
+    echo "rayrag-entrypoint: CPU lacks AVX2; using the bundled baseline zvec library (x86-64-v2)" >&2
+  elif [ -x /usr/local/bin/rayrag-json ]; then
+    echo "rayrag-entrypoint: CPU lacks AVX2; using the JSON-index fallback (rayrag-json)" >&2
+    binary=rayrag-json
+    export RAYRAG_VECTOR_BACKEND=json
+  else
+    echo "rayrag-entrypoint: CPU lacks AVX2 and no baseline zvec or rayrag-json is available" >&2
+    exit 1
   fi
 fi
 exec "$binary" "$@"

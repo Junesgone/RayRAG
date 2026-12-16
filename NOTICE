@@ -21,7 +21,8 @@ CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
 Third-party assets bundled with this repository (web fonts, icons, the PDF.js
-viewer, and the vendored zvec client crate) remain under their own licenses as
+viewer, the vendored zvec client crate, and the vendored baseline zvec C library
+under `vendor/zvec-baseline`, Apache-2.0) remain under their own licenses as
 noted in their respective directories.
 
 RayRAG embeds the Rust crate `docling` (docling.rs), a Rust port of IBM

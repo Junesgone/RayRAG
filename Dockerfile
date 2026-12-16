@@ -55,31 +55,37 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     printf '\n[patch."https://github.com/zvec-ai/zvec-rust"]\nzvec-rust = { path = "/src/vendor/zvec-rust/zvec" }\nzvec-rust-sys = { path = "/src/vendor/zvec-rust/zvec-sys" }\n' >> Cargo.toml; \
     mkdir -p /opt/zvec/lib; \
     if echo ",${RAYRAG_FEATURES}," | grep -q ',zvec-backend,'; then \
-      profile="$(cat /etc/rayrag-mirror-profile)"; \
-      case "${TARGETARCH:-amd64}" in \
-        amd64) rust_target=x86_64-unknown-linux-gnu ;; \
-        arm64) rust_target=aarch64-unknown-linux-gnu ;; \
-        *) echo "Unsupported zvec Docker architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-      esac; \
-      asset="v${ZVEC_RUST_VERSION}/zvec-prebuilt-${rust_target}.tar.gz"; \
-      if [ "${profile}" = "cn" ]; then \
-        primary_url="${ZVEC_RELEASE_BASE}/${asset}"; \
-        fallback_url="${ZVEC_RELEASE_FALLBACK_BASE}/${asset}"; \
+      if [ "${TARGETARCH:-amd64}" = "amd64" ] && [ -f /src/vendor/zvec-baseline/x86_64/libzvec_c_api.so ]; then \
+        echo "== using vendored baseline zvec (x86-64-v2) for amd64"; \
+        cp /src/vendor/zvec-baseline/x86_64/libzvec_c_api.so /opt/zvec/lib/libzvec_c_api.so; \
+        : > /opt/zvec/lib/.baseline-zvec; \
       else \
-        primary_url="${ZVEC_RELEASE_FALLBACK_BASE}/${asset}"; \
-        fallback_url="${ZVEC_RELEASE_BASE}/${asset}"; \
+        profile="$(cat /etc/rayrag-mirror-profile)"; \
+        case "${TARGETARCH:-amd64}" in \
+          amd64) rust_target=x86_64-unknown-linux-gnu ;; \
+          arm64) rust_target=aarch64-unknown-linux-gnu ;; \
+          *) echo "Unsupported zvec Docker architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+        esac; \
+        asset="v${ZVEC_RUST_VERSION}/zvec-prebuilt-${rust_target}.tar.gz"; \
+        if [ "${profile}" = "cn" ]; then \
+          primary_url="${ZVEC_RELEASE_BASE}/${asset}"; \
+          fallback_url="${ZVEC_RELEASE_FALLBACK_BASE}/${asset}"; \
+        else \
+          primary_url="${ZVEC_RELEASE_FALLBACK_BASE}/${asset}"; \
+          fallback_url="${ZVEC_RELEASE_BASE}/${asset}"; \
+        fi; \
+        if ! curl -fsSL --connect-timeout 20 --max-time "${ZVEC_DOWNLOAD_TIMEOUT}" \
+             --retry 3 --retry-delay 2 --retry-all-errors \
+             "$primary_url" -o /tmp/zvec.tar.gz; then \
+          echo "Primary zvec mirror failed within ${ZVEC_DOWNLOAD_TIMEOUT}s; trying the configured fallback" >&2; \
+          rm -f /tmp/zvec.tar.gz; \
+          curl -fsSL --connect-timeout 20 --max-time "${ZVEC_DOWNLOAD_TIMEOUT}" \
+            --retry 3 --retry-delay 2 --retry-all-errors \
+            "$fallback_url" -o /tmp/zvec.tar.gz; \
+        fi; \
+        tar xzf /tmp/zvec.tar.gz -C /opt/zvec/lib; \
+        rm /tmp/zvec.tar.gz; \
       fi; \
-      if ! curl -fsSL --connect-timeout 20 --max-time "${ZVEC_DOWNLOAD_TIMEOUT}" \
-           --retry 3 --retry-delay 2 --retry-all-errors \
-           "$primary_url" -o /tmp/zvec.tar.gz; then \
-        echo "Primary zvec mirror failed within ${ZVEC_DOWNLOAD_TIMEOUT}s; trying the configured fallback" >&2; \
-        rm -f /tmp/zvec.tar.gz; \
-        curl -fsSL --connect-timeout 20 --max-time "${ZVEC_DOWNLOAD_TIMEOUT}" \
-          --retry 3 --retry-delay 2 --retry-all-errors \
-          "$fallback_url" -o /tmp/zvec.tar.gz; \
-      fi; \
-      tar xzf /tmp/zvec.tar.gz -C /opt/zvec/lib; \
-      rm /tmp/zvec.tar.gz; \
       test -f /opt/zvec/lib/libzvec_c_api.so; \
     fi; \
     ZVEC_LIB_DIR=/opt/zvec/lib LIBRARY_PATH=/opt/zvec/lib ZVEC_STRICT_LIB=1 \
@@ -109,6 +115,7 @@ WORKDIR /app
 COPY --from=builder /usr/local/bin/rayrag-built /usr/local/bin/rayrag
 COPY --from=builder /usr/local/bin/rayrag-json-built /usr/local/bin/rayrag-json
 COPY --from=builder /opt/zvec/lib /opt/zvec/lib
+COPY vendor/zvec-baseline/LICENSE /opt/zvec/LICENSE.zvec
 COPY web/static /opt/rayrag-static
 COPY docker-entrypoint.sh /usr/local/bin/rayrag-entrypoint
 RUN chmod 0755 /usr/local/bin/rayrag-entrypoint \

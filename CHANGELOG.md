@@ -2,6 +2,30 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.38] - 2026-12-16
+
+Baseline x86-64-v2 zvec library for CPUs without AVX2.
+
+### Baseline zvec (Issue #3)
+
+- Built `libzvec_c_api.so` from the vendored zvec source at
+  `30d662db4d2467937d843443074b34743bcc9baa` with `AUTO_DETECT_ARCH=OFF` and
+  `-march=x86-64-v2` (runtime-dispatched AVX2/AVX-512 kernels are kept), and
+  vendored it under `vendor/zvec-baseline/x86_64/` together with its Apache-2.0
+  license and build provenance. It exports the same 380 `zvec_*` symbols as the
+  upstream 0.9.0 prebuilt.
+- The x86_64 FPK and Docker image now ship this baseline library by default and
+  mark it with `.baseline-zvec`. On CPUs without AVX2 (Intel Celeron
+  N5105/N5095/N6005 and other Tremont-class NAS devices) RayRAG keeps using zvec
+  instead of falling back to the slower JSON index. The `rayrag-json` binary
+  remains as a fallback for old packages without the baseline library and for
+  explicit testing with `RAYRAG_FPK_FORCE_JSON=1` / `RAYRAG_FORCE_JSON=1`.
+- Verified by running RayRAG with the baseline library under QEMU `Nehalem`
+  emulation (no AVX/AVX2): the server starts, `/api/v1/version` answers and
+  `/api/v1/system/healthz` reports `zvec: healthy`. README, README.zh-CN,
+  `fpk/README.md`, NOTICE and `vendor/zvec-baseline/README.md` document the
+  library, build flags and license.
+
 ## [0.130.37] - 2026-12-16
 
 Chat-app conversation creation and agent save feedback.

@@ -41,15 +41,13 @@ New database clusters use SCRAM password authentication for local and TCP connec
 > PostgreSQL 18.7, zvec and all runtime libraries it needs; it does not install a
 > system database and does not require Docker.
 >
-> **CPU compatibility:** the x86_64 package contains two server binaries. The
-> default `rayrag` binary uses the bundled zvec prebuilt (requires AVX2); the
-> `rayrag-json` fallback is selected automatically on CPUs without AVX2, such as
-> Intel Celeron N5105/N5095/N6005 (Tremont). The fallback keeps all knowledge
-> base and document features and uses RayRAG's portable JSON vector index, so
-> retrieval is slower than zvec. It is not a substitute for a native baseline
-> zvec build, but it lets the app start on these NAS models. Set
-> `RAYRAG_FPK_FORCE_JSON=1` in the service environment to test the fallback on
-> an AVX2 host.
+> **CPU compatibility:** the x86_64 package bundles a baseline `libzvec_c_api.so`
+> built for x86-64-v2 (SSE4.2/POPCNT) with runtime-dispatched AVX2/AVX-512 kernels,
+> so zvec vector search works on CPUs without AVX2 such as Intel Celeron
+> N5105/N5095/N6005 (Tremont). A `rayrag-json` no-zvec fallback is still included:
+> the start script selects it on non-AVX2 CPUs only when the baseline library is
+> absent (old packages) or when `RAYRAG_FPK_FORCE_JSON=1` is set to test the
+> portable JSON vector index.
 
 ## Where the data lives
 
@@ -91,8 +89,10 @@ cargo build --release --locked --features postgres-backend,zvec-backend
 
 # 3) build the package; the script downloads the portable PostgreSQL 18.7
 #    binaries from the Aliyun Maven mirror and bundles zvec automatically.
-#    On x86_64 it also builds a no-zvec rayrag-json fallback so non-AVX CPUs
-#    can start; set RAYRAG_FPK_BUILD_JSON=0 to skip that extra build.
+#    On x86_64 it uses the vendored x86-64-v2 baseline zvec library
+#    (vendor/zvec-baseline/x86_64/libzvec_c_api.so) instead of the upstream
+#    AVX2 prebuilt, and also builds a no-zvec rayrag-json fallback; set
+#    RAYRAG_FPK_BUILD_JSON=0 to skip that extra build.
 ./fpk/build-fpk.sh
 # -> dist/rayrag_<version>_x86_64.fpk
 

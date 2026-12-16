@@ -342,12 +342,20 @@ select_rayrag_runtime() {
   RAYRAG_BACKEND=zvec
   RAYRAG_BIN="$FPK_RUNTIME/rayrag"
   RAYRAG_CPU_REASON=''
+  local use_json=0
   if [ "${RAYRAG_FPK_FORCE_JSON:-0}" = "1" ]; then
     RAYRAG_CPU_REASON='RAYRAG_FPK_FORCE_JSON=1; using the JSON index fallback'
+    use_json=1
   elif ! rayrag_zvec_compatible; then
-    RAYRAG_CPU_REASON='CPU lacks AVX2; using the JSON index fallback'
+    if [ -f "$FPK_RUNTIME/lib/.baseline-zvec" ]; then
+      RAYRAG_CPU_REASON='CPU lacks AVX2; using the bundled baseline zvec library (x86-64-v2)'
+      log_msg "$RAYRAG_CPU_REASON"
+    else
+      RAYRAG_CPU_REASON='CPU lacks AVX2; using the JSON index fallback'
+      use_json=1
+    fi
   fi
-  if [ -n "$RAYRAG_CPU_REASON" ]; then
+  if [ "$use_json" = "1" ]; then
     if [ -x "$FPK_RUNTIME/rayrag-json" ]; then
       RAYRAG_BACKEND=json
       RAYRAG_BIN="$FPK_RUNTIME/rayrag-json"

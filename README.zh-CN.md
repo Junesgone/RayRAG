@@ -347,13 +347,12 @@ Rust 服务、PostgreSQL 18.7、zvec 和全部运行库，安装后桌面会出�
 需要自行打包时执行 \`./fpk/build-fpk.sh\`（详见 [\`fpk/README.md\`](fpk/README.md)），
 便携版 PostgreSQL 默认从阿里云 Maven 镜像下载，国内网络可直接使用。
 
-**CPU 兼容性**：x86_64 安装包同时包含 `rayrag-json` 后备二进制。没有 AVX2 的 CPU
-（例如 Intel Celeron N5105/N5095/N6005）会自动改用便携 JSON 向量索引启动，
-不会去加载需要 AVX2 的 zvec prebuilt，从而避免启动阶段 SIGILL。支持 AVX2 的机器
-仍默认使用 zvec；JSON 后备的检索速度会慢一些，但应用可以正常使用。Docker 镜像
-同样内置该后备：x86_64 主机没有 AVX2 时 entrypoint 会自动选择 `rayrag-json` 并设置
-`RAYRAG_VECTOR_BACKEND=json`（在支持 AVX2 的机器上可用 `RAYRAG_FORCE_JSON=1`
-验证后备路径）。
+**CPU 兼容性**：x86_64 安装包与 Docker 镜像内置按 x86-64-v2（SSE4.2/POPCNT）
+基线编译、保留运行时 AVX2/AVX-512 分发的 zvec 库，因此在没有 AVX2 的 CPU
+（例如 Intel Celeron N5105/N5095/N6005）上也能直接使用 zvec 向量检索。
+安装包同时保留不含 zvec 的 `rayrag-json` 后备二进制：当无 AVX2 的机器使用
+未内置基线库的旧包时会自动切换，也可通过 `RAYRAG_FPK_FORCE_JSON=1` 或
+`RAYRAG_FORCE_JSON=1` 强制使用便携 JSON 向量索引（便于测试）。
 
 ---
 
