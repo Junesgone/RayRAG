@@ -614,7 +614,7 @@ fn parse_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
 
 /// Cohere's native `/v2/embed` endpoint returns
 /// `{"embeddings": {"float": [[f32, ...], ...]}}`.
-fn cohere_endpoint(api_base: &str) -> String {
+pub(crate) fn cohere_endpoint(api_base: &str) -> String {
     if api_base.ends_with("/embed") {
         return api_base.to_string();
     }
@@ -628,7 +628,7 @@ fn cohere_endpoint(api_base: &str) -> String {
     format!("{origin}/v2/embed")
 }
 
-fn is_cohere_embed_base(api_base: &str) -> bool {
+pub(crate) fn is_cohere_embed_base(api_base: &str) -> bool {
     let lower = api_base.to_ascii_lowercase();
     lower.contains("cohere.com") || lower.ends_with("/v2/embed")
 }

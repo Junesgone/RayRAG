@@ -576,7 +576,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::ImageToText,
         ],
         models: &["gpt-4o"],
-        note: "Azure OpenAI, 需替换 resource 与 deployment",
+        note: "Azure OpenAI, 需替换 resource 与 deployment；验证走 /openai/deployments/{deployment}/... + api-key 头（JSON key 可带 api_version）",
     },
     ProviderPreset {
         id: "Anthropic",
@@ -669,7 +669,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "rerank-multilingual-v3.0",
             "embed-english-v3.0",
         ],
-        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank",
+        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank；验证 embedding 走原生 /v2/embed",
     },
     ProviderPreset {
         id: "Jina",

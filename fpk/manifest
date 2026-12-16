@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.38
+version               = 0.130.39
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.38: x86_64 内置 x86-64-v2 baseline zvec（无 AVX2 的 N5105/Tremont 可直接用 zvec 向量检索，Issue #3）；保留 rayrag-json 后备；Docker 同步；含 v0.130.37 的聊天新建会话与 Agent 保存修复。
+changelog             = v0.130.39: Azure-OpenAI 验证改走 deployment 路径 + api-key 头/api-version；Cohere embedding 验证改走原生 /v2/embed；含 v0.130.38 的 baseline zvec 与非 AVX 支持。

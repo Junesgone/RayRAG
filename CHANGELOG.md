@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.39] - 2026-12-16
+
+Azure OpenAI and Cohere provider verification.
+
+### Azure and Cohere verification
+
+- **Azure-OpenAI**: provider verification no longer sends a Bearer request to
+  `/chat/completions`. Capability probes resolve the deployment URL through the
+  shared `azure_openai` helpers (`/openai/deployments/{deployment}/chat/completions`
+  and `/embeddings`), send the `api-key` header and the `api-version` from the
+  JSON/plain key, and surface Azure error messages per model. Connection-only
+  verification asks for a selected deployment model instead of calling an
+  unsupported `/models` path.
+- **Cohere embeddings**: embedding capability verification uses the native
+  `/v2/embed` request (`model`, `texts`, `input_type: search_document`,
+  `embedding_types: ["float"]`, `truncate: END`) and validates the
+  `embeddings.float[0]` vector instead of probing an OpenAI-compatible
+  `/embeddings` route; chat still probes `/compatibility/v1/chat/completions`.
+- Added mock-server tests for the Azure deployment probes (api-key header,
+  api-version query, chat/embedding bodies, 401 and empty-vector failures,
+  connection-requires-model error) and the Cohere native embedding probe.
+  Provider preset notes updated. Full library suite 2,692 passed.
+
 ## [0.130.38] - 2026-12-16
 
 Baseline x86-64-v2 zvec library for CPUs without AVX2.

@@ -254,6 +254,140 @@ pub async fn discover_provider_models(
     Ok(merged.into_values().collect())
 }
 
+fn is_azure_provider(provider_id: &str, provider_name: &str, api_base: &str) -> bool {
+    provider_id.eq_ignore_ascii_case("Azure-OpenAI")
+        || provider_id.eq_ignore_ascii_case("Azure OpenAI")
+        || provider_name.eq_ignore_ascii_case("Azure-OpenAI")
+        || provider_name.eq_ignore_ascii_case("Azure OpenAI")
+        || crate::azure_openai::is_azure_base(api_base)
+}
+
+fn azure_error_detail(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.chars().take(200).collect())
+}
+
+async fn verify_azure_capabilities(
+    api_base: &str,
+    api_key: Option<&str>,
+    models: &[(String, Vec<ModelCapability>)],
+) -> Result<()> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let raw_key = api_key.unwrap_or_default();
+    let mut errors = Vec::new();
+    for (model_name, capabilities) in models {
+        let wants_chat = capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                ModelCapability::Chat | ModelCapability::ImageToText
+            )
+        });
+        if wants_chat {
+            let (url, header, key) =
+                crate::azure_openai::chat_endpoint(api_base, model_name, raw_key);
+            let request = client
+                .post(url)
+                .header(header, key)
+                .json(&serde_json::json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "max_tokens": 8,
+                    "stream": false
+                }));
+            match request.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        let text = response.text().await.unwrap_or_default();
+                        errors.push(format!(
+                            "Fail to access model({model_name}): Azure OpenAI chat probe returned HTTP {status}: {}",
+                            azure_error_detail(&text)
+                        ));
+                    } else {
+                        let parsed: std::result::Result<Value, reqwest::Error> =
+                            response.json().await;
+                        if let Err(error) = parsed {
+                            errors.push(format!(
+                                "Fail to access model({model_name}): Azure OpenAI chat probe returned invalid JSON: {error}"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "Fail to access model({model_name}): {}",
+                    error.without_url()
+                )),
+            }
+        }
+        let wants_embedding = capabilities
+            .iter()
+            .any(|capability| matches!(capability, ModelCapability::Embedding));
+        if wants_embedding {
+            let (url, header, key) =
+                crate::azure_openai::embeddings_endpoint(api_base, model_name, raw_key);
+            let request = client
+                .post(url)
+                .header(header, key)
+                .json(&serde_json::json!({
+                    "input": ["Test if the api key is available"]
+                }));
+            match request.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        let text = response.text().await.unwrap_or_default();
+                        errors.push(format!(
+                            "Fail to access model({model_name}): Azure OpenAI embedding probe returned HTTP {status}: {}",
+                            azure_error_detail(&text)
+                        ));
+                    } else {
+                        let parsed: std::result::Result<Value, reqwest::Error> =
+                            response.json().await;
+                        match parsed {
+                            Ok(payload) => {
+                                let non_empty = payload
+                                    .get("data")
+                                    .and_then(Value::as_array)
+                                    .and_then(|rows| rows.first())
+                                    .and_then(|row| row.get("embedding"))
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|embedding| !embedding.is_empty());
+                                if !non_empty {
+                                    errors.push(format!(
+                                        "Fail to access model({model_name}): Azure OpenAI embedding probe returned an empty vector"
+                                    ));
+                                }
+                            }
+                            Err(error) => errors.push(format!(
+                                "Fail to access model({model_name}): Azure OpenAI embedding probe returned invalid JSON: {error}"
+                            )),
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "Fail to access model({model_name}): {}",
+                    error.without_url()
+                )),
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("\n"))
+    }
+}
+
 fn is_anthropic_provider(provider_id: &str, provider_name: &str, api_base: &str) -> bool {
     provider_id.eq_ignore_ascii_case("Anthropic")
         || provider_name.eq_ignore_ascii_case("Anthropic")
@@ -489,6 +623,11 @@ pub async fn verify_provider_connection(
         let _: Value = response.json().await?;
         return Ok(());
     }
+    if is_azure_provider(provider_id, provider_name, api_base) {
+        anyhow::bail!(
+            "Azure-OpenAI verification requires a selected deployment model; choose at least one model in the provider form"
+        );
+    }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let base = normalize_inference_base(provider_id, provider_name, api_base);
     let url = if dialect == ProviderDialect::Replicate {
@@ -541,6 +680,9 @@ pub async fn verify_provider_capabilities(
     }
     if is_anthropic_provider(provider_id, provider_name, api_base) {
         return verify_anthropic_capabilities(api_base, api_key, models).await;
+    }
+    if is_azure_provider(provider_id, provider_name, api_base) {
+        return verify_azure_capabilities(api_base, api_key, models).await;
     }
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let chat_ok = matches!(
@@ -627,6 +769,40 @@ pub async fn verify_provider_capabilities(
     }
 }
 
+async fn probe_cohere_embedding(
+    client: &Client,
+    api_base: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let url = crate::embed::openai::cohere_endpoint(api_base);
+    let mut request = client.post(url).json(&serde_json::json!({
+        "model": model,
+        "texts": ["Test if the api key is available"],
+        "input_type": "search_document",
+        "embedding_types": ["float"],
+        "truncate": "END",
+    }));
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        anyhow::bail!("embedding probe returned HTTP {}", response.status());
+    }
+    let payload: Value = response.json().await?;
+    let non_empty = payload
+        .pointer("/embeddings/float")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_array)
+        .is_some_and(|embedding| !embedding.is_empty());
+    if !non_empty {
+        anyhow::bail!("embedding probe returned an empty vector");
+    }
+    Ok(())
+}
+
 async fn probe_chat_model(
     client: &Client,
     dialect: ProviderDialect,
@@ -672,6 +848,9 @@ async fn probe_embedding_model(
     model: &str,
     api_key: Option<&str>,
 ) -> Result<()> {
+    if crate::embed::openai::is_cohere_embed_base(api_base) {
+        return probe_cohere_embedding(client, api_base, model, api_key).await;
+    }
     let url = openai_v1_base(parse_http_base(api_base)?).join("embeddings")?;
     let mut request = client.post(url).json(&serde_json::json!({
         "model": model,
