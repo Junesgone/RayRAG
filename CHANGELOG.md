@@ -2,6 +2,28 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.46] - 2026-12-17
+
+Seafile libraries and directory data source.
+
+### Seafile data source
+
+- **Seafile connector**: implemented `SeafileConnector` in
+  `src/data_source/seafile.rs` — account-token (`Authorization: Token`) access
+  for the whole account, a single library or a specific directory, plus
+  library-scoped repo tokens (`Bearer` with the
+  `/api/v2.1/via-repo-token/` endpoints). Recursively lists directories,
+  resolves temporary download links and downloads file bytes, preserving
+  `seafile:{repo_id}:{file_id}` ids, `{library}{path}` semantic identifiers,
+  mtime timestamps and raw bytes.
+- **Wiring**: `seafile_url`, `credentials.seafile_token`,
+  `credentials.repo_token`, `repo_id`, `sync_path`, `sync_scope` and
+  `batch_size` map onto the source record; flat creation (`url`/`token`),
+  connect, file preview and sync use the Seafile connector.
+- **Tests**: added a mock Seafile test covering account validation, recursive
+  listing, download-link resolution and document mapping, plus directory-scope
+  validation and a config mapping test. Full library suite 2,709 passed.
+
 ## [0.130.45] - 2026-12-17
 
 Dropbox recursive file data source.

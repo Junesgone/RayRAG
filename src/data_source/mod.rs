@@ -16,6 +16,8 @@ pub enum DocumentSource {
     Bitbucket,
     /// Dropbox files and folders (RAGFlow `dropbox_connector.py`).
     Dropbox,
+    /// Seafile libraries and directories (RAGFlow `seafile_connector.py`).
+    Seafile,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -56,6 +58,7 @@ impl DocumentSource {
             DocumentSource::GitHub => "github",
             DocumentSource::Bitbucket => "bitbucket",
             DocumentSource::Dropbox => "dropbox",
+            DocumentSource::Seafile => "seafile",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -79,6 +82,7 @@ impl DocumentSource {
             "github" => Some(DocumentSource::GitHub),
             "bitbucket" => Some(DocumentSource::Bitbucket),
             "dropbox" => Some(DocumentSource::Dropbox),
+            "seafile" => Some(DocumentSource::Seafile),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -164,6 +168,9 @@ pub use bitbucket::BitbucketConnector;
 
 pub mod dropbox;
 pub use dropbox::DropboxConnector;
+
+pub mod seafile;
+pub use seafile::SeafileConnector;
 
 pub mod blob;
 pub mod form_fields;
