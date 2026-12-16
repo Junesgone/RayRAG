@@ -707,6 +707,7 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::OpenRouter
             | ProviderDialect::Ollama
             | ProviderDialect::LocalAi
+            | ProviderDialect::VolcEngine
     );
     let rerank_ok = matches!(
         dialect,
@@ -748,7 +749,7 @@ pub async fn verify_provider_capabilities(
                     if dialect == ProviderDialect::Ollama {
                         probe_ollama_embedding(&client, &base, model_name, bearer).await
                     } else {
-                        probe_embedding_model(&client, &base, model_name, bearer).await
+                        probe_embedding_model(&client, dialect, &base, model_name, bearer).await
                     }
                 }
                 ModelCapability::Rerank if rerank_ok => {
@@ -896,6 +897,7 @@ async fn probe_chat_model(
 
 async fn probe_embedding_model(
     client: &Client,
+    dialect: ProviderDialect,
     api_base: &str,
     model: &str,
     api_key: Option<&str>,
@@ -903,7 +905,14 @@ async fn probe_embedding_model(
     if crate::embed::openai::is_cohere_embed_base(api_base) {
         return probe_cohere_embedding(client, api_base, model, api_key).await;
     }
-    let url = openai_v1_base(parse_http_base(api_base)?).join("embeddings")?;
+    let url = if dialect == ProviderDialect::VolcEngine {
+        let mut origin = parse_http_base(api_base)?;
+        origin.set_path("/api/v3/embeddings");
+        origin.set_query(None);
+        origin
+    } else {
+        openai_v1_base(parse_http_base(api_base)?).join("embeddings")?
+    };
     let mut request = client.post(url).json(&serde_json::json!({
         "model": model,
         "input": ["Test if the api key is available"],
@@ -1148,12 +1157,19 @@ fn ensure_v1_url(mut url: Url) -> Url {
 }
 
 fn openai_v1_base(mut url: Url) -> Url {
-    let path = url.path();
+    let path = url.path().to_string();
+    let trimmed = path.trim_end_matches('/');
+    // Provider-specific OpenAI compatibility bases such as Gemini's
+    // `/v1beta/openai` already include the full API prefix; appending the
+    // operation path directly is required instead of truncating at `/v1`.
+    if trimmed.ends_with("/openai") || trimmed.contains("/v1beta/openai") {
+        url.set_path(&format!("{trimmed}/"));
+        return url;
+    }
     if let Some(offset) = path.find("/v1") {
         url.set_path(&format!("{}/", &path[..offset + 3]));
     } else {
-        let path = path.trim_end_matches('/');
-        url.set_path(&format!("{path}/v1/"));
+        url.set_path(&format!("{trimmed}/v1/"));
     }
     url
 }

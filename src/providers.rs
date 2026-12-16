@@ -251,7 +251,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "doubao-embedding",
             "doubao-1-5-vision-pro",
         ],
-        note: "火山方舟: 豆包系列, 密钥字段为 ark_api_key; 发现走 /api/v3/models",
+        note: "火山方舟: 豆包系列, 密钥字段为 ark_api_key; 发现走 /api/v3/models；验证 chat 走 /api/v3/chat/completions、embedding 走 /api/v3/embeddings",
     },
     ProviderPreset {
         id: "BaiduYiyan",

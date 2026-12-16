@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.42] - 2026-12-17
+
+Gemini and VolcEngine capability verification fixes.
+
+### Gemini and VolcEngine verification
+
+- Provider verification now preserves provider-specific OpenAI-compatible
+  prefixes: Gemini's `/v1beta/openai` base is no longer truncated to `/v1`, so
+  chat, embedding and model-list verification reach
+  `/v1beta/openai/chat/completions`, `/v1beta/openai/embeddings` and
+  `/v1beta/openai/models`.
+- VolcEngine embeddings are now probed through the native
+  `/api/v3/embeddings` endpoint (chat already used `/api/v3/chat/completions`).
+  VolcEngine is included in the probeable embedding dialects so its embedding
+  models no longer pass capability verification silently.
+- Added `gemini_and_volcengine_verification_keep_provider_prefixes` covering
+  both providers' chat, embedding, model-list paths and Bearer headers. Provider
+  notes updated. Full library suite 2,695 passed.
+
 ## [0.130.41] - 2026-12-17
 
 Ollama and LocalAI provider verification.
