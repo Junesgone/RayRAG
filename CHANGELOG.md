@@ -2,6 +2,28 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.44] - 2026-12-17
+
+Bitbucket Cloud pull request data source.
+
+### Bitbucket data source
+
+- **Bitbucket connector**: implemented `BitbucketConnector` in
+  `src/data_source/bitbucket.rs` — HTTP Basic authentication with the account
+  email + API token, workspace validation, repository selection from
+  `repository_slugs` or workspace/project listing, paginated pull-request
+  fetch and RAGFlow-style Markdown mapping (`Pull Request Information:` block,
+  description, metadata with `pr_key`, author, reviewers, branches, state,
+  draft, timestamps and web link).
+- **Wiring**: the data source config form's `workspace`, `repository_slugs`,
+  `projects`, `credentials.bitbucket_account_email` and
+  `credentials.bitbucket_api_token` fold onto `target`, `extra` and an
+  `email:token` credential; flat-field creation (`token`/`target`), connect,
+  file preview and sync all use the Bitbucket connector.
+- **Tests**: added Bitbucket API base/credential validation tests, a mock
+  Basic-auth fetch test (repository validation, PR list, Markdown fields and
+  metadata) and a config mapping test. Full library suite 2,703 passed.
+
 ## [0.130.43] - 2026-12-17
 
 GitHub data source connector and GitLab connection/file listing.

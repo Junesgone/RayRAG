@@ -12,6 +12,8 @@ pub enum DocumentSource {
     GitLab,
     /// GitHub repositories, issues and pull requests (RAGFlow `github` connector).
     GitHub,
+    /// Bitbucket Cloud pull requests (RAGFlow `bitbucket` connector).
+    Bitbucket,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -50,6 +52,7 @@ impl DocumentSource {
         match self {
             DocumentSource::GitLab => "gitlab",
             DocumentSource::GitHub => "github",
+            DocumentSource::Bitbucket => "bitbucket",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -71,6 +74,7 @@ impl DocumentSource {
         match value {
             "gitlab" => Some(DocumentSource::GitLab),
             "github" => Some(DocumentSource::GitHub),
+            "bitbucket" => Some(DocumentSource::Bitbucket),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -150,6 +154,9 @@ pub use gitlab::GitLabConnector;
 
 pub mod github;
 pub use github::GitHubConnector;
+
+pub mod bitbucket;
+pub use bitbucket::BitbucketConnector;
 
 pub mod blob;
 pub mod form_fields;
