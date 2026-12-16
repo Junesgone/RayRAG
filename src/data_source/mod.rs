@@ -22,6 +22,8 @@ pub enum DocumentSource {
     Zendesk,
     /// Asana task attachments (RAGFlow `asana_connector.py`).
     Asana,
+    /// OneDrive files via Microsoft Graph (RAGFlow `onedrive_connector.py`).
+    OneDrive,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -65,6 +67,7 @@ impl DocumentSource {
             DocumentSource::Seafile => "seafile",
             DocumentSource::Zendesk => "zendesk",
             DocumentSource::Asana => "asana",
+            DocumentSource::OneDrive => "onedrive",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -91,6 +94,7 @@ impl DocumentSource {
             "seafile" => Some(DocumentSource::Seafile),
             "zendesk" => Some(DocumentSource::Zendesk),
             "asana" => Some(DocumentSource::Asana),
+            "onedrive" => Some(DocumentSource::OneDrive),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -185,6 +189,9 @@ pub use zendesk::ZendeskConnector;
 
 pub mod asana;
 pub use asana::AsanaConnector;
+
+pub mod onedrive;
+pub use onedrive::OneDriveConnector;
 
 pub mod blob;
 pub mod form_fields;

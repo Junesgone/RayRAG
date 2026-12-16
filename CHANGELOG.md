@@ -2,6 +2,28 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.49] - 2026-12-17
+
+OneDrive files data source via Microsoft Graph.
+
+### OneDrive data source
+
+- **OneDrive connector**: implemented `OneDriveConnector` in
+  `src/data_source/onedrive.rs` — Microsoft Graph client-credentials token
+  acquisition, tenant drive enumeration, delta queries across all drives
+  (optionally scoped to `folder_path`), supported Office/PDF/text extension
+  filtering, content download, and RAGFlow-style metadata (`drive_id`,
+  `web_url`, `created_by`).
+- **Wiring**: form fields `credentials.tenant_id`, `credentials.client_id`,
+  `credentials.client_secret` and `folder_path` stay available to the
+  connector and `batch_size` maps to `max_items`; flat creation
+  (`token=tenant:client_id:client_secret`), connect, file preview and sync use
+  the OneDrive connector.
+- **Tests**: added a mock OneDrive test (client-credentials form body, Graph
+  Bearer token, drives + delta listing, extension filtering, content download
+  and metadata), a base/credential shape test, and a config mapping test. Full
+  library suite 2,718 passed.
+
 ## [0.130.48] - 2026-12-17
 
 Asana task attachments data source.
