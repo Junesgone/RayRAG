@@ -3,7 +3,7 @@
 
 use crate::data_source::{
     BitbucketConnector, DropboxConnector, GitHubConnector, GitLabConnector, SeafileConnector,
-    SourceOptions,
+    SourceOptions, ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -362,6 +362,17 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
     record.include_merge_requests =
         get("config.include_mrs") == "true" || get("config.include_pull_requests") == "true";
     record.include_issues = get("config.include_issues") == "true";
+    if record.kind == "zendesk" {
+        let subdomain = get("config.credentials.zendesk_subdomain");
+        if !subdomain.is_empty() {
+            record.url = format!("https://{subdomain}.zendesk.com/api/v2");
+        }
+        let email = get("config.credentials.zendesk_email");
+        let api_token = get("config.credentials.zendesk_token");
+        if !email.is_empty() && !api_token.is_empty() {
+            record.token = format!("{email}/token:{api_token}");
+        }
+    }
     if let Ok(batch) = get("config.batch_size").parse::<usize>() {
         record.max_items = batch.max(1);
     }
@@ -743,7 +754,7 @@ pub async fn create_data_source(
         // validated by the field checks above rather than ConnectorRegistry.
         if !matches!(
             kind.as_str(),
-            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile"
+            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk"
         ) {
             // Every kind is then built, so the kinds that validate in their constructor report their own reason.
             crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
@@ -1365,13 +1376,14 @@ pub(crate) async fn perform_sync(
     let connector_result: std::result::Result<crate::connectors::SyncBatch, (StatusCode, String)> =
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
-            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" => {
+            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
                     "bitbucket" => BitbucketConnector::new().fetch(&options).await,
                     "dropbox" => DropboxConnector::new().fetch(&options).await,
-                    _ => SeafileConnector::new().fetch(&options).await,
+                    "seafile" => SeafileConnector::new().fetch(&options).await,
+                    _ => ZendeskConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1698,6 +1710,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "zendesk" => {
+            crate::data_source::ZendeskConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1811,6 +1828,11 @@ pub async fn list_data_source_files(
                 .list_files(&options)
                 .await
         }
+        "zendesk" => {
+            crate::data_source::ZendeskConnector::new()
+                .list_files(&options)
+                .await
+        }
         _ => {
             let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1875,6 +1897,7 @@ fn deferred_validation_fields(kind: &str) -> &'static [&'static str] {
         "bitbucket" => &["token", "target"],
         "dropbox" => &["token"],
         "seafile" => &["url", "token"],
+        "zendesk" => &["url", "token"],
         _ => &[],
     }
 }

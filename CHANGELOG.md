@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.47] - 2026-12-17
+
+Zendesk Help Center articles and Support tickets data source.
+
+### Zendesk data source
+
+- **Zendesk connector**: implemented `ZendeskConnector` in
+  `src/data_source/zendesk.rs` — API-token Basic auth (`email/token:token`),
+  Help Center articles with cursor pagination, Support tickets with incremental
+  pagination plus per-ticket comments, HTML-to-text conversion and RAGFlow-style
+  Markdown/metadata (`object_type`, ids, title/subject, link, status, priority,
+  timestamps, comment count).
+- **Wiring**: `credentials.zendesk_subdomain` builds
+  `https://{subdomain}.zendesk.com/api/v2`, `credentials.zendesk_email` +
+  `credentials.zendesk_token` build the Basic credential and
+  `zendesk_content_type` selects articles or tickets; flat creation
+  (`url`/`token`), connect, file preview and sync use the Zendesk connector.
+- **Tests**: added a mock Zendesk test (Basic header, article and ticket
+  pagination endpoints, comments, HTML stripping, metadata) plus base/credential
+  shape and config mapping tests. Full library suite 2,712 passed.
+
 ## [0.130.46] - 2026-12-17
 
 Seafile libraries and directory data source.

@@ -18,6 +18,8 @@ pub enum DocumentSource {
     Dropbox,
     /// Seafile libraries and directories (RAGFlow `seafile_connector.py`).
     Seafile,
+    /// Zendesk Help Center articles / Support tickets (RAGFlow `zendesk_connector.py`).
+    Zendesk,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -59,6 +61,7 @@ impl DocumentSource {
             DocumentSource::Bitbucket => "bitbucket",
             DocumentSource::Dropbox => "dropbox",
             DocumentSource::Seafile => "seafile",
+            DocumentSource::Zendesk => "zendesk",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -83,6 +86,7 @@ impl DocumentSource {
             "bitbucket" => Some(DocumentSource::Bitbucket),
             "dropbox" => Some(DocumentSource::Dropbox),
             "seafile" => Some(DocumentSource::Seafile),
+            "zendesk" => Some(DocumentSource::Zendesk),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -171,6 +175,9 @@ pub use dropbox::DropboxConnector;
 
 pub mod seafile;
 pub use seafile::SeafileConnector;
+
+pub mod zendesk;
+pub use zendesk::ZendeskConnector;
 
 pub mod blob;
 pub mod form_fields;
