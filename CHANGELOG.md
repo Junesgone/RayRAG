@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.50] - 2026-12-17
+
+SharePoint Online document libraries data source.
+
+### SharePoint data source
+
+- **SharePoint connector**: implemented `SharePointConnector` in
+  `src/data_source/sharepoint.rs` — Microsoft Graph client-credentials token,
+  site URL resolution (`host:/sites/...`), site drive enumeration, delta
+  queries over each document library, supported Office/PDF/text extension
+  filtering, content download, `sharepoint:{site_id}:{item_id}` document ids and
+  `site_id`/`drive_id`/`web_url`/`created_by` metadata.
+- **Wiring**: form fields `credentials.site_url`, `credentials.tenant_id`,
+  `credentials.client_id` and `credentials.client_secret` stay available to the
+  connector; connect, file preview and sync use the SharePoint connector.
+- **Tests**: added a mock SharePoint test (client-credentials form, Graph Bearer
+  token, site lookup, drive/delta listing, extension filtering, download and
+  metadata) plus site-key parsing and config mapping tests. Full library suite
+  2,721 passed.
+
 ## [0.130.49] - 2026-12-17
 
 OneDrive files data source via Microsoft Graph.

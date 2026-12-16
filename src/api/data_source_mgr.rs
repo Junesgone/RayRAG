@@ -3,7 +3,7 @@
 
 use crate::data_source::{
     AsanaConnector, BitbucketConnector, DropboxConnector, GitHubConnector, GitLabConnector,
-    OneDriveConnector, SeafileConnector, SourceOptions, ZendeskConnector,
+    OneDriveConnector, SeafileConnector, SharePointConnector, SourceOptions, ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -1386,7 +1386,7 @@ pub(crate) async fn perform_sync(
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
             "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
-            | "onedrive" => {
+            | "onedrive" | "sharepoint" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
@@ -1395,7 +1395,8 @@ pub(crate) async fn perform_sync(
                     "seafile" => SeafileConnector::new().fetch(&options).await,
                     "zendesk" => ZendeskConnector::new().fetch(&options).await,
                     "asana" => AsanaConnector::new().fetch(&options).await,
-                    _ => OneDriveConnector::new().fetch(&options).await,
+                    "onedrive" => OneDriveConnector::new().fetch(&options).await,
+                    _ => SharePointConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1737,6 +1738,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "sharepoint" => {
+            crate::data_source::SharePointConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1862,6 +1868,11 @@ pub async fn list_data_source_files(
         }
         "onedrive" => {
             crate::data_source::OneDriveConnector::new()
+                .list_files(&options)
+                .await
+        }
+        "sharepoint" => {
+            crate::data_source::SharePointConnector::new()
                 .list_files(&options)
                 .await
         }
