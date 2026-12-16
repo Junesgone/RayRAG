@@ -2,8 +2,8 @@
 //! (GitLab MVP). Mirrors RAGFlow's connector admin surface.
 
 use crate::data_source::{
-    BitbucketConnector, DropboxConnector, GitHubConnector, GitLabConnector, SeafileConnector,
-    SourceOptions, ZendeskConnector,
+    AsanaConnector, BitbucketConnector, DropboxConnector, GitHubConnector, GitLabConnector,
+    SeafileConnector, SourceOptions, ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -281,6 +281,7 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
             "config.bucket_name",
             "config.workspace",
             "config.repo_id",
+            "config.asana_workspace_id",
         ]
         .iter()
         .map(|key| get(key))
@@ -345,6 +346,7 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
         "config.credentials.notion_integration_token",
         "config.credentials.dropbox_access_token",
         "config.credentials.seafile_token",
+        "config.credentials.asana_api_token_secret",
         "config.credentials.secret_key",
         "config.token",
     ]
@@ -754,7 +756,7 @@ pub async fn create_data_source(
         // validated by the field checks above rather than ConnectorRegistry.
         if !matches!(
             kind.as_str(),
-            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk"
+            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
         ) {
             // Every kind is then built, so the kinds that validate in their constructor report their own reason.
             crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
@@ -1376,14 +1378,15 @@ pub(crate) async fn perform_sync(
     let connector_result: std::result::Result<crate::connectors::SyncBatch, (StatusCode, String)> =
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
-            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" => {
+            "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
                     "bitbucket" => BitbucketConnector::new().fetch(&options).await,
                     "dropbox" => DropboxConnector::new().fetch(&options).await,
                     "seafile" => SeafileConnector::new().fetch(&options).await,
-                    _ => ZendeskConnector::new().fetch(&options).await,
+                    "zendesk" => ZendeskConnector::new().fetch(&options).await,
+                    _ => AsanaConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1715,6 +1718,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "asana" => {
+            crate::data_source::AsanaConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1833,6 +1841,11 @@ pub async fn list_data_source_files(
                 .list_files(&options)
                 .await
         }
+        "asana" => {
+            crate::data_source::AsanaConnector::new()
+                .list_files(&options)
+                .await
+        }
         _ => {
             let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1898,6 +1911,7 @@ fn deferred_validation_fields(kind: &str) -> &'static [&'static str] {
         "dropbox" => &["token"],
         "seafile" => &["url", "token"],
         "zendesk" => &["url", "token"],
+        "asana" => &["token", "target"],
         _ => &[],
     }
 }

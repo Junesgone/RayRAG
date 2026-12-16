@@ -20,6 +20,8 @@ pub enum DocumentSource {
     Seafile,
     /// Zendesk Help Center articles / Support tickets (RAGFlow `zendesk_connector.py`).
     Zendesk,
+    /// Asana task attachments (RAGFlow `asana_connector.py`).
+    Asana,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -62,6 +64,7 @@ impl DocumentSource {
             DocumentSource::Dropbox => "dropbox",
             DocumentSource::Seafile => "seafile",
             DocumentSource::Zendesk => "zendesk",
+            DocumentSource::Asana => "asana",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -87,6 +90,7 @@ impl DocumentSource {
             "dropbox" => Some(DocumentSource::Dropbox),
             "seafile" => Some(DocumentSource::Seafile),
             "zendesk" => Some(DocumentSource::Zendesk),
+            "asana" => Some(DocumentSource::Asana),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -178,6 +182,9 @@ pub use seafile::SeafileConnector;
 
 pub mod zendesk;
 pub use zendesk::ZendeskConnector;
+
+pub mod asana;
+pub use asana::AsanaConnector;
 
 pub mod blob;
 pub mod form_fields;

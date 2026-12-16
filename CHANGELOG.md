@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.48] - 2026-12-17
+
+Asana task attachments data source.
+
+### Asana data source
+
+- **Asana connector**: implemented `AsanaConnector` in
+  `src/data_source/asana.rs` — personal access token (`Bearer`), workspace
+  validation, project selection from `asana_project_ids` or all workspace
+  projects, offset pagination through tasks and task attachments, download of
+  attachment bytes, `asana:{task_gid}:{attachment_gid}` ids and task/project
+  metadata.
+- **Wiring**: `asana_api_token_secret` maps to the token,
+  `asana_workspace_id` to `target`, and `asana_project_ids`/`asana_team_id` stay
+  in the connector config; flat creation (`token`/`target`), connect, file
+  preview and sync use the Asana connector.
+- **Tests**: added a mock Asana test (validate endpoint, task/attachment
+  pagination, absolute download link, attachment docs and metadata) plus
+  base/workspace validation and config mapping tests. Full library suite 2,715
+  passed.
+
 ## [0.130.47] - 2026-12-17
 
 Zendesk Help Center articles and Support tickets data source.
