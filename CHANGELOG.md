@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.71] - 2026-12-18
+
+HF_ENDPOINT support for local Candle embeddings.
+
+### HuggingFace download endpoint
+
+- **`HF_ENDPOINT`**: local Candle embedding model downloads now try a
+  configured `HF_ENDPOINT` first (RAGFlow/hf-hub compatible, e.g. a mainland
+  mirror), then fall back to the built-in `huggingface.co` and `hf-mirror.com`
+  endpoints; duplicate/blank values are handled cleanly.
+- **Template/docs**: `.env.example` documents `HF_ENDPOINT`; `docker-compose.yml`
+  forwards it; the internal parameter registry was regenerated (217 env vars,
+  420 routes); the embedding coverage row records the behaviour.
+- **Tests**: added a unit test for default/custom/duplicate/blank endpoint
+  ordering. Full library suite 2,761 passed.
+
 ## [0.130.70] - 2026-12-18
 
 Ollama keep-alive compatibility.

@@ -142,6 +142,29 @@ const HF_ENDPOINTS: &[&str] = &[
     "https://hf-mirror.com",  // Mirror (China)
 ];
 
+/// Build the ordered endpoint list: an explicit `HF_ENDPOINT` (compatible with
+/// RAGFlow and hf-hub) is tried first, then the built-in primary/mirror list.
+fn hf_endpoints_with(configured: Option<&str>) -> Vec<String> {
+    let mut endpoints = Vec::new();
+    if let Some(configured) = configured {
+        let configured = configured.trim().trim_end_matches('/');
+        if !configured.is_empty() {
+            endpoints.push(configured.to_string());
+        }
+    }
+    for endpoint in HF_ENDPOINTS {
+        if !endpoints.iter().any(|existing| existing == endpoint) {
+            endpoints.push((*endpoint).to_string());
+        }
+    }
+    endpoints
+}
+
+fn hf_download_endpoints() -> Vec<String> {
+    let configured = std::env::var("HF_ENDPOINT").ok();
+    hf_endpoints_with(configured.as_deref())
+}
+
 impl CandleEmbedder {
     /// Download a model explicitly to a target directory (UI-triggered only).
     ///
@@ -156,8 +179,9 @@ impl CandleEmbedder {
         std::fs::create_dir_all(target)?;
 
         let mut last_err = None;
-        for (i, endpoint) in HF_ENDPOINTS.iter().enumerate() {
-            let label = if i == 0 { "primary" } else { "mirror" };
+        let endpoints = hf_download_endpoints();
+        for (i, endpoint) in endpoints.iter().enumerate() {
+            let label = if i == 0 { "primary" } else { "fallback" };
             tracing::info!("  Downloading model via {}: {}...", label, endpoint);
 
             match Self::download_model(endpoint, config).await {
@@ -224,8 +248,9 @@ impl CandleEmbedder {
 
         let mut last_err = None;
 
-        for (i, endpoint) in HF_ENDPOINTS.iter().enumerate() {
-            let label = if i == 0 { "primary" } else { "mirror" };
+        let endpoints = hf_download_endpoints();
+        for (i, endpoint) in endpoints.iter().enumerate() {
+            let label = if i == 0 { "primary" } else { "fallback" };
             tracing::info!("  Trying {}: {}...", label, endpoint);
 
             match Self::download_model(endpoint, &config).await {
@@ -414,3 +439,5 @@ impl Embedder for CandleEmbedder {
         self.embed_batch(texts)
     }
 }
+
+
