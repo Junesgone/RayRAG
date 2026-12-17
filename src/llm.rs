@@ -1921,6 +1921,60 @@ pub(crate) async fn wait_replicate_prediction(
     anyhow::bail!("Replicate prediction did not finish within 10 minutes. {REPLICATE_GUIDANCE}")
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LlmRetrySettings {
+    max_retries: usize,
+    base_delay: f64,
+}
+
+fn parse_llm_retry_settings(
+    max_retries_env: Option<&str>,
+    base_delay_env: Option<&str>,
+) -> Result<LlmRetrySettings> {
+    let max_retries = match max_retries_env.map(str::trim).filter(|value| !value.is_empty()) {
+        None => 5,
+        Some(value) => value.parse::<usize>().map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid LLM_MAX_RETRIES {value:?}: {error}. Expected a non-negative integer (default 5)."
+            )
+        })?,
+    };
+    let base_delay = match base_delay_env
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => 2.0,
+        Some(value) => {
+            let parsed = value.parse::<f64>().map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid LLM_BASE_DELAY {value:?}: {error}. Expected a non-negative number of seconds (default 2.0)."
+                )
+            })?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                anyhow::bail!(
+                    "Invalid LLM_BASE_DELAY {value:?}: expected a finite non-negative number of seconds (default 2.0)."
+                );
+            }
+            parsed
+        }
+    };
+    Ok(LlmRetrySettings {
+        max_retries,
+        base_delay,
+    })
+}
+
+fn llm_retry_settings() -> Result<LlmRetrySettings> {
+    let max_retries = std::env::var("LLM_MAX_RETRIES").ok();
+    let base_delay = std::env::var("LLM_BASE_DELAY").ok();
+    parse_llm_retry_settings(max_retries.as_deref(), base_delay.as_deref())
+}
+
+/// RAGFlow retries only RATE_LIMIT (429) and SERVER_ERROR (5xx) responses.
+fn llm_should_retry_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error()
+}
+
 impl LlmClient {
     /// Create a new LLM client.
     ///
@@ -2852,28 +2906,72 @@ impl LlmClient {
     }
 
     async fn send_chat_request(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
+        let settings = llm_retry_settings()?;
+        self.send_chat_request_with_retry(body, settings).await
+    }
+
+    /// OpenAI-compatible chat request with RAGFlow's retry policy
+    /// (`LLM_MAX_RETRIES`, default 5; `LLM_BASE_DELAY`, default 2.0): rate-limit
+    /// (429) and 5xx responses are retried with the upstream delay
+    /// `base_delay * uniform(10, 150)`; other errors fail immediately.
+    async fn send_chat_request_with_retry(
+        &self,
+        body: &serde_json::Value,
+        settings: LlmRetrySettings,
+    ) -> Result<serde_json::Value> {
+        use rand::Rng;
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
         let (url, azure_auth) = chat_endpoint_for(
             &self.config.api_base,
             &self.config.model,
             &self.config.api_key,
         );
-        let mut request = self.client.post(url).json(body);
-        if let Some((header, value)) = azure_auth {
-            if !value.is_empty() {
-                request = request.header(header, value);
+        let mut last_error = None;
+        for attempt in 0..=settings.max_retries {
+            let mut request = self.client.post(url.clone()).json(body);
+            if let Some((header, value)) = &azure_auth {
+                if !value.is_empty() {
+                    request = request.header(*header, value.as_str());
+                }
+            } else {
+                request = request.bearer_auth(&self.config.api_key);
             }
-        } else {
-            request = request.bearer_auth(&self.config.api_key);
-        }
-        let resp = request.send().await?;
-
-        if !resp.status().is_success() {
+            let resp = request.send().await?;
             let status = resp.status();
+            if status.is_success() {
+                return Ok(resp.json().await?);
+            }
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("LLM API error ({}): {}", status, text);
+            if llm_should_retry_status(status) && attempt < settings.max_retries {
+                let code = if status.as_u16() == 429 {
+                    "RATE_LIMIT_EXCEEDED"
+                } else {
+                    "SERVER_ERROR"
+                };
+                let delay = settings.base_delay * rand::rng().random_range(10.0..150.0);
+                tracing::warn!(
+                    "Error: {code}. Retrying in {delay:.2} seconds... (Attempt {}/{})",
+                    attempt + 1,
+                    settings.max_retries
+                );
+                last_error = Some(format!("LLM API error ({status}): {text}"));
+                if delay > 0.0 {
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(delay)).await;
+                }
+                continue;
+            }
+            if llm_should_retry_status(status) && attempt >= settings.max_retries {
+                anyhow::bail!(
+                    "LLM API error ({status}) after {} attempts: {text}",
+                    attempt + 1
+                );
+            }
+            anyhow::bail!("LLM API error ({status}): {text}");
         }
-        Ok(resp.json().await?)
+        anyhow::bail!(
+            "{}",
+            last_error.unwrap_or_else(|| "LLM API request failed".to_string())
+        )
     }
 
     /// Model name of this client (RAGFlow `Base.model_name`).

@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.68] - 2026-12-18
+
+LLM chat retry policy.
+
+### OpenAI-compatible chat retries
+
+- **`LLM_MAX_RETRIES` / `LLM_BASE_DELAY`**: non-streaming OpenAI-compatible chat
+  requests now apply RAGFlow's retry policy (defaults 5 retries and 2.0 seconds
+  base delay). Rate-limit (429) and server (5xx) responses are retried with
+  upstream's `base_delay * uniform(10, 150)` delay, logging
+  `Error: RATE_LIMIT_EXCEEDED` / `SERVER_ERROR` warnings and failing after the
+  final attempt with the attempt count; other 4xx responses fail immediately.
+  Invalid env values fail with a clear message instead of silent fallback.
+- **Config/template**: `.env.example` documents both variables;
+  `docker-compose.yml` forwards them with defaults; the internal parameter
+  registry was regenerated (215 env vars, 420 routes).
+- **Docs**: the chat coverage row records the implemented retry policy.
+- **Tests**: added retry settings/status classification tests and a mock HTTP
+  test (two 500s then success, and a 400 that is not retried). Full library
+  suite 2,758 passed.
+
 ## [0.130.67] - 2026-12-18
 
 Rerank token-limit mode.
