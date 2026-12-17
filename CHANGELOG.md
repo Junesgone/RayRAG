@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.73] - 2026-12-18
+
+GraphRAG extraction concurrency and error budget envs.
+
+### GraphRAG extraction limits
+
+- **`MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK`**: GraphRAG per-document
+  extraction now reads the concurrency limit from this environment variable
+  (default 10, matching upstream `extractor.py`).
+- **`GRAPHRAG_MAX_ERRORS`**: per-document extraction error budget now comes
+  from `GRAPHRAG_MAX_ERRORS` (default 3). Invalid or zero values for both log
+  an error and fall back to the default instead of silently misbehaving.
+- **Template/docs**: `.env.example` documents both variables;
+  `docker-compose.yml` forwards them; the internal parameter registry was
+  regenerated (221 env vars, 420 routes); the GraphRAG extractor coverage row
+  records the new env reads.
+- **Tests**: added a parsing test for defaults/positive/invalid values. Full
+  library suite 2,764 passed.
+
 ## [0.130.72] - 2026-12-18
 
 RAGFlow concurrency and task-log env compatibility.

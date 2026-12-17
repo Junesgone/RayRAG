@@ -262,6 +262,46 @@ pub fn build_subgraph(
     (graph, ignored)
 }
 
+/// Parse a positive integer env value; invalid/zero values log an error and
+/// fall back to the default (never silently accept a typo).
+fn parse_graphrag_usize(label: &str, raw: Option<&str>, default: usize) -> usize {
+    let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<usize>() {
+        Ok(value) if value >= 1 => value,
+        Ok(_) => {
+            tracing::error!(
+                "Invalid {label}={raw:?}: expected a positive integer; using {default}"
+            );
+            default
+        }
+        Err(error) => {
+            tracing::error!(
+                "Invalid {label}={raw:?}: {error}. Expected a positive integer; using {default}"
+            );
+            default
+        }
+    }
+}
+
+/// Upstream `MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK` (extractor.py, default 10).
+fn graphrag_max_concurrency() -> usize {
+    let raw = std::env::var("MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK").ok();
+    parse_graphrag_usize(
+        "MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK",
+        raw.as_deref(),
+        MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK,
+    )
+}
+
+/// Upstream `GRAPHRAG_MAX_ERRORS` (extractor.py, default 3).
+fn graphrag_max_errors() -> usize {
+    let raw = std::env::var("GRAPHRAG_MAX_ERRORS").ok();
+    let default = 3;
+    parse_graphrag_usize("GRAPHRAG_MAX_ERRORS", raw.as_deref(), default)
+}
+
 /// Run the full per-doc pipeline (extraction → subgraph) — mirrors
 /// `run_graphrag`'s generate_subgraph step without storage hooks.
 pub async fn run_doc_pipeline(
@@ -272,6 +312,8 @@ pub async fn run_doc_pipeline(
     language: &str,
 ) -> Result<(EntityGraph, usize)> {
     let extractor = GraphExtractor::new();
+    let max_concurrency = graphrag_max_concurrency();
+    let max_errors = graphrag_max_errors();
     let results = extract_chunks(
         &extractor,
         llm,
@@ -279,8 +321,8 @@ pub async fn run_doc_pipeline(
         chunks,
         entity_types,
         language,
-        MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK,
-        3,
+        max_concurrency,
+        max_errors,
     )
     .await?;
     Ok(build_subgraph(&results, doc_id, entity_types))
