@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.58] - 2026-12-17
+
+Generic REST API data source.
+
+### REST API data source
+
+- **REST API connector**: implemented `RestApiConnector` in
+  `src/data_source/rest_api.rs` — configurable URL/method/headers/query
+  params, auth (`none`/`api_key_header`/`bearer`/`basic`), `items_path` item
+  extraction, `id_field` hashing, `content_fields` (HTML stripped, joined) and
+  `metadata_fields` mapping, `poll_timestamp_field`, page/offset/cursor
+  pagination (page/offset/cursor params, `next_cursor_path`,
+  `has_next_page_field`, `max_pages`), JSON `request_body` and body methods.
+- **Wiring**: form fields `url`, `method`, headers/query params, auth config,
+  credentials, field lists and pagination config map onto the source record;
+  connect, file preview and sync use the REST API connector.
+- **Tests**: added a mock REST API test (bearer auth, custom header/query
+  param, `data.items` extraction, page pagination with `page_size=1`, HTML
+  stripping, content/metadata mapping, hashed ids) and a config mapping test.
+  Full library suite 2,741 passed.
+
 ## [0.130.57] - 2026-12-17
 
 Salesforce CRM records data source.
