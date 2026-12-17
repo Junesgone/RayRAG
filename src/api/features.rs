@@ -4764,6 +4764,10 @@ fn default_task_type() -> String {
 
 const TASK_MAX_LOG_LENGTH: usize = 3000;
 
+fn task_max_log_length() -> usize {
+    crate::api::joint_services::task_max_log_length()
+}
+
 /// File-backed task state. Workers atomically claim pending or lease-expired
 /// tasks; a stale worker cannot renew or commit through a newer worker's lease.
 pub struct TaskQueue {
@@ -5444,10 +5448,11 @@ fn append_task_message(current: &mut String, message: &str) {
         current.push('\n');
         current.push_str(message);
     }
-    if current.len() <= TASK_MAX_LOG_LENGTH {
+    let max_length = task_max_log_length();
+    if current.len() <= max_length {
         return;
     }
-    let cutoff = current.len() - TASK_MAX_LOG_LENGTH;
+    let cutoff = current.len() - max_length;
     let boundary = current[cutoff..]
         .find('\n')
         .map(|offset| cutoff + offset + 1)

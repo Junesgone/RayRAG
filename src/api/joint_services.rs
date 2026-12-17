@@ -1942,6 +1942,32 @@ pub fn connector_resume(
 /// columns under 64 KiB.
 pub const TASK_MAX_LOG_LENGTH: usize = 3000;
 
+/// Parse `TASK_MAX_LOG_LENGTH` (upstream `int(os.environ.get(..., 3000))`).
+pub fn parse_task_max_log_length(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => text.parse::<usize>().map(Some).map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid TASK_MAX_LOG_LENGTH {text:?}: {error}. Expected a non-negative integer (default 3000)."
+            )
+        }),
+    }
+}
+
+/// Effective task log length: `TASK_MAX_LOG_LENGTH` when set and valid,
+/// otherwise the upstream default 3000; invalid values are logged and fall back.
+pub fn task_max_log_length() -> usize {
+    let value = std::env::var("TASK_MAX_LOG_LENGTH").ok();
+    match parse_task_max_log_length(value.as_deref()) {
+        Ok(Some(length)) => length,
+        Ok(None) => TASK_MAX_LOG_LENGTH,
+        Err(error) => {
+            tracing::error!("{error}; falling back to {TASK_MAX_LOG_LENGTH}");
+            TASK_MAX_LOG_LENGTH
+        }
+    }
+}
+
 /// `task_service.trim_header_by_lines` — drop leading lines until the tail
 /// fits `max_length`; return the text unchanged when it already fits.
 pub fn trim_header_by_lines(text: &str, max_length: usize) -> String {

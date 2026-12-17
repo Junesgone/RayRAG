@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.72] - 2026-12-18
+
+RAGFlow concurrency and task-log env compatibility.
+
+### Concurrency and task logs
+
+- **`MAX_CONCURRENT_TASKS`**: accepted as RAGFlow's compatible alias for
+  document-ingestion concurrency when `RAYRAG_MAX_CONCURRENT_TASKS` is unset
+  (positive integer; invalid/zero values log an error and fall back to the
+  host-derived limit). `RAYRAG_MAX_CONCURRENT_TASKS` keeps precedence.
+- **`TASK_MAX_LOG_LENGTH`**: task progress logs now honour RAGFlow's
+  `TASK_MAX_LOG_LENGTH` (default 3000; invalid values log an error and fall
+  back), used by both the task queue trimming and service helpers.
+- **Template/docs**: `.env.example` documents both variables;
+  `docker-compose.yml` forwards them; the internal parameter registry was
+  regenerated (219 env vars, 420 routes).
+- **Tests**: added parsing tests for the concurrency override and task-log
+  length helpers. Full library suite 2,763 passed.
+
 ## [0.130.71] - 2026-12-18
 
 HF_ENDPOINT support for local Candle embeddings.

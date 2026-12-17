@@ -4215,13 +4215,36 @@ fn start_document_task_dispatcher(state: Arc<AppState>) {
 /// small NAS does not run the workstation default and a large host is not throttled
 /// by it. `DEFAULT_MAX_CONCURRENT_DOCUMENT_TASKS` remains the fallback when the host
 /// cannot be measured.
+fn parse_positive_concurrency(label: &str, value: Option<&str>) -> Option<usize> {
+    let value = value.map(str::trim).filter(|text| !text.is_empty())?;
+    match value.parse::<usize>() {
+        Ok(parsed) if parsed > 0 => Some(parsed),
+        Ok(_) => {
+            tracing::error!("Invalid {label}={value:?}: expected a positive integer; ignoring it");
+            None
+        }
+        Err(error) => {
+            tracing::error!(
+                "Invalid {label}={value:?}: {error}. Expected a positive integer; ignoring it"
+            );
+            None
+        }
+    }
+}
+
 fn max_concurrent_document_tasks() -> usize {
-    if let Some(explicit) = std::env::var("RAYRAG_MAX_CONCURRENT_TASKS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
+    let explicit = std::env::var("RAYRAG_MAX_CONCURRENT_TASKS").ok();
+    if let Some(value) =
+        parse_positive_concurrency("RAYRAG_MAX_CONCURRENT_TASKS", explicit.as_deref())
     {
-        return explicit;
+        return value;
+    }
+    // RAGFlow's task_executor_limiter.py / sync_data_source.py use
+    // MAX_CONCURRENT_TASKS (default 5); accept it as a compatible alias when
+    // RayRAG's own override is absent.
+    let ragflow = std::env::var("MAX_CONCURRENT_TASKS").ok();
+    if let Some(value) = parse_positive_concurrency("MAX_CONCURRENT_TASKS", ragflow.as_deref()) {
+        return value;
     }
     let resources = crate::host_resources::HostResources::detect();
     let gpus = crate::host_resources::gpu_summary(&crate::host_resources::detect_gpus());
