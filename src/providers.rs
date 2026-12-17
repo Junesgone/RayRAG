@@ -177,7 +177,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "BAAI/bge-reranker-v2-m3",
             "Qwen/Qwen2.5-VL-72B",
         ],
-        note: "硅基流动: 聚合开源模型, chat/embedding/rerank/视觉全支持, 国内直连（embedding 走 /embeddings 兼容接口，float 格式与 bge 截断）",
+        note: "硅基流动: 聚合开源模型, chat/embedding/rerank/视觉全支持, 国内直连（embedding 走 /embeddings 兼容接口，float 格式与 bge 截断；rerank 附带 return_documents/max_chunks_per_doc/overlap_tokens）",
     },
     ProviderPreset {
         id: "Moonshot",

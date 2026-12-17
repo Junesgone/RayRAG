@@ -230,6 +230,9 @@ enum RerankProtocol {
     /// BaiduYiyan/Wenxin Workshop rerank: AK/SK OAuth token or access token,
     /// POST `.../wenxinworkshop/reranker/{model}` with `results`.
     Baidu,
+    /// SiliconFlow rerank: `/rerank` with upstream's extra payload fields
+    /// (`return_documents`, `max_chunks_per_doc`, `overlap_tokens`).
+    SiliconFlow,
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -302,6 +305,9 @@ impl RemoteReranker {
                 .contains("wenxinworkshop")
         {
             return RerankProtocol::Baidu;
+        }
+        if self.base_url.to_ascii_lowercase().contains("siliconflow") {
+            return RerankProtocol::SiliconFlow;
         }
         // An MWS project root (`/projects/<project>`) is unambiguous; upstream
         // `MWSRerank` addresses `/cohere/v2/rerank` under it.
@@ -825,6 +831,15 @@ impl Reranker for RemoteReranker {
                 "documents": documents,
                 "top_k": documents.len(),
             }),
+            RerankProtocol::SiliconFlow => serde_json::json!({
+                "model": self.model.clone().unwrap_or_default(),
+                "query": query,
+                "documents": documents,
+                "top_n": documents.len(),
+                "return_documents": false,
+                "max_chunks_per_doc": 1024,
+                "overlap_tokens": 80,
+            }),
             RerankProtocol::Bedrock | RerankProtocol::Baidu => {
                 unreachable!("Bedrock/Baidu are dispatched before the HTTP body")
             }
@@ -872,7 +887,7 @@ impl Reranker for RemoteReranker {
         }
 
         let mut ranked = match protocol {
-            RerankProtocol::OpenAi | RerankProtocol::Voyage => {
+            RerankProtocol::OpenAi | RerankProtocol::Voyage | RerankProtocol::SiliconFlow => {
                 parse_rerank_results(&json, documents.len())?
             }
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,

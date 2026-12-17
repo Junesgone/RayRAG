@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.66] - 2026-12-17
+
+SiliconFlow rerank payload parity.
+
+### Rerank provider payloads
+
+- **SiliconFlow rerank**: added a `SiliconFlow` rerank protocol detected from
+  the base host; requests to `/rerank` (or the configured `/rerank` endpoint)
+  now include upstream `SILICONFLOWRerank`'s extra fields —
+  `return_documents: false`, `max_chunks_per_doc: 1024` and
+  `overlap_tokens: 80` — in addition to `model`/`query`/`documents`/`top_n`,
+  with the standard results parsing and sorting.
+- **Docs**: the rerank coverage note and the SILICONFLOW preset note now record
+  these payload fields.
+- **Tests**: added a SiliconFlow rerank mock test (Bearer auth, base-host
+  detection, payload fields, result ordering). Full library suite 2,755 passed.
+
 ## [0.130.65] - 2026-12-17
 
 Docling ML feature wiring.
