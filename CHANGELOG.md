@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.75] - 2026-12-18
+
+PIPELINE_OPERATION_LOG_LIMIT log pruning.
+
+### Ingestion-log retention
+
+- **`PIPELINE_OPERATION_LOG_LIMIT`**: per-dataset ingestion logs now prune to
+  the latest N entries (RAGFlow's `PipelineOperationLogService.create`, default
+  1000; 0 keeps none for that dataset). Older rows are removed when new logs
+  arrive, and invalid environment values log an error and fall back to 1000.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (223 env vars, 420 routes).
+- **Tests**: added parsing and pruning tests (latest-per-dataset retention,
+  isolation between datasets, limit zero). Full library suite 2,767 passed.
+
 ## [0.130.74] - 2026-12-18
 
 MAX_FILE_NUM_PER_USER quota enforcement.

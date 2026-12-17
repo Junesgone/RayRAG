@@ -100,6 +100,32 @@ pub struct IngestionLogStore {
     save_lock: Mutex<()>,
 }
 
+/// Parse RAGFlow's `PIPELINE_OPERATION_LOG_LIMIT` (default 1000 per dataset).
+fn parse_pipeline_operation_log_limit(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => text.parse::<usize>().map(Some).map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid PIPELINE_OPERATION_LOG_LIMIT {text:?}: {error}. Expected a non-negative integer (default 1000)."
+            )
+        }),
+    }
+}
+
+/// Effective per-dataset log cap; invalid values are reported and fall back to
+/// the upstream default 1000.
+fn pipeline_operation_log_limit() -> usize {
+    let raw = std::env::var("PIPELINE_OPERATION_LOG_LIMIT").ok();
+    match parse_pipeline_operation_log_limit(raw.as_deref()) {
+        Ok(Some(limit)) => limit,
+        Ok(None) => 1000,
+        Err(error) => {
+            tracing::error!("{error}; falling back to 1000");
+            1000
+        }
+    }
+}
+
 impl IngestionLogStore {
     pub fn new(path: &str) -> anyhow::Result<Self> {
         let path = PathBuf::from(path);
@@ -148,8 +174,39 @@ impl IngestionLogStore {
     }
 
     pub fn insert(&self, log: IngestionLog) -> anyhow::Result<IngestionLog> {
+        self.insert_with_limit(log, pipeline_operation_log_limit())
+    }
+
+    fn insert_with_limit(&self, log: IngestionLog, limit: usize) -> anyhow::Result<IngestionLog> {
+        let kb_id = log.kb_id.clone();
         let mut guard = self.logs.write().unwrap();
         guard.push(log.clone());
+        // Upstream PipelineOperationLogService.create keeps only the latest
+        // PIPELINE_OPERATION_LOG_LIMIT rows per kb_id (default 1000).
+        if limit > 0 {
+            let mut same_kb: Vec<(usize, u64)> = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.kb_id == kb_id)
+                .map(|(index, entry)| (index, entry.create_time))
+                .collect();
+            if same_kb.len() > limit {
+                same_kb.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+                let keep: std::collections::HashSet<usize> = same_kb
+                    .iter()
+                    .take(limit)
+                    .map(|(index, _)| *index)
+                    .collect();
+                let mut index = 0usize;
+                guard.retain(|entry| {
+                    let current = index;
+                    index += 1;
+                    entry.kb_id != kb_id || keep.contains(&current)
+                });
+            }
+        } else if limit == 0 {
+            guard.retain(|entry| entry.kb_id != kb_id);
+        }
         let snapshot = guard.clone();
         drop(guard);
         let _save_guard = self.save_lock.lock().unwrap();
