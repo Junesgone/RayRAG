@@ -3,8 +3,8 @@
 
 use crate::data_source::{
     AsanaConnector, BitbucketConnector, DiscordConnector, DropboxConnector, GitHubConnector,
-    GitLabConnector, OneDriveConnector, OutlookConnector, SeafileConnector, SharePointConnector,
-    SlackConnector, SourceOptions, TeamsConnector, ZendeskConnector,
+    GitLabConnector, JiraConnector, OneDriveConnector, OutlookConnector, SeafileConnector,
+    SharePointConnector, SlackConnector, SourceOptions, TeamsConnector, ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -1391,7 +1391,7 @@ pub(crate) async fn perform_sync(
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
             "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
-            | "onedrive" | "sharepoint" | "outlook" | "slack" | "discord" | "teams" => {
+            | "onedrive" | "sharepoint" | "outlook" | "slack" | "discord" | "teams" | "jira" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
@@ -1405,7 +1405,8 @@ pub(crate) async fn perform_sync(
                     "outlook" => OutlookConnector::new().fetch(&options).await,
                     "slack" => SlackConnector::new().fetch(&options).await,
                     "discord" => DiscordConnector::new().fetch(&options).await,
-                    _ => TeamsConnector::new().fetch(&options).await,
+                    "teams" => TeamsConnector::new().fetch(&options).await,
+                    _ => JiraConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1772,6 +1773,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "jira" => {
+            crate::data_source::JiraConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1922,6 +1928,11 @@ pub async fn list_data_source_files(
         }
         "teams" => {
             crate::data_source::TeamsConnector::new()
+                .list_files(&options)
+                .await
+        }
+        "jira" => {
+            crate::data_source::JiraConnector::new()
                 .list_files(&options)
                 .await
         }

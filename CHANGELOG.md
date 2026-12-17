@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.55] - 2026-12-17
+
+Jira issues, comments and attachments data source.
+
+### Jira data source
+
+- **Jira connector**: implemented `JiraConnector` in `src/data_source/jira.rs` —
+  Jira Cloud enhanced JQL search (`/rest/api/3/search/jql` with `nextPageToken`)
+  and Server/DC search (`/rest/api/2/search` with `startAt`/`total`), Basic or
+  Bearer (scoped token) authentication, JQL building from `jql_query` or
+  `project_key` plus `labels_to_skip` and default ordering, RAGFlow-style issue
+  Markdown (metadata block, description, comments honoring the email
+  blacklist, attachments list), optional attachment downloads with a size
+  limit, `{issue_url}#attachment-{id}` ids and issue metadata.
+- **Wiring**: form fields (`base_url`, `project_key`, `jql_query`,
+  `include_comments`, `include_attachments`, `labels_to_skip`,
+  `comment_email_blacklist`, `is_cloud`, `scoped_token`, credentials) stay
+  available to the connector; connect, file preview and sync use the Jira
+  connector.
+- **Tests**: added a mock Jira test (Basic auth header, server search query,
+  issue Markdown sections, comment/attachment mapping, attachment download)
+  plus JQL building and config mapping tests. Full library suite 2,735 passed.
+
 ## [0.130.54] - 2026-12-17
 
 Microsoft Teams channel conversations data source.
