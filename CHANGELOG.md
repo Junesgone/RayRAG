@@ -2,6 +2,33 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.61] - 2026-12-17
+
+Native DashScope and SiliconFlow embeddings.
+
+### Embedding providers
+
+- **DashScope / Tongyi-Qianwen native embeddings**: `embed_dashscope` calls
+  `{native}/services/embeddings/text-embedding/text-embedding` in batches of
+  four with `input.texts` and `parameters.text_type` (`document` for documents,
+  `query` for queries), resolves known DashScope intl/CN hosts onto their native
+  `/api/v1` root, preserves an explicit native endpoint, retries 408/429/5xx up
+  to three times, surfaces DashScope's JSON error message, and orders results by
+  `text_index` with count/duplicate/range/dimension validation.
+- **SiliconFlow embeddings**: `embed_siliconflow` normalizes bases to
+  `/embeddings`, whitelists blank inputs to a single space, truncates
+  `bge-large-zh/en-v1.5` (approx. 256 tokens) and `BAAI/bge-m3`/`Pro/BAAI/bge-m3`
+  (approx. 4096 tokens), sends `encoding_format: "float"` and validates the
+  standard embedding response.
+- **Routing/notes**: provider dispatch selects the native protocols for
+  Tongyi-Qianwen/QWen and SILICONFLOW; provider preset notes and the embedding
+  coverage row now describe the implemented protocols (BaiduYiyan native
+  remains pending).
+- **Tests**: added DashScope mock tests (Bearer auth, model, text_type
+  document/query, text_index ordering, parsing validation) and a SiliconFlow
+  mock test (base normalization, blank input, float format, auth). Full library
+  suite 2,750 passed.
+
 ## [0.130.60] - 2026-12-17
 
 IMAP email data source.

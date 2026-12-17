@@ -177,7 +177,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "BAAI/bge-reranker-v2-m3",
             "Qwen/Qwen2.5-VL-72B",
         ],
-        note: "硅基流动: 聚合开源模型, chat/embedding/rerank/视觉全支持, 国内直连",
+        note: "硅基流动: 聚合开源模型, chat/embedding/rerank/视觉全支持, 国内直连（embedding 走 /embeddings 兼容接口，float 格式与 bge 截断）",
     },
     ProviderPreset {
         id: "Moonshot",
@@ -232,7 +232,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "gte-rerank-v2",
             "qwen3-rerank",
         ],
-        note: "阿里云百炼/通义千问: DashScope compatible-mode OpenAI 兼容（rerank 走原生 TextReRank 接口；验证 rerank 走原生接口）",
+        note: "阿里云百炼/通义千问: chat 走 compatible-mode OpenAI 兼容；embedding 走原生 TextEmbedding 接口；rerank 走原生 TextReRank 接口",
     },
     ProviderPreset {
         id: "VolcEngine",

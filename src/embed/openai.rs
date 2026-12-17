@@ -518,6 +518,215 @@ impl OpenAIEmbedder {
         Ok(ordered)
     }
 
+    fn is_qwen_provider(provider: Option<&str>) -> bool {
+        provider.is_some_and(|name| {
+            name.eq_ignore_ascii_case("Tongyi-Qianwen")
+                || name.eq_ignore_ascii_case("Tongyi")
+                || name.eq_ignore_ascii_case("QWen")
+        })
+    }
+
+    fn is_siliconflow_provider(provider: Option<&str>, api_base: &str) -> bool {
+        provider.is_some_and(|name| name.eq_ignore_ascii_case("SILICONFLOW"))
+            || api_base.to_ascii_lowercase().contains("api.siliconflow.cn")
+    }
+
+    /// Resolve the DashScope native text-embedding endpoint from the configured
+    /// base. Known DashScope hosts map to their native /api/v1 root (intl vs
+    /// CN); an explicit native endpoint is preserved; any other base falls back
+    /// to the CN native root, matching the dashscope SDK default.
+    fn dashscope_embed_url(api_base: &str) -> String {
+        let base = api_base.trim().trim_end_matches('/');
+        if base.ends_with("/services/embeddings/text-embedding/text-embedding") {
+            return base.to_string();
+        }
+        let lower = base.to_ascii_lowercase();
+        if lower.contains("dashscope-intl.aliyuncs.com") {
+            return "https://dashscope-intl.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding".to_string();
+        }
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
+            .to_string()
+    }
+
+    fn truncate_embedding_text(input: &str, max_chars: usize) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return " ".to_string();
+        }
+        if input.chars().count() > max_chars {
+            input.chars().take(max_chars).collect()
+        } else {
+            input.to_string()
+        }
+    }
+
+    fn siliconflow_embed_url(api_base: &str) -> String {
+        let base = api_base.trim().trim_end_matches('/');
+        if base.contains("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        }
+    }
+
+    /// DashScope/QWen native text embedding (upstream QWenEmbed):
+    /// POST {native}/services/embeddings/text-embedding/text-embedding in
+    /// batches of four with input.texts and parameters.text_type, retrying
+    /// 408/429/5xx up to three times and ordering results by text_index.
+    async fn embed_dashscope(
+        &self,
+        texts: &[&str],
+        text_type: &'static str,
+    ) -> Result<Vec<Vec<f32>>> {
+        let url = Self::dashscope_embed_url(&self.api_base);
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(4) {
+            let request = DashScopeEmbedRequest {
+                model: self.model.clone(),
+                input: DashScopeEmbedInput {
+                    texts: batch
+                        .iter()
+                        .map(|text| {
+                            let cleaned = Self::truncate_embedding_text(text, 8192);
+                            let truncated: String = cleaned.chars().take(2048).collect();
+                            truncated
+                        })
+                        .collect(),
+                },
+                parameters: DashScopeEmbedParameters { text_type },
+            };
+            let mut last_error = None;
+            let mut response = None;
+            for attempt in 0..3 {
+                match self
+                    .client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .json(&request)
+                    .send()
+                    .await
+                {
+                    Ok(value) => {
+                        let status = value.status();
+                        if status.as_u16() == 408
+                            || status.as_u16() == 429
+                            || status.is_server_error()
+                        {
+                            last_error = Some(format!(
+                                "DashScope embedding API returned HTTP {status}. {GUIDANCE}"
+                            ));
+                            if attempt < 2 {
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                continue;
+                            }
+                            anyhow::bail!("{}", last_error.unwrap_or_default());
+                        }
+                        response = Some(value);
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = Some(format!(
+                            "DashScope embedding request failed: {}. {GUIDANCE}",
+                            error.without_url()
+                        ));
+                        if attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        anyhow::bail!("{}", last_error.unwrap_or_default());
+                    }
+                }
+            }
+            let Some(response) = response else {
+                anyhow::bail!(
+                    "{}",
+                    last_error.unwrap_or_else(|| "DashScope embedding request failed".into())
+                );
+            };
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "DashScope embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "DashScope embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                let message = body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("code").and_then(Value::as_str))
+                    .unwrap_or("unknown error");
+                anyhow::bail!(
+                    "DashScope embedding API returned HTTP {status}: {message}. {GUIDANCE}"
+                );
+            }
+            vectors.extend(
+                parse_dashscope_embeddings(&body, batch.len())
+                    .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?,
+            );
+        }
+        Ok(vectors)
+    }
+
+    /// SiliconFlow embeddings (upstream SILICONFLOWEmbed): normalize the base
+    /// to /embeddings, whitelist blank inputs to a single space, truncate
+    /// BAAI bge-large (256 tokens) / bge-m3 (4096 tokens) with an approximate
+    /// four-characters-per-token budget and send encoding_format float.
+    async fn embed_siliconflow(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = Self::siliconflow_embed_url(&self.api_base);
+        let max_chars = if self.model.ends_with("bge-large-zh-v1.5")
+            || self.model.ends_with("bge-large-en-v1.5")
+        {
+            1024
+        } else if self.model == "BAAI/bge-m3" || self.model == "Pro/BAAI/bge-m3" {
+            16384
+        } else {
+            usize::MAX
+        };
+        let request = SiliconFlowEmbedRequest {
+            model: self.model.clone(),
+            input: texts
+                .iter()
+                .map(|text| Self::truncate_embedding_text(text, max_chars))
+                .collect(),
+            encoding_format: "float",
+        };
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "SiliconFlow embedding request failed: {}. {GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "SiliconFlow embedding API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "SiliconFlow embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            anyhow::bail!("SiliconFlow embedding API returned HTTP {status}. {GUIDANCE}");
+        }
+        parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
+    }
+
     pub fn new(api_base: &str, api_key: &str, model: &str) -> Self {
         Self {
             // Model calls get a short, explicit timeout instead of the process-wide
@@ -980,6 +1189,16 @@ impl Embedder for OpenAIEmbedder {
                 return self.embed_tei_at(&url, texts).await;
             }
         }
+        if Self::is_qwen_provider(self.provider.as_deref())
+            || self
+                .api_base
+                .ends_with("/services/embeddings/text-embedding/text-embedding")
+        {
+            return self.embed_dashscope(texts, "document").await;
+        }
+        if Self::is_siliconflow_provider(self.provider.as_deref(), &self.api_base) {
+            return self.embed_siliconflow(texts).await;
+        }
         if is_replicate_embed_base(&self.api_base, self.provider.as_deref()) {
             return self.embed_replicate(texts).await;
         }
@@ -1011,6 +1230,18 @@ impl Embedder for OpenAIEmbedder {
                 "search_document"
             };
             let mut vectors = self.embed_bedrock_with(&[text], key, input_type).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if Self::is_qwen_provider(self.provider.as_deref())
+            || self
+                .api_base
+                .ends_with("/services/embeddings/text-embedding/text-embedding")
+        {
+            let mut vectors = self.embed_dashscope(&[text], "query").await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if Self::is_siliconflow_provider(self.provider.as_deref(), &self.api_base) {
+            let mut vectors = self.embed_siliconflow(&[text]).await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
         if is_cohere_embed_base(&self.api_base) {
@@ -1081,6 +1312,89 @@ impl OpenAIEmbedder {
         })?;
         parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
     }
+}
+
+#[derive(Serialize)]
+struct DashScopeEmbedRequest {
+    model: String,
+    input: DashScopeEmbedInput,
+    parameters: DashScopeEmbedParameters,
+}
+
+#[derive(Serialize)]
+struct DashScopeEmbedInput {
+    texts: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DashScopeEmbedParameters {
+    text_type: &'static str,
+}
+
+#[derive(Serialize)]
+struct SiliconFlowEmbedRequest {
+    model: String,
+    input: Vec<String>,
+    encoding_format: &'static str,
+}
+
+/// Parse DashScope output.embeddings into vectors ordered by text_index.
+fn parse_dashscope_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::bail;
+    let items = body
+        .pointer("/output/embeddings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!("DashScope embedding response is missing output.embeddings")
+        })?;
+    if items.len() != count {
+        bail!(
+            "DashScope embedding API returned {} items for {count} texts",
+            items.len()
+        );
+    }
+    let mut ordered = vec![Vec::new(); count];
+    let mut dimension = None;
+    for (position, item) in items.iter().enumerate() {
+        let index = item
+            .get("text_index")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(position);
+        if index >= count {
+            bail!("DashScope embedding item has an out-of-range text_index {index}");
+        }
+        let Some(values) = item.get("embedding").and_then(Value::as_array) else {
+            bail!("DashScope embedding item {position} has an invalid embedding");
+        };
+        let mut vector = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(number) = value.as_f64() else {
+                bail!("DashScope embedding item {position} has a non-numeric value");
+            };
+            vector.push(number as f32);
+        }
+        if vector.is_empty() {
+            bail!("DashScope embedding item {position} has an empty vector");
+        }
+        if let Some(expected) = dimension {
+            if vector.len() != expected {
+                bail!(
+                    "DashScope embedding API returned inconsistent vector dimensions at item {position}"
+                );
+            }
+        } else {
+            dimension = Some(vector.len());
+        }
+        if !ordered[index].is_empty() {
+            bail!("DashScope embedding response has duplicate text_index {index}");
+        }
+        ordered[index] = vector;
+    }
+    if ordered.iter().any(Vec::is_empty) {
+        bail!("DashScope embedding response is missing one or more text_index entries");
+    }
+    Ok(ordered)
 }
 
 
