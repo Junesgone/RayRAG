@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.54] - 2026-12-17
+
+Microsoft Teams channel conversations data source.
+
+### Teams data source
+
+- **Teams connector**: implemented `TeamsConnector` in `src/data_source/teams.rs`
+  — Microsoft Graph client-credentials token, `teams` validation and
+  pagination, team channel enumeration, channel post pagination, reply
+  expansion, and flattening each post + replies into one document
+  (`{team_id}__{channel_id}__{message_id}`, `{channel}: {snippet}` semantic
+  identifier, `.html`/`.txt` extension, `team`/`channel`/`web_url` metadata,
+  latest modified timestamp).
+- **Wiring**: form fields `credentials.tenant_id`, `credentials.client_id`,
+  `credentials.client_secret` stay available to the connector; connect, file
+  preview and sync use the Teams connector.
+- **Tests**: added a mock Teams test (client-credentials form, Graph Bearer,
+  teams/channels/messages/replies pagination, flattened blob, semantic
+  identifier and metadata) plus a config mapping test. Full library suite
+  2,732 passed.
+
 ## [0.130.53] - 2026-12-17
 
 Discord guild messages data source.

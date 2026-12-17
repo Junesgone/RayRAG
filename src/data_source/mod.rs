@@ -32,6 +32,8 @@ pub enum DocumentSource {
     Slack,
     /// Discord guild messages (RAGFlow `discord_connector.py`).
     Discord,
+    /// Microsoft Teams channel conversations (RAGFlow `teams_connector.py`).
+    Teams,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -80,6 +82,7 @@ impl DocumentSource {
             DocumentSource::Outlook => "outlook",
             DocumentSource::Slack => "slack",
             DocumentSource::Discord => "discord",
+            DocumentSource::Teams => "teams",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -111,6 +114,7 @@ impl DocumentSource {
             "outlook" => Some(DocumentSource::Outlook),
             "slack" => Some(DocumentSource::Slack),
             "discord" => Some(DocumentSource::Discord),
+            "teams" => Some(DocumentSource::Teams),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -220,6 +224,9 @@ pub use slack::SlackConnector;
 
 pub mod discord;
 pub use discord::DiscordConnector;
+
+pub mod teams;
+pub use teams::TeamsConnector;
 
 pub mod blob;
 pub mod form_fields;
