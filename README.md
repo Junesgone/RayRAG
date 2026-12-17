@@ -317,7 +317,9 @@ Entirely in Docker volumes: `rayrag-state` (files and business data), `rayrag-zv
 
 **Q8 — can it handle images and scanned PDFs?**
 The embedded Rust Docling converter is the default parser for PDF/DOCX/PPTX/XLSX/HTML/Markdown;
-it needs no Python and no model download for text-layer PDFs. Scanned PDFs and images additionally
+it needs no Python and no model download for text-layer PDFs. Building with the optional `docling-ml`
+Cargo feature enables Docling's full layout/TableFormer/OCR pipeline (install the Docling model files);
+scanned PDFs and images additionally
 need an OCR / vision model configured (`OCR` tab, or a `VLM` default model). Mainland-China OCR
 options include PaddleOCR, MinerU, SoMark, OpenDataLoader, a remote Docling service and OXR, or a
 local vision model. Knowledge bases impose no artificial per-file size or file-count cap; the host's disk and available memory are the practical bound.

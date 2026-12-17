@@ -427,9 +427,16 @@ pub fn convert_embedded(
         })?;
     // `pdf-text` is the pure-Rust PDF path compiled into RayRAG by default:
     // text layer, line reconstruction and page structure without ONNX models.
-    // Build with RayRAG's optional `docling-ml` feature to enable the layout /
-    // table / OCR pipeline when the model files are installed.
-    let converter = ::docling::DocumentConverter::new().text_layer_only(true);
+    let converter = ::docling::DocumentConverter::new();
+    #[cfg(feature = "docling-ml")]
+    let converter = {
+        // The optional `docling-ml` feature turns on the full layout,
+        // TableFormer and OCR pipeline (requires the Docling model files);
+        // `text_layer_only(false)` restores docling's default full conversion.
+        converter.text_layer_only(false)
+    };
+    #[cfg(not(feature = "docling-ml"))]
+    let converter = converter.text_layer_only(true);
     let result = converter.convert(source).map_err(|error| {
         anyhow::anyhow!(
             "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the optional docling-ml build with OCR models."

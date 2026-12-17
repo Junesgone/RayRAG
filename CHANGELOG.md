@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.65] - 2026-12-17
+
+Docling ML feature wiring.
+
+### Docling embedded converter
+
+- **Feature wiring**: the optional `docling-ml` Cargo feature now actually
+  changes the embedded Docling converter — `DocumentConverter::new()` with
+  `text_layer_only(false)` enables Docling's full layout/TableFormer/OCR
+  pipeline when the feature is enabled and the model files are installed; the
+  default build keeps the pure-Rust text-layer path
+  (`text_layer_only(true)`), so default behavior is unchanged.
+- **Docs**: README Q8 and the Docling coverage row now explain the
+  `docling-ml` path and its model-file requirement.
+- **Tests**: docling-related tests (11) pass; full library suite 2,754 passed.
+
 ## [0.130.64] - 2026-12-17
 
 Additional provider presets and UI browser re-verification.
