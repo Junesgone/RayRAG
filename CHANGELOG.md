@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.76] - 2026-12-18
+
+RAPTOR_MAX_ERRORS environment compatibility.
+
+### RAPTOR error budget
+
+- **`RAPTOR_MAX_ERRORS`**: RAPTOR tree building now reads its cumulative error
+  budget from RAGFlow's `RAPTOR_MAX_ERRORS` (default 3) instead of a hard-coded
+  value; invalid or negative values log an error and fall back to 3.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (224 env vars, 420 routes).
+- **Tests**: added a parsing test for defaults, zero, positive and invalid
+  values. Full library suite 2,768 passed.
+
 ## [0.130.75] - 2026-12-18
 
 PIPELINE_OPERATION_LOG_LIMIT log pruning.

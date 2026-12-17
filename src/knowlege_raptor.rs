@@ -63,6 +63,31 @@ pub struct Raptor4Tree {
     pub error_count: usize,
 }
 
+/// Parse RAGFlow's `RAPTOR_MAX_ERRORS` (default 3); invalid values are
+/// reported and fall back to the default.
+fn parse_raptor_max_errors(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => text.parse::<usize>().map(Some).map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid RAPTOR_MAX_ERRORS {text:?}: {error}. Expected a non-negative integer (default 3)."
+            )
+        }),
+    }
+}
+
+fn raptor_max_errors() -> usize {
+    let raw = std::env::var("RAPTOR_MAX_ERRORS").ok();
+    match parse_raptor_max_errors(raw.as_deref()) {
+        Ok(Some(limit)) => limit,
+        Ok(None) => 3,
+        Err(error) => {
+            tracing::error!("{error}; falling back to 3");
+            3
+        }
+    }
+}
+
 impl Raptor4Tree {
     /// `__init__` (max_cluster / prompt are required; the rest default).
     pub fn new(max_cluster: usize, prompt: &str) -> Self {
@@ -73,7 +98,7 @@ impl Raptor4Tree {
             clustering_ratio: 0.5,
             prompt: prompt.to_string(),
             max_token: 512,
-            max_errors: 3,
+            max_errors: raptor_max_errors(),
             error_count: 0,
         }
     }
