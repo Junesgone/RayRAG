@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.78] - 2026-12-18
+
+Files page bulk actions now explain themselves and UI audit refresh.
+
+### Files page feedback
+
+- **Bulk move/link without selection**: clicking "Move" or "Link to
+  knowledge base" in the Files bulk bar with no rows selected now shows
+  `请先选择文件` instead of silently doing nothing, matching the existing bulk
+  delete feedback.
+- **UI traversal (headless Chrome, 21 routes)**: zero console, page and
+  network errors; every route rendered without horizontal overflow. The click
+  audit's remaining no-response entries are spinners, disabled pagination and
+  hidden/disabled bulk-bar controls; the two silent bulk buttons above were
+  fixed.
+- **Tests**: the Files page test now asserts both bulk handlers give the
+  no-selection message. Full library suite 2,769 passed.
+
 ## [0.130.77] - 2026-12-18
 
 AIMLAPI_API_URL default base override.
