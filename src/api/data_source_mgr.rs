@@ -3,8 +3,9 @@
 
 use crate::data_source::{
     AsanaConnector, BitbucketConnector, DiscordConnector, DropboxConnector, GitHubConnector,
-    GitLabConnector, JiraConnector, OneDriveConnector, OutlookConnector, SeafileConnector,
-    SharePointConnector, SlackConnector, SourceOptions, TeamsConnector, ZendeskConnector,
+    GitLabConnector, JiraConnector, MoodleConnector, OneDriveConnector, OutlookConnector,
+    SeafileConnector, SharePointConnector, SlackConnector, SourceOptions, TeamsConnector,
+    ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -350,6 +351,7 @@ fn apply_config_mapping(record: &mut DataSourceRecord, config: &serde_json::Valu
         "config.credentials.asana_api_token_secret",
         "config.credentials.slack_bot_token",
         "config.credentials.discord_bot_token",
+        "config.credentials.moodle_token",
         "config.credentials.secret_key",
         "config.token",
     ]
@@ -769,6 +771,7 @@ pub async fn create_data_source(
                 | "onedrive"
                 | "slack"
                 | "discord"
+                | "moodle"
         ) {
             // Every kind is then built, so the kinds that validate in their constructor report their own reason.
             crate::connectors::ConnectorRegistry::create(&kind, record.to_options()).map_err(|error| {
@@ -1391,7 +1394,8 @@ pub(crate) async fn perform_sync(
         match record.kind.as_str() {
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
             "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
-            | "onedrive" | "sharepoint" | "outlook" | "slack" | "discord" | "teams" | "jira" => {
+            | "onedrive" | "sharepoint" | "outlook" | "slack" | "discord" | "teams" | "jira"
+            | "moodle" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
@@ -1406,7 +1410,8 @@ pub(crate) async fn perform_sync(
                     "slack" => SlackConnector::new().fetch(&options).await,
                     "discord" => DiscordConnector::new().fetch(&options).await,
                     "teams" => TeamsConnector::new().fetch(&options).await,
-                    _ => JiraConnector::new().fetch(&options).await,
+                    "jira" => JiraConnector::new().fetch(&options).await,
+                    _ => MoodleConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1778,6 +1783,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "moodle" => {
+            crate::data_source::MoodleConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1936,6 +1946,11 @@ pub async fn list_data_source_files(
                 .list_files(&options)
                 .await
         }
+        "moodle" => {
+            crate::data_source::MoodleConnector::new()
+                .list_files(&options)
+                .await
+        }
         _ => {
             let connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -2005,6 +2020,7 @@ fn deferred_validation_fields(kind: &str) -> &'static [&'static str] {
         "onedrive" => &["token"],
         "slack" => &["token"],
         "discord" => &["token"],
+        "moodle" => &["url", "token"],
         _ => &[],
     }
 }

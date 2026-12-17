@@ -36,6 +36,8 @@ pub enum DocumentSource {
     Teams,
     /// Jira issues, comments and attachments (RAGFlow `jira/`).
     Jira,
+    /// Moodle courses and modules (RAGFlow `moodle_connector.py`).
+    Moodle,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -86,6 +88,7 @@ impl DocumentSource {
             DocumentSource::Discord => "discord",
             DocumentSource::Teams => "teams",
             DocumentSource::Jira => "jira",
+            DocumentSource::Moodle => "moodle",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -119,6 +122,7 @@ impl DocumentSource {
             "discord" => Some(DocumentSource::Discord),
             "teams" => Some(DocumentSource::Teams),
             "jira" => Some(DocumentSource::Jira),
+            "moodle" => Some(DocumentSource::Moodle),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -234,6 +238,9 @@ pub use teams::TeamsConnector;
 
 pub mod jira;
 pub use jira::JiraConnector;
+
+pub mod moodle;
+pub use moodle::MoodleConnector;
 
 pub mod blob;
 pub mod form_fields;

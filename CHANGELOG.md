@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.56] - 2026-12-17
+
+Moodle courses and modules data source.
+
+### Moodle data source
+
+- **Moodle connector**: implemented `MoodleConnector` in `src/data_source/moodle.rs`
+  — Moodle REST web service (`/webservice/rest/server.php`) with token auth,
+  `core_webservice_get_site_info` validation, enrolled course listing,
+  `core_course_get_contents` sections/modules, and module mapping: resource
+  files, pages, assign/quiz descriptions, forum discussions
+  (`mod_forum_get_forum_discussions`) and book chapters (`index.html`), with
+  `moodle_resource_*`/`moodle_page_*`/`moodle_assign_*`/`moodle_forum_*`/
+  `moodle_book_*` ids, `{course} / {section} / {name}` semantic identifiers and
+  course/section/module metadata.
+- **Wiring**: form fields `moodle_url` and `credentials.moodle_token` map to
+  the source record; flat creation (`url`/`token`), connect, file preview and
+  sync use the Moodle connector.
+- **Tests**: added a mock Moodle test (site info, courses, course contents,
+  resource/page downloads with token, assign description, forum discussions,
+  ids and metadata) plus a config mapping test. Full library suite 2,737
+  passed.
+
 ## [0.130.55] - 2026-12-17
 
 Jira issues, comments and attachments data source.
