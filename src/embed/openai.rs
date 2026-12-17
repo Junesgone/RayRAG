@@ -727,6 +727,188 @@ impl OpenAIEmbedder {
         parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
     }
 
+    fn is_baidu_provider(provider: Option<&str>) -> bool {
+        provider.is_some_and(|name| name.eq_ignore_ascii_case("BaiduYiyan"))
+    }
+
+    /// Resolve the Wenxin Workshop API root for BaiduYiyan embeddings. Known
+    /// Qianfan/aip hosts use the default aip.baidubce.com root (the qianfan SDK
+    /// default for the legacy TextEmbedding endpoint); any other configured base
+    /// (custom proxy or a test endpoint) is used as-is.
+    fn baidu_embed_root(api_base: &str) -> String {
+        let base = api_base.trim().trim_end_matches('/');
+        if base.is_empty()
+            || base.contains("qianfan.baidubce.com")
+            || base.contains("aip.baidubce.com")
+        {
+            "https://aip.baidubce.com".to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// Parse the BaiduYiyan key: either a JSON object with yiyan_ak/yiyan_sk
+    /// (OAuth client-credentials token exchange, matching the qianfan SDK) or a
+    /// plain access token.
+    fn baidu_credentials(api_key: &str) -> Result<(Option<(String, String)>, Option<String>)> {
+        let trimmed = api_key.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("BaiduYiyan embedding requires a key. {GUIDANCE}");
+        }
+        if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+            let ak = object
+                .get("yiyan_ak")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let sk = object
+                .get("yiyan_sk")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if ak.is_empty() || sk.is_empty() {
+                anyhow::bail!(
+                    "BaiduYiyan key JSON must contain non-empty yiyan_ak and yiyan_sk. {GUIDANCE}"
+                );
+            }
+            return Ok((Some((ak, sk)), None));
+        }
+        if let Ok(Value::String(token)) = serde_json::from_str::<Value>(trimmed) {
+            if !token.trim().is_empty() {
+                return Ok((None, Some(token)));
+            }
+            anyhow::bail!("BaiduYiyan embedding requires a non-empty key. {GUIDANCE}");
+        }
+        Ok((None, Some(trimmed.to_string())))
+    }
+
+    fn parse_baidu_token(body: &Value) -> Result<String> {
+        if let Some(error) = body.get("error").and_then(Value::as_str) {
+            let description = body
+                .get("error_description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            anyhow::bail!(
+                "BaiduYiyan OAuth token request failed: {error} {description}. {GUIDANCE}"
+            );
+        }
+        body.get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow::anyhow!("BaiduYiyan OAuth response is missing access_token. {GUIDANCE}")
+            })
+    }
+
+    async fn baidu_access_token(&self, root: &str) -> Result<String> {
+        let (pairs, plain) = Self::baidu_credentials(&self.api_key)?;
+        if let Some(token) = plain {
+            return Ok(token);
+        }
+        let Some((ak, sk)) = pairs else {
+            anyhow::bail!("BaiduYiyan embedding requires credentials. {GUIDANCE}");
+        };
+        let response = self
+            .client
+            .get(format!("{root}/oauth/2.0/token"))
+            .query(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", ak.as_str()),
+                ("client_secret", sk.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan OAuth token request failed: {}. {GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let body: Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "BaiduYiyan OAuth token",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "BaiduYiyan OAuth response could not be read as JSON: {error}. {GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            anyhow::bail!("BaiduYiyan OAuth token request returned HTTP {status}. {GUIDANCE}");
+        }
+        Self::parse_baidu_token(&body)
+    }
+
+    /// BaiduYiyan/Wenxin Workshop embeddings (upstream BaiduYiyanEmbed via the
+    /// qianfan SDK): AK/SK OAuth token exchange or plain access token, then
+    /// POST /rpc/2.0/ai_custom/v1/wenxinworkshop/embeddings/{model}?access_token=...
+    /// with {"input": [...]} in batches of 16 and data[].embedding responses.
+    async fn embed_baidu(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let root = Self::baidu_embed_root(&self.api_base);
+        let token = self.baidu_access_token(&root).await?;
+        let url = format!(
+            "{root}/rpc/2.0/ai_custom/v1/wenxinworkshop/embeddings/{}",
+            self.model
+        );
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(16) {
+            let request = serde_json::json!({"input": batch});
+            let response = self
+                .client
+                .post(&url)
+                .query(&[("access_token", token.as_str())])
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "BaiduYiyan embedding request failed: {}. {GUIDANCE}",
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "BaiduYiyan embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan embedding response could not be read as JSON: {error}. {GUIDANCE}"
+                )
+            })?;
+            let api_error = body
+                .get("error_code")
+                .and_then(Value::as_i64)
+                .filter(|code| *code != 0);
+            if api_error.is_some() || !status.is_success() {
+                let message = body
+                    .get("error_msg")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("message").and_then(Value::as_str))
+                    .unwrap_or("unknown error");
+                let code = api_error
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "none".into());
+                anyhow::bail!(
+                    "BaiduYiyan embedding API returned HTTP {status} (error_code {code}): {message}. {GUIDANCE}"
+                );
+            }
+            vectors.extend(
+                parse_baidu_embeddings(&body, batch.len())
+                    .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?,
+            );
+        }
+        Ok(vectors)
+    }
+
     pub fn new(api_base: &str, api_key: &str, model: &str) -> Self {
         Self {
             // Model calls get a short, explicit timeout instead of the process-wide
@@ -1199,6 +1381,9 @@ impl Embedder for OpenAIEmbedder {
         if Self::is_siliconflow_provider(self.provider.as_deref(), &self.api_base) {
             return self.embed_siliconflow(texts).await;
         }
+        if Self::is_baidu_provider(self.provider.as_deref()) {
+            return self.embed_baidu(texts).await;
+        }
         if is_replicate_embed_base(&self.api_base, self.provider.as_deref()) {
             return self.embed_replicate(texts).await;
         }
@@ -1242,6 +1427,10 @@ impl Embedder for OpenAIEmbedder {
         }
         if Self::is_siliconflow_provider(self.provider.as_deref(), &self.api_base) {
             let mut vectors = self.embed_siliconflow(&[text]).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if Self::is_baidu_provider(self.provider.as_deref()) {
+            let mut vectors = self.embed_baidu(&[text]).await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
         if is_cohere_embed_base(&self.api_base) {
@@ -1393,6 +1582,69 @@ fn parse_dashscope_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>
     }
     if ordered.iter().any(Vec::is_empty) {
         bail!("DashScope embedding response is missing one or more text_index entries");
+    }
+    Ok(ordered)
+}
+
+/// Parse BaiduYiyan data[].embedding vectors, ordering by optional index.
+fn parse_baidu_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::bail;
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("BaiduYiyan embedding response is missing data"))?;
+    if items.len() != count {
+        bail!(
+            "BaiduYiyan embedding API returned {} items for {count} texts",
+            items.len()
+        );
+    }
+    let indexed = items.iter().any(|item| item.get("index").is_some());
+    let mut ordered = vec![Vec::new(); count];
+    let mut dimension = None;
+    for (position, item) in items.iter().enumerate() {
+        let index = if indexed {
+            item.get("index")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("BaiduYiyan embedding item {position} has an invalid index")
+                })?
+        } else {
+            position
+        };
+        if index >= count {
+            bail!("BaiduYiyan embedding item has an out-of-range index {index}");
+        }
+        let Some(values) = item.get("embedding").and_then(Value::as_array) else {
+            bail!("BaiduYiyan embedding item {position} has an invalid embedding");
+        };
+        let mut vector = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(number) = value.as_f64() else {
+                bail!("BaiduYiyan embedding item {position} has a non-numeric value");
+            };
+            vector.push(number as f32);
+        }
+        if vector.is_empty() {
+            bail!("BaiduYiyan embedding item {position} has an empty vector");
+        }
+        if let Some(expected) = dimension {
+            if vector.len() != expected {
+                bail!(
+                    "BaiduYiyan embedding API returned inconsistent vector dimensions at item {position}"
+                );
+            }
+        } else {
+            dimension = Some(vector.len());
+        }
+        if !ordered[index].is_empty() {
+            bail!("BaiduYiyan embedding response has duplicate index {index}");
+        }
+        ordered[index] = vector;
+    }
+    if ordered.iter().any(Vec::is_empty) {
+        bail!("BaiduYiyan embedding response is missing one or more index entries");
     }
     Ok(ordered)
 }

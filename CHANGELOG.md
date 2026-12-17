@@ -2,6 +2,28 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.62] - 2026-12-17
+
+Native BaiduYiyan embeddings.
+
+### BaiduYiyan embedding
+
+- **BaiduYiyan native embeddings**: `embed_baidu` implements upstream
+  `BaiduYiyanEmbed` — parses the key as JSON `{yiyan_ak, yiyan_sk}` (OAuth
+  client-credentials token exchange at `/oauth/2.0/token`) or a plain access
+  token, then calls
+  `/rpc/2.0/ai_custom/v1/wenxinworkshop/embeddings/{model}?access_token=...` in
+  batches of 16 with `{"input": [...]}`; response vectors are ordered by
+  `index` with count/duplicate/range/dimension validation, and API errors
+  (`error_code`/`error_msg`) are surfaced with HTTP status.
+- **Routing/notes**: provider dispatch selects the BaiduYiyan native embedding
+  for `embed()` and `embed_query()`; provider preset note and the embedding
+  coverage row now record the implemented protocol.
+- **Tests**: added a BaiduYiyan mock test (OAuth exchange with client
+  credentials, access_token query, batch vectors, error_code surfacing and
+  plain-token mode) and a parsing/ordering/error test. Full library suite 2,752
+  passed.
+
 ## [0.130.61] - 2026-12-17
 
 Native DashScope and SiliconFlow embeddings.
