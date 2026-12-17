@@ -263,6 +263,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         kinds: &[
             ProviderKind::Chat,
             ProviderKind::Embedding,
+            ProviderKind::Rerank,
             ProviderKind::ImageToText,
         ],
         models: &[
@@ -271,7 +272,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "embedding-v1",
             "ernie-4.5-vl-128k",
         ],
-        note: "百度千帆: ERNIE 系列, v2 OpenAI 兼容端点；embedding 走原生 WenxinWorkshop 接口（AK/SK OAuth 或 access_token）",
+        note: "百度千帆: ERNIE 系列, v2 OpenAI 兼容端点；embedding/rerank 走原生 WenxinWorkshop 接口（AK/SK OAuth 或 access_token）",
     },
     ProviderPreset {
         id: "Tencent Hunyuan",

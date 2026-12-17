@@ -227,6 +227,9 @@ enum RerankProtocol {
     DashScope,
     /// Voyage AI rerank: `/v1/rerank` with `top_k` (not `top_n`) for full coverage.
     Voyage,
+    /// BaiduYiyan/Wenxin Workshop rerank: AK/SK OAuth token or access token,
+    /// POST `.../wenxinworkshop/reranker/{model}` with `results`.
+    Baidu,
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -283,6 +286,22 @@ impl RemoteReranker {
         // part of upstream `BedrockRerank`'s key protocol.
         if bedrock_rerank_key(self.api_key.as_deref()).is_some() {
             return RerankProtocol::Bedrock;
+        }
+        if baidu_rerank_key(self.api_key.as_deref())
+            || self
+                .base_url
+                .to_ascii_lowercase()
+                .contains("qianfan.baidubce.com")
+            || self
+                .base_url
+                .to_ascii_lowercase()
+                .contains("aip.baidubce.com")
+            || self
+                .base_url
+                .to_ascii_lowercase()
+                .contains("wenxinworkshop")
+        {
+            return RerankProtocol::Baidu;
         }
         // An MWS project root (`/projects/<project>`) is unambiguous; upstream
         // `MWSRerank` addresses `/cohere/v2/rerank` under it.
@@ -401,6 +420,208 @@ impl RemoteReranker {
                 model.to_string()
             }
         })
+    }
+
+    fn baidu_embed_root(base_url: &str) -> String {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty()
+            || base.contains("qianfan.baidubce.com")
+            || base.contains("aip.baidubce.com")
+        {
+            "https://aip.baidubce.com".to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
+    async fn baidu_access_token(&self, root: &str) -> Result<String> {
+        let raw = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("BaiduYiyan rerank requires a key. {RERANKER_GUIDANCE}")
+            })?;
+        if let Ok(serde_json::Value::Object(object)) =
+            serde_json::from_str::<serde_json::Value>(raw)
+        {
+            let ak = object
+                .get("yiyan_ak")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let sk = object
+                .get("yiyan_sk")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if ak.is_empty() || sk.is_empty() {
+                anyhow::bail!(
+                    "BaiduYiyan rerank key JSON must contain non-empty yiyan_ak and yiyan_sk. {RERANKER_GUIDANCE}"
+                );
+            }
+            let response = self
+                .client
+                .get(format!("{root}/oauth/2.0/token"))
+                .query(&[
+                    ("grant_type", "client_credentials"),
+                    ("client_id", ak.as_str()),
+                    ("client_secret", sk.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "BaiduYiyan rerank OAuth token request failed: {}. {RERANKER_GUIDANCE}",
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            let body: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "BaiduYiyan rerank OAuth",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan rerank OAuth response could not be read as JSON: {error}. {RERANKER_GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "BaiduYiyan rerank OAuth token request returned HTTP {status}. {RERANKER_GUIDANCE}"
+                );
+            }
+            if let Some(error) = body.get("error").and_then(serde_json::Value::as_str) {
+                let description = body
+                    .get("error_description")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                anyhow::bail!(
+                    "BaiduYiyan rerank OAuth token request failed: {error} {description}. {RERANKER_GUIDANCE}"
+                );
+            }
+            return body
+                .get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "BaiduYiyan rerank OAuth response is missing access_token. {RERANKER_GUIDANCE}"
+                    )
+                });
+        }
+        if let Ok(serde_json::Value::String(token)) = serde_json::from_str::<serde_json::Value>(raw)
+        {
+            if !token.trim().is_empty() {
+                return Ok(token);
+            }
+            anyhow::bail!("BaiduYiyan rerank requires a non-empty key. {RERANKER_GUIDANCE}");
+        }
+        Ok(raw.to_string())
+    }
+
+    /// BaiduYiyan/Wenxin Workshop rerank (upstream BaiduYiyanRerank via the
+    /// qianfan SDK): AK/SK OAuth token or plain access token, then POST
+    /// /rpc/2.0/ai_custom/v1/wenxinworkshop/reranker/{model}?access_token=...
+    /// with query/documents/top_n and a results array. Upstream initializes all
+    /// ranks to zero and ignores malformed result entries, so missing or
+    /// invalid entries keep zero scores.
+    async fn baidu_rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "BaiduYiyan rerank requires a model name (for example bce-reranker-base_v1). {RERANKER_GUIDANCE}"
+                )
+            })?;
+        let root = Self::baidu_embed_root(&self.base_url);
+        let token = self.baidu_access_token(&root).await?;
+        let url = format!("{root}/rpc/2.0/ai_custom/v1/wenxinworkshop/reranker/{model}");
+        let body = serde_json::json!({
+            "query": query,
+            "documents": documents,
+            "top_n": documents.len(),
+        });
+        let response = self
+            .client
+            .post(&url)
+            .query(&[("access_token", token.as_str())])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan rerank request failed: {}. {RERANKER_GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "BaiduYiyan rerank API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "BaiduYiyan rerank response could not be read as JSON (HTTP {status}): {error}. {RERANKER_GUIDANCE}"
+            )
+        })?;
+        let api_error = json
+            .get("error_code")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|code| *code != 0);
+        if api_error.is_some() || !status.is_success() {
+            let message = json
+                .get("error_msg")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| json.get("message").and_then(serde_json::Value::as_str))
+                .unwrap_or("Unknown error");
+            let code = api_error
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".into());
+            anyhow::bail!(
+                "BaiduYiyan rerank API error ({status}, error_code {code}): {message}. {RERANKER_GUIDANCE}"
+            );
+        }
+        let mut scores = vec![0.0f32; documents.len()];
+        if let Some(results) = json.get("results").and_then(serde_json::Value::as_array) {
+            for result in results {
+                let index = result.get("index").and_then(serde_json::Value::as_u64);
+                let score = result
+                    .get("relevance_score")
+                    .and_then(serde_json::Value::as_f64);
+                if let (Some(index), Some(score)) = (index, score) {
+                    if let Some(slot) = scores.get_mut(index as usize) {
+                        *slot = score as f32;
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+        normalize_rerank_scores(&mut ranked);
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked.truncate(top_k.min(documents.len()));
+        Ok(ranked)
     }
 
     /// AWS Bedrock `bedrock-agent-runtime` Rerank (upstream `BedrockRerank`):
@@ -559,6 +780,9 @@ impl Reranker for RemoteReranker {
         if protocol == RerankProtocol::Bedrock {
             return self.bedrock_rerank(query, documents, top_k).await;
         }
+        if protocol == RerankProtocol::Baidu {
+            return self.baidu_rerank(query, documents, top_k).await;
+        }
         let url = self.endpoint();
         if protocol == RerankProtocol::Mws {
             crate::mws::require_mws_token(self.api_key.as_deref())?;
@@ -601,7 +825,9 @@ impl Reranker for RemoteReranker {
                 "documents": documents,
                 "top_k": documents.len(),
             }),
-            RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
+            RerankProtocol::Bedrock | RerankProtocol::Baidu => {
+                unreachable!("Bedrock/Baidu are dispatched before the HTTP body")
+            }
         };
         if matches!(
             protocol,
@@ -652,7 +878,9 @@ impl Reranker for RemoteReranker {
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,
             RerankProtocol::Mws => parse_mws_rerank_results(&json, documents.len())?,
             RerankProtocol::DashScope => parse_dashscope_rerank_results(&json, documents.len())?,
-            RerankProtocol::Bedrock => unreachable!("Bedrock is dispatched before the HTTP body"),
+            RerankProtocol::Bedrock | RerankProtocol::Baidu => {
+                unreachable!("Bedrock/Baidu are dispatched before the HTTP body")
+            }
         };
         normalize_rerank_scores(&mut ranked);
         ranked.sort_by(|left, right| {
@@ -664,6 +892,18 @@ impl Reranker for RemoteReranker {
         ranked.truncate(top_k.min(documents.len()));
         Ok(ranked)
     }
+}
+
+/// BaiduYiyan rerank key detection: a JSON object carrying yiyan_ak/yiyan_sk.
+fn baidu_rerank_key(api_key: Option<&str>) -> bool {
+    let Some(raw) = api_key else {
+        return false;
+    };
+    matches!(
+        serde_json::from_str::<serde_json::Value>(raw.trim()),
+        Ok(serde_json::Value::Object(object))
+            if object.get("yiyan_ak").is_some() || object.get("yiyan_sk").is_some()
+    )
 }
 
 /// The `auth_mode`/`bedrock_*` key fields identify a Bedrock credential object.

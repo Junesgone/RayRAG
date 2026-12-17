@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.63] - 2026-12-17
+
+Native BaiduYiyan rerank.
+
+### BaiduYiyan rerank
+
+- **BaiduYiyan rerank**: added a `Baidu` rerank protocol to `RemoteReranker`
+  matching upstream `BaiduYiyanRerank` — detects JSON keys with
+  `yiyan_ak`/`yiyan_sk` or Qianfan/aip/WenxinWorkshop bases, exchanges AK/SK for
+  an OAuth access token (or uses a plain token), posts
+  `/rpc/2.0/ai_custom/v1/wenxinworkshop/reranker/{model}?access_token=...` with
+  `query`/`documents`/`top_n`, maps `results[].index`/`relevance_score` onto
+  zero-initialized ranks (missing/invalid entries keep zero, like upstream) and
+  surfaces HTTP/`error_code`/`error_msg` failures.
+- **Provider preset**: BaiduYiyan now advertises the rerank capability and its
+  note records native embedding/rerank; the rerank coverage row describes the
+  implemented protocol.
+- **Tests**: added a BaiduYiyan rerank mock test (OAuth client-credentials
+  exchange, access_token query, request body, result ordering, error_code
+  surfacing). Full library suite 2,753 passed.
+
 ## [0.130.62] - 2026-12-17
 
 Native BaiduYiyan embeddings.
