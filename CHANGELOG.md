@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.53] - 2026-12-17
+
+Discord guild messages data source.
+
+### Discord data source
+
+- **Discord connector**: implemented `DiscordConnector` in
+  `src/data_source/discord.rs` — bot token (`Authorization: Bot ...`),
+  `users/@me` validation, guild enumeration (`users/@me/guilds` pagination),
+  text/announcement/forum channel listing, message history pagination with
+  `before` cursor, and per-message document mapping with author/content/
+  timestamp/attachments metadata (`guild_id`, `guild_name`, `channel_id`,
+  `channel_name`, `author`, `timestamp`, `web_link`, `attachments`).
+- **Wiring**: `credentials.discord_bot_token` maps to the token; flat creation
+  (`token`), connect, file preview and sync use the Discord connector.
+- **Tests**: added a mock Discord test (Bot auth header, users/@me, guilds,
+  channels type filtering, message pagination, attachment URLs, id and
+  metadata) plus base/token validation and config mapping tests. Full library
+  suite 2,730 passed.
+
 ## [0.130.52] - 2026-12-17
 
 Slack channels and threads data source.
