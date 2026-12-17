@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.52] - 2026-12-17
+
+Slack channels and threads data source.
+
+### Slack data source
+
+- **Slack connector**: implemented `SlackConnector` in
+  `src/data_source/slack.rs` — bot token (`Bearer`), `auth.test` validation,
+  channel enumeration (`conversations.list` cursor pagination), best-effort
+  channel join, history pagination, threaded reply expansion
+  (`conversations.replies`) and thread/standalone message mapping with Slack
+  markup cleaning, timestamps and metadata (`channel_id`, `channel_name`,
+  `thread_ts`, `message_count`, `users`, `web_link`).
+- **Wiring**: `credentials.slack_bot_token` maps to the token; flat creation
+  (`token`), connect, file preview and sync use the Slack connector.
+- **Tests**: added a mock Slack test (Bearer header, auth.test, channel/history
+  pagination, replies expansion, thread grouping, markup cleaning, id and
+  metadata) plus markup/timestamp and config mapping tests. Full library suite
+  2,727 passed.
+
 ## [0.130.51] - 2026-12-17
 
 Outlook / Microsoft 365 mail data source.

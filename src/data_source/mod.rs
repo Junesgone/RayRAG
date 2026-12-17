@@ -28,6 +28,8 @@ pub enum DocumentSource {
     SharePoint,
     /// Outlook / Microsoft 365 mail (RAGFlow `outlook_connector.py`).
     Outlook,
+    /// Slack channels and threads (RAGFlow `slack_connector.py`).
+    Slack,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -74,6 +76,7 @@ impl DocumentSource {
             DocumentSource::OneDrive => "onedrive",
             DocumentSource::SharePoint => "sharepoint",
             DocumentSource::Outlook => "outlook",
+            DocumentSource::Slack => "slack",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -103,6 +106,7 @@ impl DocumentSource {
             "onedrive" => Some(DocumentSource::OneDrive),
             "sharepoint" => Some(DocumentSource::SharePoint),
             "outlook" => Some(DocumentSource::Outlook),
+            "slack" => Some(DocumentSource::Slack),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -206,6 +210,9 @@ pub use sharepoint::SharePointConnector;
 
 pub mod outlook;
 pub use outlook::OutlookConnector;
+
+pub mod slack;
+pub use slack::SlackConnector;
 
 pub mod blob;
 pub mod form_fields;
