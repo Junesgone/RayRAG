@@ -179,6 +179,9 @@ fn build_reranker(config: &RerankerConfig) -> Result<Option<Arc<dyn Reranker>>> 
     if !config.enabled {
         return Ok(None);
     }
+    // Validate RERANK_TOKEN_LIMIT_MODE up front like upstream's import-time
+    // check so a typo surfaces instead of silently using a fallback policy.
+    let _ = rerank_token_limit_mode()?;
     let api_base = config.api_base.trim();
     let url = reqwest::Url::parse(api_base)?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -202,6 +205,92 @@ fn build_reranker(config: &RerankerConfig) -> Result<Option<Arc<dyn Reranker>>> 
 }
 
 const RERANKER_GUIDANCE: &str = "Check the reranker API base URL, credentials, model name and service status, then retry retrieval. 请检查重排服务地址、凭据、模型和运行状态后重试检索。";
+
+/// Upstream `MAX_RERANK_TOKEN` default (rag/llm/rerank_model.py).
+pub const MAX_RERANK_TOKEN: usize = 8196;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RerankTokenLimitMode {
+    Truncate,
+    Passthrough,
+    RaiseError,
+}
+
+fn parse_rerank_token_limit_mode(value: Option<&str>) -> Result<RerankTokenLimitMode> {
+    let mode = value.unwrap_or("truncate").trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "truncate" => Ok(RerankTokenLimitMode::Truncate),
+        "passthrough" => Ok(RerankTokenLimitMode::Passthrough),
+        "raise_error" => Ok(RerankTokenLimitMode::RaiseError),
+        other => anyhow::bail!(
+            "Invalid RERANK_TOKEN_LIMIT_MODE {other:?}; expected one of truncate, passthrough, raise_error. {RERANKER_GUIDANCE}"
+        ),
+    }
+}
+
+fn rerank_token_limit_mode() -> Result<RerankTokenLimitMode> {
+    let value = std::env::var("RERANK_TOKEN_LIMIT_MODE").ok();
+    parse_rerank_token_limit_mode(value.as_deref())
+}
+
+/// Approximate tiktoken truncation by binary-searching a character prefix whose
+/// `token_count` fits the budget (upstream `truncate(text, budget)`).
+fn truncate_to_token_budget(text: &str, budget: usize) -> String {
+    if crate::chunk::tokenizer::token_count(text) <= budget {
+        return text.to_string();
+    }
+    if budget == 0 {
+        return String::new();
+    }
+    let mut low = 0usize;
+    let mut high = text.chars().count();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let prefix: String = text.chars().take(mid).collect();
+        if crate::chunk::tokenizer::token_count(&prefix) <= budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    text.chars().take(low).collect()
+}
+
+/// Apply RAGFlow `Base.similarity`'s rerank token-limit policy before any
+/// provider call: `truncate` (default) trims each document to
+/// `MAX_RERANK_TOKEN - query_tokens`; `passthrough` leaves inputs untouched;
+/// `raise_error` rejects any document whose query+document token count exceeds
+/// the maximum with upstream's error message.
+fn apply_rerank_token_limit(
+    query: &str,
+    documents: &[String],
+    mode: RerankTokenLimitMode,
+    max_token: usize,
+) -> Result<Vec<String>> {
+    match mode {
+        RerankTokenLimitMode::Passthrough => Ok(documents.to_vec()),
+        RerankTokenLimitMode::Truncate => {
+            let query_tokens = crate::chunk::tokenizer::token_count(query);
+            let budget = max_token.saturating_sub(query_tokens);
+            Ok(documents
+                .iter()
+                .map(|text| truncate_to_token_budget(text, budget))
+                .collect())
+        }
+        RerankTokenLimitMode::RaiseError => {
+            let query_tokens = crate::chunk::tokenizer::token_count(query);
+            for (index, text) in documents.iter().enumerate() {
+                let input_tokens = query_tokens + crate::chunk::tokenizer::token_count(text);
+                if input_tokens > max_token {
+                    anyhow::bail!(
+                        "Rerank input at document index {index} has {input_tokens} tokens, exceeding the configured maximum of {max_token}. {RERANKER_GUIDANCE}"
+                    );
+                }
+            }
+            Ok(documents.to_vec())
+        }
+    }
+}
 
 /// Remote HTTP reranker (mxbai-rerank / Cohere API compatible).
 ///
@@ -782,6 +871,10 @@ impl Reranker for RemoteReranker {
         if documents.is_empty() || top_k == 0 {
             return Ok(Vec::new());
         }
+        let token_mode = rerank_token_limit_mode()?;
+        let limited_documents =
+            apply_rerank_token_limit(query, documents, token_mode, MAX_RERANK_TOKEN)?;
+        let documents = limited_documents.as_slice();
         let protocol = self.protocol();
         if protocol == RerankProtocol::Bedrock {
             return self.bedrock_rerank(query, documents, top_k).await;

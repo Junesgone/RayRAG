@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.67] - 2026-12-18
+
+Rerank token-limit mode.
+
+### Rerank token budget
+
+- **`RERANK_TOKEN_LIMIT_MODE`**: implemented RAGFlow `Base.similarity`'s
+  token-limit policy (default `truncate`, also `passthrough` and
+  `raise_error`; `MAX_RERANK_TOKEN = 8196`). `truncate` trims every document to
+  `8196 - query_tokens`; `passthrough` leaves inputs untouched; `raise_error`
+  rejects a document exceeding the budget with upstream's
+  `Rerank input at document index N has X tokens, exceeding the configured
+  maximum of 8196` message. Invalid mode values fail loudly at config time and
+  on each rerank call.
+- **Config/template**: `.env.example` documents
+  `RERANK_TOKEN_LIMIT_MODE=truncate`; `docker-compose.yml` forwards the variable;
+  the internal parameter registry was regenerated with the new entry.
+- **Docs**: the rerank coverage row records the implemented policy.
+- **Tests**: added a unit test for mode parsing/validation, truncation budget,
+  passthrough and raise_error messaging. Full library suite 2,756 passed.
+
 ## [0.130.66] - 2026-12-17
 
 SiliconFlow rerank payload parity.
