@@ -2,10 +2,10 @@
 //! (GitLab MVP). Mirrors RAGFlow's connector admin surface.
 
 use crate::data_source::{
-    AsanaConnector, BitbucketConnector, DiscordConnector, DropboxConnector, GitHubConnector,
-    GitLabConnector, JiraConnector, MoodleConnector, OneDriveConnector, OutlookConnector,
-    RestApiConnector, SalesforceConnector, SeafileConnector, SharePointConnector, SlackConnector,
-    SourceOptions, TeamsConnector, ZendeskConnector,
+    AsanaConnector, BigQueryConnector, BitbucketConnector, DiscordConnector, DropboxConnector,
+    GitHubConnector, GitLabConnector, JiraConnector, MoodleConnector, OneDriveConnector,
+    OutlookConnector, RestApiConnector, SalesforceConnector, SeafileConnector, SharePointConnector,
+    SlackConnector, SourceOptions, TeamsConnector, ZendeskConnector,
 };
 use anyhow::Result;
 use axum::Json;
@@ -1395,7 +1395,7 @@ pub(crate) async fn perform_sync(
             // Legacy paths: GitLab and GitHub connectors live in src/data_source/.
             "gitlab" | "github" | "bitbucket" | "dropbox" | "seafile" | "zendesk" | "asana"
             | "onedrive" | "sharepoint" | "outlook" | "slack" | "discord" | "teams" | "jira"
-            | "moodle" | "salesforce" | "rest_api" => {
+            | "moodle" | "salesforce" | "rest_api" | "bigquery" => {
                 let docs = match record.kind.as_str() {
                     "gitlab" => GitLabConnector::new().fetch(&options).await,
                     "github" => GitHubConnector::new().fetch(&options).await,
@@ -1413,7 +1413,8 @@ pub(crate) async fn perform_sync(
                     "jira" => JiraConnector::new().fetch(&options).await,
                     "moodle" => MoodleConnector::new().fetch(&options).await,
                     "salesforce" => SalesforceConnector::new().fetch(&options).await,
-                    _ => RestApiConnector::new().fetch(&options).await,
+                    "rest_api" => RestApiConnector::new().fetch(&options).await,
+                    _ => BigQueryConnector::new().fetch(&options).await,
                 }
                 .map_err(|error| (StatusCode::BAD_GATEWAY, format!("sync failed: {error:#}")))?;
                 let source_keys = docs.iter().map(|doc| doc.id.clone()).collect();
@@ -1800,6 +1801,11 @@ pub async fn connect_data_source(
                 .validate(&options)
                 .await
         }
+        "bigquery" => {
+            crate::data_source::BigQueryConnector::new()
+                .validate(&options)
+                .await
+        }
         _ => {
             let mut connector = crate::connectors::ConnectorRegistry::create(&record.kind, options)
                 .map_err(|error| data_source_error(StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1970,6 +1976,11 @@ pub async fn list_data_source_files(
         }
         "rest_api" => {
             crate::data_source::RestApiConnector::new()
+                .list_files(&options)
+                .await
+        }
+        "bigquery" => {
+            crate::data_source::BigQueryConnector::new()
                 .list_files(&options)
                 .await
         }

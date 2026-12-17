@@ -42,6 +42,8 @@ pub enum DocumentSource {
     Salesforce,
     /// Generic REST API endpoints (RAGFlow `rest_api_connector.py`).
     RestApi,
+    /// Google BigQuery rows (RAGFlow `bigquery_connector.py`).
+    BigQuery,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -95,6 +97,7 @@ impl DocumentSource {
             DocumentSource::Moodle => "moodle",
             DocumentSource::Salesforce => "salesforce",
             DocumentSource::RestApi => "rest_api",
+            DocumentSource::BigQuery => "bigquery",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -131,6 +134,7 @@ impl DocumentSource {
             "moodle" => Some(DocumentSource::Moodle),
             "salesforce" => Some(DocumentSource::Salesforce),
             "rest_api" => Some(DocumentSource::RestApi),
+            "bigquery" => Some(DocumentSource::BigQuery),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -255,6 +259,9 @@ pub use salesforce::SalesforceConnector;
 
 pub mod rest_api;
 pub use rest_api::RestApiConnector;
+
+pub mod bigquery;
+pub use bigquery::BigQueryConnector;
 
 pub mod blob;
 pub mod form_fields;

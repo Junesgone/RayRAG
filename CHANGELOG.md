@@ -2,6 +2,31 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.59] - 2026-12-17
+
+Google BigQuery data source.
+
+### BigQuery data source
+
+- **BigQuery connector**: implemented `BigQueryConnector` in
+  `src/data_source/bigquery.rs` — service-account JSON RS256 JWT (signed with
+  the `rsa` crate; `sha2` now enables the `oid` feature) exchanged for an OAuth
+  access token, table query (`SELECT * FROM \`project.dataset.table\``) or
+  custom SQL, BigQuery `queries` API with location/max bytes/query cache/job
+  timeout, `pageToken` pagination, schema-driven row decoding, content
+  rendering (`【column】:\nvalue`), metadata columns, id column with SHA-256
+  fallback, timestamp column and `bigquery:{project}:{dataset}.{table}:{id}`
+  document ids.
+- **Wiring**: form fields `project_id`, `location`, `credentials.service_account_json`,
+  `dataset_id`, `table_id`, `query`, `content_columns`, `metadata_columns`,
+  `id_column`, `timestamp_column`, `maximum_bytes_billed`, `job_timeout_ms`,
+  `page_size`, `batch_size` and `use_query_cache` map onto the source record;
+  connect, file preview and sync use the BigQuery connector.
+- **Tests**: added a mock BigQuery test (signed JWT form body with iss/scope
+  checks, Bearer query request, schema/rows decoding, content/metadata/id/
+  timestamp mapping), a JWT signature verification round-trip test and a config
+  mapping test. Full library suite 2,744 passed.
+
 ## [0.130.58] - 2026-12-17
 
 Generic REST API data source.

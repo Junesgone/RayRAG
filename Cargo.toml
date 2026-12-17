@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.58"
+version = "0.130.59"
 edition = "2024"
 rust-version = "1.100"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"
@@ -118,7 +118,7 @@ chrono = { version = "0.4", features = ["clock"] }
 # Auth (user system)
 argon2 = "0.5"
 rsa = { version = "0.9.8", features = ["pem"] }
-sha2 = "0.10" # legacy password migration only
+sha2 = { version = "0.10", features = ["oid"] } # legacy password migration and BigQuery JWT RS256
 hmac = "0.12"
 hex = "0.4"
 url = "2"
