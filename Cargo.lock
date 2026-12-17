@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.59"
+version = "0.130.60"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4354,6 +4354,7 @@ dependencies = [
  "time",
  "tokenizers 0.21.4",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "tower-http",
@@ -4363,6 +4364,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "webpki-roots 1.0.8",
  "weezl 0.2.1",
  "xxhash-rust",
  "zip 2.4.2",

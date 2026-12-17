@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.60] - 2026-12-17
+
+IMAP email data source.
+
+### IMAP data source
+
+- **IMAP connector**: implemented `ImapConnector` in `src/data_source/imap.rs`
+  — TLS (rustls/webpki-roots) or plaintext connection, LOGIN, LIST mailboxes,
+  SELECT (read-only), UID SEARCH ALL, UID FETCH BODY.PEEK[] with literal
+  parsing, LOGOUT; RFC822 parsing with folded/encoded headers, RFC 2822 dates,
+  multipart MIME traversal, base64/quoted-printable decoding, text/HTML body
+  selection, attachments (`{email_id}#att:{filename}` ids with parent metadata),
+  `Message-ID` ids or deterministic SHA-256 generated ids, subject semantic
+  identifiers and `.txt` email documents.
+- **Wiring**: form fields `imap_host`, `imap_port`, `poll_range` and
+  `credentials.imap_username`/`imap_password` map onto the source record;
+  connect, file preview and sync use the IMAP connector.
+- **Tests**: added a mock IMAP server test (greeting, LOGIN, LIST, SELECT,
+  SEARCH, FETCH literal, LOGOUT), an email MIME/header/attachment parsing test
+  and a config mapping test. Full library suite 2,747 passed.
+
 ## [0.130.59] - 2026-12-17
 
 Google BigQuery data source.

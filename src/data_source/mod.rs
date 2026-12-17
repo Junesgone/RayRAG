@@ -44,6 +44,8 @@ pub enum DocumentSource {
     RestApi,
     /// Google BigQuery rows (RAGFlow `bigquery_connector.py`).
     BigQuery,
+    /// IMAP email messages and attachments (RAGFlow `imap_connector.py`).
+    Imap,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -98,6 +100,7 @@ impl DocumentSource {
             DocumentSource::Salesforce => "salesforce",
             DocumentSource::RestApi => "rest_api",
             DocumentSource::BigQuery => "bigquery",
+            DocumentSource::Imap => "imap",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -135,6 +138,7 @@ impl DocumentSource {
             "salesforce" => Some(DocumentSource::Salesforce),
             "rest_api" => Some(DocumentSource::RestApi),
             "bigquery" => Some(DocumentSource::BigQuery),
+            "imap" => Some(DocumentSource::Imap),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -262,6 +266,9 @@ pub use rest_api::RestApiConnector;
 
 pub mod bigquery;
 pub use bigquery::BigQueryConnector;
+
+pub mod imap;
+pub use imap::ImapConnector;
 
 pub mod blob;
 pub mod form_fields;
