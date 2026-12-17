@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.69
+version               = 0.130.70
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.69: 对齐 LLM_TIMEOUT_SECONDS 远端模型超时语义（本地端点保持无总超时）；含 v0.130.68 的 LLM 聊天重试策略与 v0.130.38 baseline zvec。
+changelog             = v0.130.70: 实现 OLLAMA_KEEP_ALIVE（默认 -1）并接入 Ollama 原生 embedding；含 v0.130.69 的 LLM_TIMEOUT_SECONDS 与 v0.130.38 baseline zvec。

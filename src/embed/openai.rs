@@ -47,12 +47,13 @@ impl OpenAIEmbedder {
             .iter()
             .map(|text| text.replace("<|endoftext|>", ""))
             .collect();
+        let keep_alive = ollama_keep_alive()?;
         let request = serde_json::json!({
             "model": self.model,
             "input": cleaned,
             "truncate": true,
             "options": {"use_mmap": true},
-            "keep_alive": -1,
+            "keep_alive": keep_alive,
         });
         let mut builder = self.client.post(&url).json(&request);
         if !self.api_key.trim().is_empty() && self.api_key.trim() != "x" {
@@ -1501,6 +1502,24 @@ impl OpenAIEmbedder {
         })?;
         parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
     }
+}
+
+/// Parse RAGFlow's `OLLAMA_KEEP_ALIVE` (default -1 = keep models loaded,
+/// matching upstream `OllamaEmbed`/`OllamaCV`'s `int(os.environ.get(...))`).
+fn parse_ollama_keep_alive(value: Option<&str>) -> Result<i64> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(-1),
+        Some(text) => text.parse::<i64>().map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid OLLAMA_KEEP_ALIVE {text:?}: {error}. Expected an integer number of seconds or -1 to keep the model loaded."
+            )
+        }),
+    }
+}
+
+fn ollama_keep_alive() -> Result<i64> {
+    let value = std::env::var("OLLAMA_KEEP_ALIVE").ok();
+    parse_ollama_keep_alive(value.as_deref())
 }
 
 #[derive(Serialize)]

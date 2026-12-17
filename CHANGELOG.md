@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.70] - 2026-12-18
+
+Ollama keep-alive compatibility.
+
+### `OLLAMA_KEEP_ALIVE`
+
+- **Ollama embeddings**: native `/api/embed` requests now send
+  `keep_alive` from RAGFlow's `OLLAMA_KEEP_ALIVE` environment variable (default
+  `-1`, keeping models loaded like upstream `OllamaEmbed`); invalid integer
+  values fail with a clear error instead of being silently ignored.
+- **Template/docs**: `.env.example` documents `OLLAMA_KEEP_ALIVE=-1`;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (216 env vars, 420 routes); the embedding coverage row records
+  the behaviour.
+- **Tests**: added an env parsing test (unset/blank/300/-1/invalid). Full
+  library suite 2,760 passed.
+
 ## [0.130.69] - 2026-12-18
 
 LLM timeout compatibility.
