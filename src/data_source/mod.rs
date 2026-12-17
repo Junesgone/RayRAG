@@ -38,6 +38,8 @@ pub enum DocumentSource {
     Jira,
     /// Moodle courses and modules (RAGFlow `moodle_connector.py`).
     Moodle,
+    /// Salesforce CRM records (RAGFlow `salesforce_connector.py`).
+    Salesforce,
     Blob,
     /// Local filesystem directory (RAGFlow has no local connector; this is the
     /// offline equivalent of the WebDAV/Blob file connectors).
@@ -89,6 +91,7 @@ impl DocumentSource {
             DocumentSource::Teams => "teams",
             DocumentSource::Jira => "jira",
             DocumentSource::Moodle => "moodle",
+            DocumentSource::Salesforce => "salesforce",
             DocumentSource::Blob => "blob",
             DocumentSource::Local => "local",
             DocumentSource::WebDav => "webdav",
@@ -123,6 +126,7 @@ impl DocumentSource {
             "teams" => Some(DocumentSource::Teams),
             "jira" => Some(DocumentSource::Jira),
             "moodle" => Some(DocumentSource::Moodle),
+            "salesforce" => Some(DocumentSource::Salesforce),
             "blob" => Some(DocumentSource::Blob),
             "local" => Some(DocumentSource::Local),
             "webdav" => Some(DocumentSource::WebDav),
@@ -241,6 +245,9 @@ pub use jira::JiraConnector;
 
 pub mod moodle;
 pub use moodle::MoodleConnector;
+
+pub mod salesforce;
+pub use salesforce::SalesforceConnector;
 
 pub mod blob;
 pub mod form_fields;

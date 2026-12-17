@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.57] - 2026-12-17
+
+Salesforce CRM records data source.
+
+### Salesforce data source
+
+- **Salesforce connector**: implemented `SalesforceConnector` in
+  `src/data_source/salesforce.rs` — OAuth client-credentials token from
+  `{instance_url}/services/oauth2/token`, `/sobjects` validation of configured
+  objects (`Knowledge__kav` optional, other missing/non-queryable objects
+  reported), per-object field describe (skipping address/location compounds),
+  SOQL queries ordered by `SystemModstamp` with `nextRecordsUrl` pagination,
+  deterministic `Salesforce {Object}` text bodies (sorted fields),
+  `{Object}/{Id}` ids and `object`/`record_id`/`web_url` metadata.
+- **Wiring**: form fields `credentials.instance_url`/`client_id`/`client_secret`,
+  `objects`, `api_version` and `batch_size` map onto the source record; connect,
+  file preview and sync use the Salesforce connector.
+- **Tests**: added a mock Salesforce test (client-credentials form, Bearer token,
+  `/sobjects`, describe, SOQL query, deterministic body ordering, metadata) and
+  a config mapping test. Full library suite 2,739 passed.
+
 ## [0.130.56] - 2026-12-17
 
 Moodle courses and modules data source.
