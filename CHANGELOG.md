@@ -2,6 +2,32 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.64] - 2026-12-17
+
+Additional provider presets and UI browser re-verification.
+
+### AI provider catalog
+
+- **Gateway presets**: added curated provider presets for RAGFlow factories
+  missing from the catalog — `Hubris`, `Synthorai`, `GreenPT`, `aimlapi.com` and
+  `MWS` — with their upstream endpoints, default API-key env names, capability
+  kinds (chat/embedding/rerank/vision where applicable) and notes (including
+  the MWS project-root requirement).
+- **Tests**: added a preset test asserting the new endpoints and rerank
+  capabilities; all 16 provider tests pass. Full library suite 2,754 passed.
+
+### Browser UI verification
+
+- Traversed 21 routes in headless Chrome (dashboard, datasets, chats, searches,
+  agents, agent templates, memories, files/skills, all user-setting pages and
+  admin pages): 0 console errors, 0 page errors, 0 network errors, no horizontal
+  overflow.
+- Clicked visible buttons across 8 core routes: remaining non-responses are the
+  loading spinner, disabled/off-screen pager arrows, and bulk-action buttons
+  inside the hidden selection bar (no selection), not broken controls.
+- Mobile check at 390x844: every route has document scrollWidth == clientWidth
+  (no horizontal page scroll); tables scroll inside their wrappers.
+
 ## [0.130.63] - 2026-12-17
 
 Native BaiduYiyan rerank.
