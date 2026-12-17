@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.68"
+version = "0.130.69"
 dependencies = [
  "aes 0.8.4",
  "anyhow",

@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.69] - 2026-12-18
+
+LLM timeout compatibility.
+
+### `LLM_TIMEOUT_SECONDS`
+
+- **Remote model timeout**: `model_timeout_for` now honours RAGFlow's
+  `LLM_TIMEOUT_SECONDS` (default 600 when the variable is set; positive integer
+  required, invalid/zero values are logged and fall back to
+  `RAYRAG_MODEL_TIMEOUT`). Local/LAN OpenAI-compatible endpoints still get no
+  connection or total request timeout, so slow local models are never cut off.
+- **Template/docs**: `.env.example` documents `LLM_TIMEOUT_SECONDS=600` (model
+  catalog probes clamp it to 1..120); the internal parameter registry was
+  regenerated; the chat coverage row records the timeout behaviour.
+- **Tests**: added a unit test for timeout parsing (empty/valid/zero/invalid)
+  and local endpoint exclusions. Full library suite 2,759 passed.
+
 ## [0.130.68] - 2026-12-18
 
 LLM chat retry policy.

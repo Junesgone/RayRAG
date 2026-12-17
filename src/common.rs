@@ -1643,11 +1643,43 @@ pub mod cmd_timeout {
 
     /// Model request timeout for one endpoint: None means the request may take
     /// as long as the local model needs (no total timeout).
+    /// Parse `LLM_TIMEOUT_SECONDS` (RAGFlow chat timeout, default 600 when the
+    /// variable is present; empty/invalid values are reported).
+    pub fn parse_llm_timeout_seconds(value: Option<&str>) -> anyhow::Result<Option<u64>> {
+        match value.map(str::trim).filter(|text| !text.is_empty()) {
+            None => Ok(None),
+            Some(text) => {
+                let seconds = text.parse::<u64>().map_err(|error| {
+                    anyhow::anyhow!(
+                        "Invalid LLM_TIMEOUT_SECONDS {text:?}: {error}. Expected a positive integer number of seconds."
+                    )
+                })?;
+                if seconds == 0 {
+                    anyhow::bail!(
+                        "Invalid LLM_TIMEOUT_SECONDS {text:?}: expected a positive integer number of seconds."
+                    );
+                }
+                Ok(Some(seconds))
+            }
+        }
+    }
+
+    /// Resolve the remote model request budget. RAGFlow's
+    /// `LLM_TIMEOUT_SECONDS` (default 600) takes precedence when set; otherwise
+    /// RayRAG's `RAYRAG_MODEL_TIMEOUT` applies. Local/LAN endpoints always get
+    /// no total timeout, as local models can be arbitrarily slow.
     pub fn model_timeout_for(base_url: &str) -> Option<std::time::Duration> {
         if is_local_model_endpoint(base_url) {
-            None
-        } else {
-            Some(std::time::Duration::from_secs(model_seconds()))
+            return None;
+        }
+        let llm_timeout = std::env::var("LLM_TIMEOUT_SECONDS").ok();
+        match parse_llm_timeout_seconds(llm_timeout.as_deref()) {
+            Ok(Some(seconds)) => Some(std::time::Duration::from_secs(seconds)),
+            Ok(None) => Some(std::time::Duration::from_secs(model_seconds())),
+            Err(error) => {
+                tracing::error!("{error}; falling back to RAYRAG_MODEL_TIMEOUT");
+                Some(std::time::Duration::from_secs(model_seconds()))
+            }
         }
     }
 
