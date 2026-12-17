@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.77] - 2026-12-18
+
+AIMLAPI_API_URL default base override.
+
+### AIMLAPI default endpoint
+
+- **`AIMLAPI_API_URL`**: the `aimlapi.com` provider's default base URL now
+  honours RAGFlow's `AIMLAPI_API_URL` when a model does not configure an explicit
+  base (blank values fall back to the preset; trailing slashes are removed).
+  This feeds provider creation, base URL suggestions and chat/embedding/vision
+  default-base resolution.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (225 env vars, 420 routes).
+- **Tests**: added a trimming/blank-value test for the override helper. Full
+  library suite 2,769 passed.
+
 ## [0.130.76] - 2026-12-18
 
 RAPTOR_MAX_ERRORS environment compatibility.

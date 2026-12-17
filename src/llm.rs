@@ -4614,7 +4614,7 @@ impl TtsModel for UnsupportedModel {
 fn resolve_base_url(provider: &str, api_base: Option<&str>, fallback: &str) -> String {
     api_base
         .map(str::to_string)
-        .or_else(|| crate::providers::provider_default_base(provider, provider).map(str::to_string))
+        .or_else(|| crate::providers::provider_default_base(provider, provider))
         .unwrap_or_else(|| fallback.to_string())
 }
 

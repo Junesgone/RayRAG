@@ -1469,8 +1469,7 @@ fn available_provider_urls(provider_name: &str) -> BTreeMap<String, String> {
         url.insert(
             "intl".to_string(),
             crate::providers::provider_default_base("siliconflow_intl", "siliconflow_intl")
-                .unwrap_or("https://api.siliconflow.com/v1")
-                .to_string(),
+                .unwrap_or_else(|| "https://api.siliconflow.com/v1".to_string()),
         );
     } else if provider_name == "Tongyi-Qianwen" {
         url.insert(
@@ -2319,12 +2318,13 @@ pub(crate) fn provider_connection_candidate(
     let api_base = base_url
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .map(str::to_string)
         .or_else(|| crate::providers::provider_default_base(&factory.name, &factory.name))
         .unwrap_or_default();
     Some(crate::api::features::Provider {
         id: crate::providers::provider_id_slug(&factory.name),
         name: factory.name.clone(),
-        api_base: api_base.to_string(),
+        api_base,
         models: factory
             .llm
             .iter()
@@ -2342,7 +2342,6 @@ pub(crate) fn provider_connection_candidate(
 fn region_intl_base(provider_name: &str, region: Option<&str>) -> Option<String> {
     if region == Some("intl") && provider_name.eq_ignore_ascii_case("siliconflow") {
         crate::providers::provider_default_base("siliconflow_intl", "siliconflow_intl")
-            .map(str::to_string)
     } else {
         None
     }

@@ -184,7 +184,7 @@ pub fn normalize_inference_base(provider_id: &str, provider_name: &str, api_base
     if trimmed.is_empty() {
         if let Some(default) = crate::providers::provider_default_base(provider_id, provider_name) {
             return crate::providers::provider_dialect(provider_id, provider_name)
-                .apply_v1_suffix(default)
+                .apply_v1_suffix(&default)
                 .to_string();
         }
         return String::new();
@@ -1927,7 +1927,7 @@ pub fn factory_endpoint(factory: &str) -> Option<String> {
         .into_iter()
         .find(|provider| provider.factory == factory)
         .and_then(|provider| provider.url.get("default").cloned())
-        .or_else(|| crate::providers::provider_default_base(factory, factory).map(str::to_owned))
+        .or_else(|| crate::providers::provider_default_base(factory, factory))
 }
 
 /// `(factory, default endpoint, static model count)` — compact summary of the

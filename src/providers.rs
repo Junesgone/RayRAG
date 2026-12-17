@@ -1245,11 +1245,35 @@ pub fn canonical_provider_name(provider_id: &str, provider_name: &str) -> String
 }
 
 /// Resolve the default API base for a provider (id or name), if a preset exists.
-pub fn provider_default_base(provider_id: &str, provider_name: &str) -> Option<&'static str> {
-    provider_preset(provider_id)
-        .or_else(|| provider_preset_by_name(provider_name))
-        .map(|preset| preset.base_url)
-        .filter(|base| !base.is_empty() && !base.starts_with("builtin://"))
+pub fn provider_default_base(provider_id: &str, provider_name: &str) -> Option<String> {
+    let preset = provider_preset(provider_id).or_else(|| provider_preset_by_name(provider_name))?;
+    // RAGFlow's AIMLAPI factories fall back to `AIMLAPI_API_URL` when no base
+    // URL was configured (`chat_model.py`, `embedding_model.py`, `cv_model.py`).
+    if preset.id.eq_ignore_ascii_case("aimlapi.com")
+        || preset.name.eq_ignore_ascii_case("aimlapi.com")
+    {
+        let configured = std::env::var("AIMLAPI_API_URL").ok();
+        if let Some(base) = aimlapi_base_override(configured.as_deref()) {
+            return Some(base);
+        }
+    }
+    let base = preset.base_url;
+    if base.is_empty() || base.starts_with("builtin://") {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+/// Trim and validate `AIMLAPI_API_URL`: blank values fall back to the preset,
+/// trailing slashes are removed like the OpenAI-compatible clients do.
+fn aimlapi_base_override(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Resolve the recommended API-key environment variable for a provider.
