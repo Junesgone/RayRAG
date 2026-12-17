@@ -24,6 +24,22 @@ pub const MAX_BLOB_SIZE_THUMBNAIL: usize = 50 * 1024 * 1024;
 /// RAGFlow `file_utils.py::MAX_BLOB_SIZE_PDF` (100 MiB).
 pub const MAX_BLOB_SIZE_PDF: usize = 100 * 1024 * 1024;
 
+/// RAGFlow `MAX_FILE_NUM_PER_USER` (0 = unlimited). Returns the configured
+/// limit for this process; upstream reads it on every upload check.
+pub fn max_file_num_per_user() -> usize {
+    crate::settings::Settings::from_env().max_file_num_per_user as usize
+}
+
+/// Upstream `DocumentService.check_doc_health`: when `MAX_FILE_NUM_PER_USER` is
+/// positive and the tenant (RayRAG's single-tenant deployment) already owns at
+/// least that many documents, an upload must fail with the upstream message.
+pub fn file_number_quota_exceeded(existing: usize, adding: usize, limit: usize) -> bool {
+    limit > 0 && existing.saturating_add(adding) > limit
+}
+
+/// The exact upstream error raised by `check_doc_health`.
+pub const FILE_NUMBER_QUOTA_MESSAGE: &str = "Exceed the maximum file number of a free user!";
+
 /// RAGFlow `api/db/__init__.py::FileType`.
 ///
 /// `filename_type` derives only document/media classifications from a filename;

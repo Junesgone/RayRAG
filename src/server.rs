@@ -2292,6 +2292,14 @@ async fn upload_web_document(
     if !kb_manageable(&state, &dataset_id, &auth) {
         return api_error_result(StatusCode::OK, code::UNAUTHENTICATED, "no authorization");
     }
+    let quota_limit = crate::api::utils::max_file_num_per_user();
+    if crate::api::utils::file_number_quota_exceeded(state.docs.list_all().len(), 1, quota_limit) {
+        return api_error_result(
+            StatusCode::OK,
+            102,
+            crate::api::utils::FILE_NUMBER_QUOTA_MESSAGE,
+        );
+    }
     let mut multipart = match Multipart::from_request(request, &state).await {
         Ok(multipart) => multipart,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, &error.to_string()),
@@ -2586,6 +2594,12 @@ async fn upload_document(
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
     let mut file_count = 0_usize;
+    let quota_limit = crate::api::utils::max_file_num_per_user();
+    let mut quota_remaining = if quota_limit > 0 {
+        quota_limit.saturating_sub(state.docs.list_all().len())
+    } else {
+        usize::MAX
+    };
     let mut pending: Vec<(String, String, PersistedUpload)> = Vec::new();
     let mut parent_path: Option<String> = None;
     let mut parser_config_request: Option<serde_json::Value> = None;
@@ -2623,6 +2637,14 @@ async fn upload_document(
             continue;
         }
         let original_name = field.file_name().unwrap_or("uploaded").to_string();
+        if quota_limit > 0 && quota_remaining == 0 {
+            failed.push(serde_json::json!({
+                "name": original_name,
+                "message": crate::api::utils::FILE_NUMBER_QUOTA_MESSAGE
+            }));
+            continue;
+        }
+        quota_remaining = quota_remaining.saturating_sub(1);
         let doc_id = uuid::Uuid::new_v4().to_string();
         match persist_upload_field(field, &upload_dir, &doc_id, state.max_upload_bytes).await {
             Ok(upload) => pending.push((doc_id, original_name, upload)),

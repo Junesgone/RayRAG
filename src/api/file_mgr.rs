@@ -1257,6 +1257,13 @@ pub async fn upload_files(
     if base_parent != "root" && state.files.get(&base_parent).is_none() {
         return data_error("Can't find this folder!");
     }
+    if crate::api::utils::file_number_quota_exceeded(
+        state.docs.list_all().len(),
+        uploads.len(),
+        crate::api::utils::max_file_num_per_user(),
+    ) {
+        return data_error(crate::api::utils::FILE_NUMBER_QUOTA_MESSAGE);
+    }
     let mut rows = Vec::new();
     for (filename, bytes) in uploads {
         let segments = upload_path_segments(&filename);

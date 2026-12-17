@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.74] - 2026-12-18
+
+MAX_FILE_NUM_PER_USER quota enforcement.
+
+### File-count quota
+
+- **`MAX_FILE_NUM_PER_USER`**: RAGFlow's per-user document limit is now
+  enforced (0 = unlimited). Dataset document upload (local and web) and file
+  manager uploads reject new files once the deployment already owns that many
+  documents, using upstream's exact message `Exceed the maximum file number of
+  a free user!`; local batches count already-accepted files before the next
+  check.
+- **Template/docs**: `.env.example` documents `MAX_FILE_NUM_PER_USER=0`;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (222 env vars, 420 routes).
+- **Tests**: added a unit test for the quota boundary (unlimited, exact fit,
+  overflow, saturating addition) and the upstream error text. Full library
+  suite 2,765 passed.
+
 ## [0.130.73] - 2026-12-18
 
 GraphRAG extraction concurrency and error budget envs.
