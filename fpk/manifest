@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.79
+version               = 0.130.80
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.79: 补齐 RAGFLOW_BROWSER_FETCH_CONCURRENCY/ACQUIRE_TIMEOUT/TIMEOUT 网页抓取并发与超时控制；含 v0.130.78 的 UI 复检与 v0.130.38 baseline zvec。
+changelog             = v0.130.80: 实装 TTS 结果缓存与 RAGFLOW_TTS_CACHE_TTL_SECONDS；含 v0.130.79 的浏览器抓取并发/超时与 v0.130.38 baseline zvec。

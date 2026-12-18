@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.80] - 2026-12-18
+
+TTS result caching with RAGFLOW_TTS_CACHE_TTL_SECONDS.
+
+### Speech cache
+
+- **TTS cache**: `POST /api/v1/chat/audio/speech` now caches synthesized
+  audio in memory, keyed by API base, model, voice and SHA-256 of the text
+  (mirroring upstream's `tts:cache:<model_id>:<sha256>` key, separated per
+  provider/voice so entries never collide).
+- **`RAGFLOW_TTS_CACHE_TTL_SECONDS`** (default 604800 = 7 days): positive
+  values set the expiry, `<= 0` disables caching, and invalid text logs a
+  warning and falls back to the default like upstream `_ttl_seconds`.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (229 env vars, 420 routes).
+- **Tests**: added tests for TTL parsing, cache-key separation and
+  store/hit/disabled-TTL behaviour. Full library suite 2,773 passed.
+
 ## [0.130.79] - 2026-12-18
 
 Browser fetch concurrency and timeout envs for web uploads.

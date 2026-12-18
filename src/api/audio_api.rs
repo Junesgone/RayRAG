@@ -23,7 +23,9 @@
 //!   partial events still gets the text, and the deviation is documented rather than faked with
 //!   invented partials.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{FromRequest, Multipart, Request, State};
@@ -60,6 +62,101 @@ fn data_error(message: &str) -> Response {
         .into_response()
 }
 
+/// Upstream `RAGFLOW_TTS_CACHE_TTL_SECONDS` default (7 days).
+const DEFAULT_TTS_CACHE_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Parse `RAGFLOW_TTS_CACHE_TTL_SECONDS` like upstream `_ttl_seconds`:
+/// unset/blank → default; `<= 0` disables caching; invalid text logs a warning
+/// and falls back to the default.
+fn parse_tts_cache_ttl(value: Option<&str>) -> Option<i64> {
+    let raw = value.map(str::trim).filter(|text| !text.is_empty())?;
+    match raw.parse::<i64>() {
+        Ok(seconds) if seconds > 0 => Some(seconds),
+        Ok(_) => Some(0),
+        Err(error) => {
+            tracing::warn!(
+                "Invalid RAGFLOW_TTS_CACHE_TTL_SECONDS={raw:?}: {error}; using default {DEFAULT_TTS_CACHE_TTL_SECONDS}"
+            );
+            Some(DEFAULT_TTS_CACHE_TTL_SECONDS)
+        }
+    }
+}
+
+fn tts_cache_ttl() -> i64 {
+    let raw = std::env::var("RAGFLOW_TTS_CACHE_TTL_SECONDS").ok();
+    parse_tts_cache_ttl(raw.as_deref()).unwrap_or(DEFAULT_TTS_CACHE_TTL_SECONDS)
+}
+
+/// Upstream key shape: `tts:cache:<model_id>:<sha256(text)>`; RayRAG also
+/// separates by API base and voice so different providers/voices never collide.
+fn tts_cache_key(api_base: &str, model: &str, voice: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!(
+        "tts:cache:{}:{}:{}:{hex}",
+        api_base.trim_end_matches('/'),
+        model,
+        voice
+    )
+}
+
+struct TtsCacheEntry {
+    bytes: Vec<u8>,
+    content_type: String,
+    expires_at: Instant,
+}
+
+static TTS_CACHE: LazyLock<Mutex<HashMap<String, TtsCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn tts_cache_get(key: &str) -> Option<(Vec<u8>, String)> {
+    let now = Instant::now();
+    let mut cache = TTS_CACHE.lock().unwrap();
+    cache.retain(|_, entry| entry.expires_at > now);
+    cache
+        .get(key)
+        .map(|entry| (entry.bytes.clone(), entry.content_type.clone()))
+}
+
+fn tts_cache_put(key: &str, bytes: &[u8], content_type: &str, ttl_seconds: i64) {
+    if ttl_seconds <= 0 || bytes.is_empty() {
+        return;
+    }
+    let mut cache = TTS_CACHE.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, entry| entry.expires_at > now);
+    cache.insert(
+        key.to_string(),
+        TtsCacheEntry {
+            bytes: bytes.to_vec(),
+            content_type: content_type.to_string(),
+            expires_at: now + Duration::from_secs(ttl_seconds as u64),
+        },
+    );
+}
+
+fn tts_audio_response(content_type: &str, bytes: Vec<u8>) -> Response {
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header(axum::http::header::CONNECTION, "keep-alive")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|error| {
+            api_error_code(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                code::OPERATION_ERROR,
+                &error.to_string(),
+            )
+        })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SpeechRequest {
     #[serde(default)]
@@ -87,21 +184,21 @@ pub async fn speech(
         Ok(None) => return data_error("No default TTS model is set"),
         Err(error) => return data_error(&error.to_string()),
     };
+    let cache_key = tts_cache_key(
+        &client.config.api_base,
+        &client.config.model,
+        &client.default_voice,
+        text,
+    );
+    if let Some((bytes, content_type)) = tts_cache_get(&cache_key) {
+        return tts_audio_response(&content_type, bytes);
+    }
     match client.synthesize(text).await {
-        Ok(bytes) if !bytes.is_empty() => Response::builder()
-            .status(axum::http::StatusCode::OK)
-            .header(axum::http::header::CONTENT_TYPE, client.content_type())
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .header(axum::http::header::CONNECTION, "keep-alive")
-            .header("X-Accel-Buffering", "no")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|error| {
-                api_error_code(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    code::OPERATION_ERROR,
-                    &error.to_string(),
-                )
-            }),
+        Ok(bytes) if !bytes.is_empty() => {
+            let content_type = client.content_type();
+            tts_cache_put(&cache_key, &bytes, content_type, tts_cache_ttl());
+            tts_audio_response(content_type, bytes)
+        }
         Ok(_) => data_error("The TTS provider returned an empty response"),
         Err(error) => api_error_code(
             axum::http::StatusCode::BAD_GATEWAY,
