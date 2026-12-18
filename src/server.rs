@@ -6545,6 +6545,32 @@ async fn user_info(
 /// 422 JSON-deserialization. A JSON client then sees a parse failure instead of
 /// the reason. API paths get the same `{code, message}` envelope every handler
 /// uses; non-API paths keep their original response.
+/// `RAGFLOW_API_TIMING`: upstream treats any non-empty value as enabled and
+/// logs per-request timing through `logging.info`.
+fn api_timing_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|text| !text.is_empty())
+}
+
+/// When `RAGFLOW_API_TIMING` is set, log each API request's method, path,
+/// status and elapsed milliseconds (upstream `api_timing ...` log lines).
+async fn api_timing_middleware(req: Request, next: Next) -> Response {
+    if !api_timing_enabled(std::env::var("RAGFLOW_API_TIMING").ok().as_deref()) {
+        return next.run(req).await;
+    }
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    tracing::info!(
+        "api_timing method={} path={} status={} total_ms={:.2}",
+        method,
+        path,
+        response.status().as_u16(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    response
+}
+
 async fn normalize_api_error_response(req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/v1/");
     let response = next.run(req).await;
@@ -8429,6 +8455,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             require_api_auth,
         ))
         .layer(middleware::from_fn(normalize_api_error_response))
+        .layer(middleware::from_fn(api_timing_middleware))
         .with_state(state);
     configure_cors(router)
 }

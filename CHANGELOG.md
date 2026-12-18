@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.81] - 2026-12-18
+
+RAGFLOW_API_TIMING request timing logs.
+
+### API timing
+
+- **`RAGFLOW_API_TIMING`**: when set to any non-empty value, every `/api/v1`
+  request now logs `api_timing method=... path=... status=... total_ms=...`
+  (mirroring upstream's `api_timing` INFO logs). Blank/unset leaves logging
+  untouched.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (230 env vars, 420 routes).
+- **Tests**: added a truthiness test matching upstream (blank/unset off, any
+  non-blank value on). Full library suite 2,774 passed.
+
 ## [0.130.80] - 2026-12-18
 
 TTS result caching with RAGFLOW_TTS_CACHE_TTL_SECONDS.
