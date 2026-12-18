@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.79] - 2026-12-18
+
+Browser fetch concurrency and timeout envs for web uploads.
+
+### Browser fetch limits
+
+- **`RAGFLOW_BROWSER_FETCH_CONCURRENCY`** (default 2, minimum 1): headless
+  Chromium web-page-to-PDF uploads now share a bounded semaphore matching
+  RAGFlow's `web_utils.browser_fetch_slot`.
+- **`RAGFLOW_BROWSER_FETCH_ACQUIRE_TIMEOUT`** (default 5s): waiting for a
+  browser slot fails with `Too many concurrent browser fetch requests` after
+  this timeout.
+- **`RAGFLOW_BROWSER_FETCH_TIMEOUT`** (default 60s): Chromium's render timeout
+  now comes from this variable instead of a hard-coded 45s.
+- **Template/docs**: `.env.example` documents all three;
+  `docker-compose.yml` forwards them; the internal parameter registry was
+  regenerated (228 env vars, 420 routes).
+- **Tests**: added parsing tests for concurrency (default, positive, clamp to
+  1, invalid) and timeouts (default, fractional, zero, non-numeric). Full
+  library suite 2,770 passed.
+
 ## [0.130.78] - 2026-12-18
 
 Files page bulk actions now explain themselves and UI audit refresh.

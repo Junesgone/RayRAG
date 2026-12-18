@@ -2410,7 +2410,91 @@ async fn upload_web_document(
     }
 }
 
+/// Parse `RAGFLOW_BROWSER_FETCH_CONCURRENCY` (upstream default 2; values below
+/// 1 clamp to 1 like `max(1, int(...))`, non-integers are reported).
+fn parse_browser_fetch_concurrency(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = text.parse::<i64>().map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid RAGFLOW_BROWSER_FETCH_CONCURRENCY {text:?}: {error}. Expected a positive integer (default 2)."
+                )
+            })?;
+            Ok(Some(parsed.max(1) as usize))
+        }
+    }
+}
+
+fn browser_fetch_concurrency() -> usize {
+    let raw = std::env::var("RAGFLOW_BROWSER_FETCH_CONCURRENCY").ok();
+    match parse_browser_fetch_concurrency(raw.as_deref()) {
+        Ok(Some(value)) => value,
+        Ok(None) => 2,
+        Err(error) => {
+            tracing::error!("{error}; falling back to 2");
+            2
+        }
+    }
+}
+
+/// Parse a positive timeout in seconds (may be fractional) for the browser
+/// fetch envs; invalid or non-positive values are reported.
+fn parse_browser_fetch_seconds(
+    label: &str,
+    value: Option<&str>,
+    default: f64,
+) -> anyhow::Result<Option<f64>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = text.parse::<f64>().map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid {label} {text:?}: {error}. Expected a positive number of seconds (default {default})."
+                )
+            })?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                anyhow::bail!(
+                    "Invalid {label} {text:?}: expected a positive number of seconds (default {default})."
+                );
+            }
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn browser_fetch_seconds(label: &str, default: f64) -> f64 {
+    let raw = std::env::var(label).ok();
+    match parse_browser_fetch_seconds(label, raw.as_deref(), default) {
+        Ok(Some(value)) => value,
+        Ok(None) => default,
+        Err(error) => {
+            tracing::error!("{error}; falling back to {default}");
+            default
+        }
+    }
+}
+
+fn browser_fetch_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+        std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(browser_fetch_concurrency()));
+    &SEM
+}
+
 async fn render_url_to_pdf(url: &str) -> anyhow::Result<Vec<u8>> {
+    // RAGFlow web_utils.py: bounded browser slots with a busy timeout.
+    let acquire_timeout = browser_fetch_seconds("RAGFLOW_BROWSER_FETCH_ACQUIRE_TIMEOUT", 5.0);
+    let _slot = match tokio::time::timeout(
+        std::time::Duration::from_secs_f64(acquire_timeout),
+        browser_fetch_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => anyhow::bail!("Browser fetch semaphore is closed"),
+        Err(_) => anyhow::bail!("Too many concurrent browser fetch requests"),
+    };
+    let render_timeout = browser_fetch_seconds("RAGFLOW_BROWSER_FETCH_TIMEOUT", 60.0);
     let binary = std::env::var("RAYRAG_CHROMIUM_BIN").unwrap_or_else(|_| "chromium".to_string());
     let stamp = uuid::Uuid::new_v4();
     let pdf_path = std::env::temp_dir().join(format!("rayrag-web-{stamp}.pdf"));
@@ -2430,11 +2514,15 @@ async fn render_url_to_pdf(url: &str) -> anyhow::Result<Vec<u8>> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let output =
-        match tokio::time::timeout(std::time::Duration::from_secs(45), command.output()).await {
-            Ok(output) => output?,
-            Err(_) => anyhow::bail!("Chromium timed out while rendering the page"),
-        };
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs_f64(render_timeout),
+        command.output(),
+    )
+    .await
+    {
+        Ok(output) => output?,
+        Err(_) => anyhow::bail!("Chromium timed out while rendering the page"),
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !output.status.success() {
