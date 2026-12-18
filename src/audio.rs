@@ -47,6 +47,37 @@ pub struct Transcription {
     pub tokens: usize,
 }
 
+/// Resolve the TTS default voice: explicit `RAYRAG_TTS_VOICE` first, then
+/// RAGFlow's provider defaults (`STEPFUN_TTS_VOICE` -> "cixingnansheng" for
+/// StepFun hosts/models, `GPUSTACK_TTS_VOICE` -> "aiden" for GPUStack
+/// hosts/models), otherwise OpenAI's "alloy".
+fn default_tts_voice(
+    api_base: &str,
+    model: &str,
+    explicit: Option<&str>,
+    stepfun_voice: Option<&str>,
+    gpustack_voice: Option<&str>,
+) -> String {
+    let pick = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(voice) = pick(explicit) {
+        return voice;
+    }
+    let host = api_base.trim().to_ascii_lowercase();
+    let model = model.trim().to_ascii_lowercase();
+    if host.contains("stepfun") || model.starts_with("step-") || model.starts_with("stepfun") {
+        return pick(stepfun_voice).unwrap_or_else(|| "cixingnansheng".to_string());
+    }
+    if host.contains("gpustack") || model.starts_with("gpustack") {
+        return pick(gpustack_voice).unwrap_or_else(|| "aiden".to_string());
+    }
+    "alloy".to_string()
+}
+
 /// Build an optional TTS client from environment (`RAYRAG_TTS_API_BASE` +
 /// `RAYRAG_TTS_API_KEY` + `RAYRAG_TTS_MODEL` + `RAYRAG_TTS_VOICE`). Returns `Ok(None)` when the base
 /// URL is unset or blank, which is what makes `POST /api/v1/chat/audio/speech` answer
@@ -65,11 +96,16 @@ pub fn tts_from_env() -> Result<Option<TtsClient>> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "tts-1".to_string());
-    let voice = std::env::var("RAYRAG_TTS_VOICE")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "alloy".to_string());
+    let explicit_voice = std::env::var("RAYRAG_TTS_VOICE").ok();
+    let stepfun_voice = std::env::var("STEPFUN_TTS_VOICE").ok();
+    let gpustack_voice = std::env::var("GPUSTACK_TTS_VOICE").ok();
+    let voice = default_tts_voice(
+        &api_base,
+        &model,
+        explicit_voice.as_deref(),
+        stepfun_voice.as_deref(),
+        gpustack_voice.as_deref(),
+    );
     Ok(Some(TtsClient::with_voice(
         AudioConfig {
             api_base,

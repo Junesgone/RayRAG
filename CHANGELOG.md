@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.82] - 2026-12-18
+
+Provider default TTS voices for StepFun and GPUStack.
+
+### TTS voice defaults
+
+- **`STEPFUN_TTS_VOICE`** / **`GPUSTACK_TTS_VOICE`**: when `RAYRAG_TTS_VOICE`
+  is unset, StepFun endpoints/models default to `STEPFUN_TTS_VOICE` or
+  `cixingnansheng`, and GPUStack endpoints/models default to
+  `GPUSTACK_TTS_VOICE` or `aiden` (matching upstream `tts_model.py`). An
+  explicit `RAYRAG_TTS_VOICE` still wins everywhere; other providers keep
+  `alloy`.
+- **Template/docs**: `.env.example` documents both variables;
+  `docker-compose.yml` forwards them; the internal parameter registry was
+  regenerated (232 env vars, 420 routes).
+- **Tests**: added a voice-precedence test covering explicit, StepFun host and
+  model prefixes, GPUStack host, ignored provider envs for other hosts and
+  blank provider values. Full library suite 2,775 passed.
+
 ## [0.130.81] - 2026-12-18
 
 RAGFLOW_API_TIMING request timing logs.
