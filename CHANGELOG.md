@@ -2,6 +2,18 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.117] - 2026-12-20
+
+BaiChuan requests trim unsupported sampling fields.
+
+### BaiChuan request fields
+
+- **Only temperature/top_p**: BaiChuan provider/base chat requests now drop
+  `max_tokens`, `max_completion_tokens`, `presence_penalty`,
+  `frequency_penalty` and `n`, keeping `temperature`/`top_p` alongside the
+  server `web_search` tool, matching upstream `_format_params`/`_clean_conf`.
+- **Tests**: extended the BaiChuan assertion; full library suite 2,796 passed.
+
 ## [0.130.116] - 2026-12-20
 
 BaiduYiyan model case and BaiChuan web-search parity.

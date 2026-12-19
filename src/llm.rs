@@ -3428,8 +3428,17 @@ fn build_chat_request_body(
         body["presence_penalty"] = serde_json::json!(0.0);
         body["frequency_penalty"] = serde_json::json!(0.0);
     }
-    // Upstream BaiChuanChat enables server-side web search via an extra tool.
+    // Upstream BaiChuanChat enables server-side web search via an extra tool
+    // and sends only temperature/top_p plus messages/tools (no max_tokens or
+    // penalty fields).
     if provider_lower.contains("baichuan") || base_lower.contains("baichuan") {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("max_tokens");
+            object.remove("max_completion_tokens");
+            object.remove("presence_penalty");
+            object.remove("frequency_penalty");
+            object.remove("n");
+        }
         let tool = serde_json::json!({
             "type": "web_search",
             "web_search": {"enable": true, "search_mode": "performance_first"},
