@@ -3723,7 +3723,10 @@ fn resolve_component_timeout_with(
         }
         // QueritContents crawls up to ten pages; the upstream decorator default is 70s.
         "QUERITCONTENTS" => Some(Duration::from_secs(70)),
-        "EXESQL" | "INVOKE" => Some(Duration::from_secs(3)),
+        // Upstream `agent/tools/exesql.py` decorates the SQL tool with 60s;
+        // `agent/component/invoke.py` uses 3s for the Invoke component.
+        "EXESQL" => Some(Duration::from_secs(60)),
+        "INVOKE" => Some(Duration::from_secs(3)),
         _ => None,
     } {
         return timeout;

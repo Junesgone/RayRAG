@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.97] - 2026-12-19
+
+ExeSQL component timeout default corrected.
+
+### ExeSQL timeout
+
+- **Default timeout**: `ExeSQL` nodes now resolve to upstream's 60-second
+  default (`agent/tools/exesql.py`) instead of sharing the Invoke component's
+  3-second default; `Invoke` keeps 3 seconds. Per-component env overrides and
+  the global fallback precedence are unchanged.
+- **Tests**: updated the timeout-resolution test (ExeSQL 60s, Invoke 3s); full
+  library suite 2,787 passed.
+
 ## [0.130.96] - 2026-12-19
 
 QUART_BODY_TIMEOUT upload read timeout.
