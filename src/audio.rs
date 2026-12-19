@@ -159,10 +159,11 @@ pub fn asr_from_env() -> Result<Option<AsrClient>> {
 }
 
 impl AsrClient {
-    pub fn new(config: AudioConfig) -> Self {
+    pub fn new(mut config: AudioConfig) -> Self {
         // Local/LAN speech servers can be slow; use the same timeout policy as
         // chat/embedding/rerank clients (no total timeout for local endpoints).
         let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
+        config.model = crate::model_meta::strip_model_instance_suffix(&config.model).to_string();
         Self { config, client }
     }
 
@@ -250,10 +251,11 @@ impl TtsClient {
         Self::with_voice(config, "alloy")
     }
 
-    pub fn with_voice(config: AudioConfig, default_voice: impl Into<String>) -> Self {
+    pub fn with_voice(mut config: AudioConfig, default_voice: impl Into<String>) -> Self {
         // Local/LAN speech servers can be slow; use the same timeout policy as
         // chat/embedding/rerank clients (no total timeout for local endpoints).
         let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
+        config.model = crate::model_meta::strip_model_instance_suffix(&config.model).to_string();
         Self {
             config,
             default_voice: default_voice.into(),

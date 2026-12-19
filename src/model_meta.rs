@@ -214,7 +214,15 @@ pub fn normalize_inference_base(provider_id: &str, provider_name: &str, api_base
 /// (`generalv3.5`, `max-32k`, `lite`, `generalv3`, `pro-128k`, `4.0Ultra`),
 /// while RAGFlow's catalog exposes display names such as `Spark-Max`.
 /// Mirrors `rag/llm/chat_model.py::SparkChat.__init__`.
+/// RAGFlow model ids may carry an instance suffix separated by `___`
+/// (e.g. `BAAI/bge-m3___default`); upstream provider classes call
+/// `model_name.split("___")[0]` before sending the model to the endpoint.
+pub fn strip_model_instance_suffix(model: &str) -> &str {
+    model.split("___").next().unwrap_or(model)
+}
+
 pub fn normalize_chat_model_name(provider: Option<&str>, api_base: &str, model: &str) -> String {
+    let model = strip_model_instance_suffix(model);
     let provider = provider.unwrap_or_default().to_ascii_lowercase();
     let base = api_base.to_ascii_lowercase();
     let is_spark = provider.contains("spark")

@@ -918,7 +918,7 @@ impl OpenAIEmbedder {
             client: crate::common::cmd_timeout::model_client_for(api_base),
             api_base: api_base.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
-            model: model.to_string(),
+            model: crate::model_meta::strip_model_instance_suffix(model).to_string(),
             provider: None,
         }
     }

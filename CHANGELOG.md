@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.119] - 2026-12-20
+
+Model ids with RAGFlow `___` instance suffixes resolve to the base model.
+
+### Model instance suffix
+
+- **Base model before endpoint**: model identifiers such as
+  `BAAI/bge-m3___default` now strip the `___` instance suffix before
+  provider mapping and HTTP payloads for chat (including Spark/Baidu
+  normalization), embeddings, rerankers and ASR/TTS clients, matching
+  upstream provider classes that call `model_name.split("___")[0]`.
+- **Tests**: added a suffix-stripping test including Spark mapping; full
+  library suite 2,798 passed.
+
 ## [0.130.118] - 2026-12-20
 
 MWS chat requests use the provider's strict request body.

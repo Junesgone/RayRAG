@@ -376,7 +376,7 @@ impl RemoteReranker {
 
     /// Name the model the endpoint should rerank with (`RERANK_MODEL`).
     pub fn with_model(mut self, model: &str) -> Self {
-        let model = model.trim();
+        let model = crate::model_meta::strip_model_instance_suffix(model.trim());
         self.model = (!model.is_empty()).then(|| model.to_string());
         self
     }
