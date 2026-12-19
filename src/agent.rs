@@ -3715,18 +3715,23 @@ fn resolve_component_timeout_with(
         return timeout;
     }
     if let Some(timeout) = match upper.as_str() {
-        "LLM" | "MESSAGE" | "AGENT" => Some(Duration::from_secs(600)),
-        "RETRIEVAL" | "WIKIPEDIA" | "YAHOOFINANCE" => Some(Duration::from_secs(60)),
-        "TAVILYSEARCH" | "TAVILY" | "DUCKDUCKGO" | "GOOGLE" | "ARXIV" | "GOOGLESCHOLAR"
-        | "GITHUB" | "SEARXNG" | "PUBMED" | "QUERITSEARCH" | "SOFYASEARCH" | "YOUCOMSEARCH" => {
+        "LLM" | "MESSAGE" => Some(Duration::from_secs(600)),
+        // Upstream `agent/component/agent_with_tools.py` and `browser.py`.
+        "AGENT" | "BROWSER" => Some(Duration::from_secs(1200)),
+        "WIKIPEDIA" | "YAHOOFINANCE" | "EMAIL" => Some(Duration::from_secs(60)),
+        "RETRIEVAL" | "TAVILYSEARCH" | "TAVILY" | "DUCKDUCKGO" | "GOOGLE" | "ARXIV"
+        | "GOOGLESCHOLAR" | "GITHUB" | "SEARXNG" | "PUBMED" | "QUERITSEARCH" | "SOFYASEARCH"
+        | "YOUCOMSEARCH" | "AKSHARE" | "WENCAI" | "IWENCAI" | "QWEATHER" | "DEEPL" | "SOFYA" => {
             Some(Duration::from_secs(12))
         }
         // QueritContents crawls up to ten pages; the upstream decorator default is 70s.
         "QUERITCONTENTS" => Some(Duration::from_secs(70)),
-        // Upstream `agent/tools/exesql.py` decorates the SQL tool with 60s;
-        // `agent/component/invoke.py` uses 3s for the Invoke component.
+        "BGPT" => Some(Duration::from_secs(30)),
+        // Upstream `agent/tools/exesql.py` decorates the SQL tool with 60s.
         "EXESQL" => Some(Duration::from_secs(60)),
-        "INVOKE" => Some(Duration::from_secs(3)),
+        // `agent/component/invoke.py`, `switch.py` and
+        // `variable_aggregator.py` use 3s.
+        "INVOKE" | "SWITCH" | "VARIABLEAGGREGATOR" => Some(Duration::from_secs(3)),
         _ => None,
     } {
         return timeout;

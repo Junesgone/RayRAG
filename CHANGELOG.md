@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.98] - 2026-12-19
+
+Agent component timeout defaults aligned with RAGFlow.
+
+### Component timeouts
+
+- **Aligned defaults**: `Retrieval` now uses 12s (upstream
+  `agent/tools/retrieval.py`), `Agent`/`Browser` use 20 minutes
+  (`agent_with_tools.py`/`browser.py`), `Email` 60s, `Akshare`/`Wencai`/
+  `QWeather`/`Deepl`/`Sofya` 12s, `BGPT` 30s, and
+  `VariableAggregator`/`Switch` 3s. `ExeSQL` 60s and `Invoke` 3s from the
+  previous release are unchanged; per-component env overrides still win.
+- **Tests**: extended the timeout resolution test with the new defaults; full
+  library suite 2,787 passed.
+
 ## [0.130.97] - 2026-12-19
 
 ExeSQL component timeout default corrected.
