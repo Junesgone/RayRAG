@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.86] - 2026-12-19
+
+OpenDataLoader Docling table_cells parity.
+
+### Docling-style table responses
+
+- **`table_cells` tables**: OpenDataLoader/Docling responses that expose a
+  table as `table_cells` with `num_rows`/`num_cols` (no `html` field) are now
+  detected and rebuilt into HTML exactly like upstream `_element_html`:
+  cells are positioned by `start_row_offset_idx`/`start_col_offset_idx`,
+  `rowspan`/`colspan` are honoured, spanned positions and invalid offsets are
+  skipped, text is HTML-escaped, and grids over 2,000,000 cells are rejected
+  to bound memory. Text fallback also understands `table_cells`.
+- **Coverage**: the internal OpenDataLoader coverage row records the new
+  behaviour; the table is re-validated with the coverage checker.
+- **Tests**: added a Docling-style table test (escaped text, rowspan, skipped
+  spanned cell). Full library suite 2,778 passed.
+
 ## [0.130.85] - 2026-12-19
 
 MAX_CONCURRENT_CHUNK_BUILDERS embedding concurrency.

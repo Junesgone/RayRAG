@@ -299,6 +299,7 @@ fn walk_elements(node: &Value, converted: &mut ConvertedElements) {
                 && (object.get("content").is_some()
                     || object.get("text").is_some()
                     || object.get("cells").is_some()
+                    || object.get("table_cells").is_some()
                     || object.get("html").is_some()
                     || object.get("html_content").is_some())
             {
@@ -333,7 +334,9 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .unwrap_or(text.as_str());
+                .map(str::to_owned)
+                .or_else(|| table_cells_html(element))
+                .unwrap_or_else(|| text.clone());
             if !table.is_empty() {
                 converted
                     .blocks
@@ -374,7 +377,123 @@ fn element_text(element: &Value) -> String {
             return text.to_owned();
         }
     }
-    cells_text(element.get("cells"))
+    let cells = cells_text(element.get("cells"));
+    if !cells.is_empty() {
+        return cells;
+    }
+    cells_text(element.get("table_cells"))
+}
+
+/// Docling/OpenDataLoader `table_cells` → HTML table (mirrors upstream
+/// `_element_html`): position by `start_row_offset_idx`/`start_col_offset_idx`,
+/// honour spans, skip spanned/invalid cells and escape cell text.
+fn table_cells_html(element: &Value) -> Option<String> {
+    let cells = element.get("table_cells").and_then(Value::as_array)?;
+    if cells.is_empty() {
+        return None;
+    }
+    let num_rows = json_index(element.get("num_rows")).unwrap_or(0);
+    let num_cols = json_index(element.get("num_cols")).unwrap_or(0);
+    if num_rows <= 0 || num_cols <= 0 {
+        return None;
+    }
+    let num_rows = usize::try_from(num_rows).ok()?;
+    let num_cols = usize::try_from(num_cols).ok()?;
+    // Keep HTML construction bounded; the remote service should never send a
+    // table larger than this (protects memory on hostile/buggy responses).
+    if num_rows.saturating_mul(num_cols) > 2_000_000 {
+        return None;
+    }
+    #[derive(Clone, Default)]
+    struct Cell {
+        text: String,
+        row_span: usize,
+        col_span: usize,
+        skip: bool,
+    }
+    let mut grid = vec![vec![Cell::default(); num_cols]; num_rows];
+    for cell in cells {
+        let Some(cell) = cell.as_object() else {
+            continue;
+        };
+        let row = json_index(cell.get("start_row_offset_idx")).unwrap_or(0);
+        let col = json_index(cell.get("start_col_offset_idx")).unwrap_or(0);
+        let row_span = json_index(cell.get("row_span")).unwrap_or(1).max(1) as usize;
+        let col_span = json_index(cell.get("col_span")).unwrap_or(1).max(1) as usize;
+        if row < 0 || col < 0 {
+            continue;
+        }
+        let (row, col) = (row as usize, col as usize);
+        if row >= num_rows || col >= num_cols {
+            continue;
+        }
+        let text = cell.get("text").and_then(Value::as_str).unwrap_or_default();
+        grid[row][col] = Cell {
+            text: escape_html(text),
+            row_span,
+            col_span,
+            skip: false,
+        };
+        for dr in 0..row_span {
+            for dc in 0..col_span {
+                if dr == 0 && dc == 0 {
+                    continue;
+                }
+                let (rr, cc) = (row + dr, col + dc);
+                if rr < num_rows && cc < num_cols {
+                    grid[rr][cc] = Cell {
+                        skip: true,
+                        ..Cell::default()
+                    };
+                }
+            }
+        }
+    }
+    let mut html = String::from("<table>");
+    for row in grid {
+        html.push_str("<tr>");
+        for cell in row {
+            if cell.skip {
+                continue;
+            }
+            html.push_str("<td");
+            if cell.row_span > 1 {
+                html.push_str(&format!(" rowspan=\"{}\"", cell.row_span));
+            }
+            if cell.col_span > 1 {
+                html.push_str(&format!(" colspan=\"{}\"", cell.col_span));
+            }
+            html.push('>');
+            html.push_str(&cell.text);
+            html.push_str("</td>");
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table>");
+    Some(html)
+}
+
+fn json_index(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn cells_text(cells: Option<&Value>) -> String {
