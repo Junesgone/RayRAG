@@ -9,6 +9,20 @@ use std::collections::HashMap;
 
 use super::{ConnectorDoc, DocumentSource, SourceOptions};
 
+/// Resolve the SAS token: explicit option first, then `SAS_TOKEN` (upstream
+/// `azure_sas_conn.AzureSasConn.__init__`), stripping an optional leading `?`.
+fn resolve_sas_token(option: &str, env_value: Option<&str>) -> Option<String> {
+    let mut token = option.trim().trim_start_matches('?');
+    if token.is_empty() {
+        token = env_value?.trim().trim_start_matches('?');
+    }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
 /// Minimal Azure Blob REST client (SAS token auth).
 pub struct BlobConnector {
     client: reqwest::Client,
@@ -39,13 +53,14 @@ impl BlobConnector {
     }
 
     /// SAS token: either the full query (`?sv=...&sig=...`) or bare
-    /// (`sv=...&sig=...`). Returns it without a leading `?`.
+    /// (`sv=...&sig=...`). Returns it without a leading `?`; falls back to
+    /// RAGFlow's `SAS_TOKEN` environment variable when the source omits it.
     fn sas(&self, options: &SourceOptions) -> Result<String> {
-        let token = options.token.trim();
-        if token.is_empty() {
-            bail!("blob: SAS token is required (token)");
-        }
-        Ok(token.trim_start_matches('?').to_string())
+        let env_token = std::env::var("SAS_TOKEN").ok();
+        let Some(token) = resolve_sas_token(options.token.as_str(), env_token.as_deref()) else {
+            bail!("blob: SAS token is required (token or SAS_TOKEN)");
+        };
+        Ok(token)
     }
 
     async fn get_xml(&self, url: &str) -> Result<String> {

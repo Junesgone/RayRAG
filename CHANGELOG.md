@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.90] - 2026-12-19
+
+SAS_TOKEN fallback for the Azure Blob connector.
+
+### Azure Blob authentication
+
+- **`SAS_TOKEN`**: the Azure Blob connector now falls back to RAGFlow's
+  `SAS_TOKEN` environment variable when the data-source entry leaves `token`
+  blank (explicit token still wins; a leading `?` is stripped). Missing both
+  yields the clearer `SAS token is required (token or SAS_TOKEN)` error.
+- **Template/docs**: `.env.example` documents `SAS_TOKEN`;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (237 env vars, 420 routes).
+- **Tests**: added a resolution test (explicit, env fallback, blank env,
+  `?`-only option). Full library suite 2,782 passed.
+
 ## [0.130.89] - 2026-12-19
 
 MAX_CONTENT_LENGTH upload ceiling compatibility.
