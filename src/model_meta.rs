@@ -210,6 +210,32 @@ pub fn normalize_inference_base(provider_id: &str, provider_name: &str, api_base
     url.to_string().trim_end_matches('/').to_string()
 }
 
+/// XunFei Spark's OpenAI-compatible endpoint expects its version identifiers
+/// (`generalv3.5`, `max-32k`, `lite`, `generalv3`, `pro-128k`, `4.0Ultra`),
+/// while RAGFlow's catalog exposes display names such as `Spark-Max`.
+/// Mirrors `rag/llm/chat_model.py::SparkChat.__init__`.
+pub fn normalize_chat_model_name(provider: Option<&str>, api_base: &str, model: &str) -> String {
+    let provider = provider.unwrap_or_default().to_ascii_lowercase();
+    let base = api_base.to_ascii_lowercase();
+    let is_spark = provider.contains("spark")
+        || provider.contains("xunfei")
+        || base.contains("xf-yun.com")
+        || base.contains("spark-api-open");
+    if !is_spark {
+        return model.to_string();
+    }
+    let trimmed = model.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "spark-max" => "generalv3.5".to_string(),
+        "spark-max-32k" => "max-32k".to_string(),
+        "spark-lite" => "lite".to_string(),
+        "spark-pro" => "generalv3".to_string(),
+        "spark-pro-128k" => "pro-128k".to_string(),
+        "spark-4.0-ultra" | "spark-4.0ultra" => "4.0Ultra".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 pub async fn discover_provider_models(
     provider_id: &str,
     provider_name: &str,

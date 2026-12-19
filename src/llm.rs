@@ -1990,6 +1990,11 @@ impl LlmClient {
         if is_deepseek_endpoint(&config.api_base) && config.deepseek == DeepSeekOptions::default() {
             config.deepseek = DeepSeekOptions::from_env();
         }
+        config.model = crate::model_meta::normalize_chat_model_name(
+            config.provider.as_deref(),
+            &config.api_base,
+            &config.model,
+        );
         let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
         Self { config, client }
     }

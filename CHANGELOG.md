@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.103] - 2026-12-19
+
+XunFei Spark display model names map to endpoint versions.
+
+### Spark model naming
+
+- **Catalog names translated**: when the provider is XunFei Spark (provider name,
+  API base host or `spark-api-open` host), `Spark-Max`, `Spark-Max-32K`,
+  `Spark-Lite`, `Spark-Pro`, `Spark-Pro-128K` and `Spark-4.0-Ultra` are sent as
+  `generalv3.5`, `max-32k`, `lite`, `generalv3`, `pro-128k` and `4.0Ultra`,
+  matching upstream `SparkChat.__init__`; already-versioned identifiers and
+  non-Spark providers are unchanged.
+- **Coverage/tests**: the internal chat coverage row records the mapping;
+  added a mapping test. Full library suite 2,790 passed.
+
 ## [0.130.102] - 2026-12-19
 
 Tenant vision clients decode credentials and normalize their base URL.
