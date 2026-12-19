@@ -768,7 +768,11 @@ pub async fn verify_provider_capabilities(
             let result = match capability {
                 ModelCapability::Chat | ModelCapability::ImageToText => {
                     probed = true;
-                    probe_chat_model(&client, dialect, &base, model_name, bearer).await
+                    // XunFei Spark expects its endpoint version identifiers; the
+                    // catalog exposes display names, so probe the mapped name.
+                    let probe_model =
+                        normalize_chat_model_name(Some(provider_name), &base, model_name);
+                    probe_chat_model(&client, dialect, &base, &probe_model, bearer).await
                 }
                 ModelCapability::Embedding if embed_ok => {
                     probed = true;

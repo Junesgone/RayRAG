@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.105] - 2026-12-19
+
+Spark provider capability probes use mapped model versions.
+
+### Spark verification
+
+- **Test connection consistency**: provider capability verification now runs
+  chat probes with the same XunFei Spark display-name-to-version mapping as
+  actual chat requests (`Spark-Max` → `generalv3.5`), so saving Spark models
+  no longer fails verification with the catalog display name.
+- **Tests**: added a mock provider-probe test asserting the mapped model in the
+  request body; full library suite 2,792 passed.
+
 ## [0.130.104] - 2026-12-19
 
 Speech endpoints now use tenant default TTS/ASR models.
