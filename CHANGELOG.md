@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.112] - 2026-12-20
+
+Claude sampling parameters follow Anthropic/Bedrock generation rules.
+
+### Claude sampling policy
+
+- **Generation-aware defaults**: Anthropic Messages and Bedrock Converse
+  requests now drop `top_p`/`topP` when `temperature` is also present for
+  Claude 4.1 and newer (both can no longer be sent together), and drop
+  `temperature`/`top_p`/`top_k` entirely for models that reject every sampling
+  parameter (`claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5`,
+  `claude-sonnet-5`, `claude-fable`, `claude-mythos`). Claude 3.x/4.0 keeps
+  both parameters; unknown Claude names treat the model as recent, matching
+  upstream `_apply_claude_sampling_policy`.
+- **Tests**: added a policy test covering Claude 4.0, Bedrock-prefixed Opus
+  4.1, Opus 4.7 and non-Claude models; full library suite 2,794 passed.
+
 ## [0.130.111] - 2026-12-20
 
 Qwen3 preview/flagship models force thinking enabled.

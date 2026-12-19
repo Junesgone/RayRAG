@@ -1274,6 +1274,141 @@ fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_js
     (system, messages)
 }
 
+/// Claude generations reject sampling combinations: 4.1+ rejects temperature
+/// and top_p together (upstream drops top_p), while Opus 4.7+/Sonnet 5/
+/// Fable/Mythos reject every sampling parameter. Mirrors
+/// `_apply_claude_sampling_policy` for Anthropic Messages and Bedrock Converse.
+fn parse_claude_version(lower: &str) -> Option<(i64, i64)> {
+    fn leading_digits(text: &str) -> (usize, Option<i64>) {
+        let count = text
+            .as_bytes()
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if count == 0 {
+            return (0, None);
+        }
+        (count, text[..count].parse().ok())
+    }
+    for (index, _) in lower.match_indices("claude-") {
+        let rest = &lower[index + "claude-".len()..];
+        for kind in ["opus", "sonnet", "haiku", "fable", "mythos"] {
+            if let Some(tail) = rest
+                .strip_prefix(kind)
+                .and_then(|value| value.strip_prefix('-'))
+            {
+                let (count, major) = leading_digits(tail);
+                let Some(major) = major else { continue };
+                let mut minor = 0;
+                let after_major = &tail[count..];
+                if let Some(after_dash) = after_major.strip_prefix('-') {
+                    let (minor_count, parsed) = leading_digits(after_dash);
+                    if (1..=2).contains(&minor_count)
+                        && after_dash
+                            .as_bytes()
+                            .get(minor_count)
+                            .is_none_or(|byte| !byte.is_ascii_digit())
+                        && let Some(parsed) = parsed
+                    {
+                        minor = parsed;
+                    }
+                }
+                return Some((major, minor));
+            }
+        }
+        // Legacy names: claude-3-5-sonnet-..., claude-3-opus, claude-4-sonnet.
+        let (count, major) = leading_digits(rest);
+        if count == 1
+            && let Some(major) = major
+        {
+            let mut tail = &rest[1..];
+            let mut minor = 0;
+            if let Some(after_dash) = tail.strip_prefix('-') {
+                let (minor_count, parsed) = leading_digits(after_dash);
+                if minor_count == 1
+                    && after_dash
+                        .as_bytes()
+                        .get(1)
+                        .is_none_or(|byte| !byte.is_ascii_digit())
+                {
+                    let after_minor = &after_dash[1..];
+                    if ["opus", "sonnet", "haiku"]
+                        .iter()
+                        .any(|kind| after_minor.starts_with(&format!("-{kind}")))
+                    {
+                        if let Some(parsed) = parsed {
+                            minor = parsed;
+                        }
+                        tail = after_minor;
+                    }
+                }
+            }
+            if ["opus", "sonnet", "haiku"]
+                .iter()
+                .any(|kind| tail.starts_with(&format!("-{kind}")))
+            {
+                return Some((major, minor));
+            }
+        }
+    }
+    None
+}
+
+fn apply_claude_sampling_policy(model: &str, body: &mut serde_json::Value) {
+    let lower = model.to_ascii_lowercase();
+    if !lower.contains("claude") {
+        return;
+    }
+    let no_sampling = [
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable",
+        "claude-mythos",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if no_sampling {
+        for key in ["temperature", "top_p", "top_k"] {
+            object.remove(key);
+        }
+        if let Some(config) = object
+            .get_mut("inferenceConfig")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for key in ["temperature", "topP", "topK"] {
+                config.remove(key);
+            }
+        }
+        return;
+    }
+    let drop_top_p = parse_claude_version(&lower).is_none_or(|version| version >= (4, 1));
+    if !drop_top_p {
+        return;
+    }
+    if object.contains_key("temperature") && object.contains_key("top_p") {
+        object.remove("top_p");
+        tracing::warn!(
+            "Claude sampling policy: dropped top_p for model {model} (temperature and top_p cannot both be specified)"
+        );
+    }
+    if let Some(config) = object
+        .get_mut("inferenceConfig")
+        .and_then(serde_json::Value::as_object_mut)
+        && config.contains_key("temperature")
+        && config.contains_key("topP")
+    {
+        config.remove("topP");
+        tracing::warn!(
+            "Claude sampling policy: dropped topP for model {model} (temperature and top_p cannot both be specified)"
+        );
+    }
+}
+
 fn build_anthropic_request_body(
     config: &LlmConfig,
     messages: &[ChatMessage],
@@ -1288,6 +1423,7 @@ fn build_anthropic_request_body(
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    apply_claude_sampling_policy(&config.model, &mut body);
     if let Some(system) = system {
         body["system"] = serde_json::Value::String(system);
     }
@@ -1599,6 +1735,7 @@ fn build_anthropic_tool_request_body(
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    apply_claude_sampling_policy(&config.model, &mut body);
     if let Some(system) = system {
         body["system"] = serde_json::Value::String(system);
     }
@@ -2222,7 +2359,8 @@ impl LlmClient {
         messages: &[ChatMessage],
         generation: GenerationParams,
     ) -> Result<ChatCompletion> {
-        let body = build_bedrock_converse_body(messages, generation);
+        let mut body = build_bedrock_converse_body(messages, generation);
+        apply_claude_sampling_policy(&self.config.model, &mut body);
         let response = self.bedrock_post(&body, false).await?;
         let status = response.status();
         if !status.is_success() {
@@ -2248,7 +2386,8 @@ impl LlmClient {
         on_chunk: &mut F,
     ) -> Result<String> {
         use futures_util::StreamExt;
-        let body = build_bedrock_converse_body(messages, generation);
+        let mut body = build_bedrock_converse_body(messages, generation);
+        apply_claude_sampling_policy(&self.config.model, &mut body);
         let response = self.bedrock_post(&body, true).await?;
         if !response.status().is_success() {
             let status = response.status();
@@ -2283,7 +2422,8 @@ impl LlmClient {
         tools: &[serde_json::Value],
         generation: GenerationParams,
     ) -> Result<ToolChatCompletion> {
-        let body = build_bedrock_tool_request_body(messages, tools, generation);
+        let mut body = build_bedrock_tool_request_body(messages, tools, generation);
+        apply_claude_sampling_policy(&self.config.model, &mut body);
         let response = self.bedrock_post(&body, false).await?;
         let status = response.status();
         if !status.is_success() {
