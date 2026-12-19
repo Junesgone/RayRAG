@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.114] - 2026-12-20
+
+GPT-5 Responses and Tencent Hunyuan sampling policies.
+
+### Responses / Hunyuan sampling
+
+- **GPT-5 Responses**: OpenAI Responses API requests for `gpt-5` models now
+  omit `temperature`/`top_p`, matching the chat policy.
+- **Tencent Hunyuan**: chat requests for Hunyuan provider/base hosts drop
+  `presence_penalty`/`frequency_penalty`, matching upstream
+  `_apply_model_family_policies`.
+- **Tests**: extended the policy test with GPT-5 Responses and Hunyuan cases;
+  full library suite 2,795 passed.
+
 ## [0.130.113] - 2026-12-20
 
 GPT-5 and Moonshot Kimi sampling parameters follow upstream policies.

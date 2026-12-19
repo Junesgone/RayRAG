@@ -1473,6 +1473,12 @@ fn build_responses_request_body(
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    if config.model.to_ascii_lowercase().contains("gpt-5") {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("temperature");
+            object.remove("top_p");
+        }
+    }
     if let Some(instructions) = instructions {
         body["instructions"] = serde_json::Value::String(instructions);
     }
@@ -3368,6 +3374,12 @@ fn build_chat_request_body(
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
     }
     apply_deepseek_options(&mut body, config, generation);
+    let provider_lower = config
+        .provider
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base_lower = config.api_base.to_ascii_lowercase();
     // Upstream `_apply_model_family_policies`: OpenAI/Azure GPT-5 models do not
     // accept temperature/top_p; Moonshot thinking/Kimi K2.5/K2.6 requests use
     // top_p=0.95 without temperature and with penalties disabled.
@@ -3377,12 +3389,16 @@ fn build_chat_request_body(
             object.remove("top_p");
         }
     }
-    let provider_lower = config
-        .provider
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let base_lower = config.api_base.to_ascii_lowercase();
+    // Upstream HunYuan provider rejects presence_penalty/frequency_penalty.
+    if provider_lower.contains("hunyuan")
+        || base_lower.contains("hunyuan")
+        || base_lower.contains("tencent")
+    {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("presence_penalty");
+            object.remove("frequency_penalty");
+        }
+    }
     let moonshot = provider_lower.contains("moonshot")
         || base_lower.contains("moonshot")
         || base_lower.contains("api.moonshot");
