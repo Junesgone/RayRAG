@@ -221,6 +221,14 @@ pub fn normalize_chat_model_name(provider: Option<&str>, api_base: &str, model: 
         || provider.contains("xunfei")
         || base.contains("xf-yun.com")
         || base.contains("spark-api-open");
+    if provider.contains("baiduyiyan")
+        || provider.contains("yiyan")
+        || base.contains("qianfan")
+        || base.contains("baidubce")
+    {
+        // Upstream BaiduYiyanChat lowercases the model name.
+        return model.trim().to_ascii_lowercase();
+    }
     if !is_spark {
         return model.to_string();
     }

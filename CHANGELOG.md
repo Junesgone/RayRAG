@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.116] - 2026-12-20
+
+BaiduYiyan model case and BaiChuan web-search parity.
+
+### Provider-specific request details
+
+- **BaiduYiyan**: chat model names for BaiduYiyan/Qianfan provider/base hosts
+  are lowercased before sending, matching upstream `BaiduYiyanChat.__init__`.
+- **BaiChuan**: chat requests for BaiChuan provider/base hosts now include
+  upstream's `web_search` tool (`enable: true`, `search_mode`
+  `performance_first`), added to any existing tool list.
+- **Tests**: added a lowercase test and a BaiChuan tool assertion; full library
+  suite 2,796 passed.
+
 ## [0.130.115] - 2026-12-20
 
 Reasoning models use max_completion_tokens.
