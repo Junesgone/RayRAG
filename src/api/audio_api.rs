@@ -123,13 +123,37 @@ fn tts_cache_get(key: &str) -> Option<(Vec<u8>, String)> {
         .map(|entry| (entry.bytes.clone(), entry.content_type.clone()))
 }
 
+/// Hard limits for the in-process TTS cache so long-running deployments never
+/// grow without bound (upstream stores this in Redis instead of process memory).
+const MAX_TTS_CACHE_ENTRIES: usize = 256;
+const MAX_TTS_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 fn tts_cache_put(key: &str, bytes: &[u8], content_type: &str, ttl_seconds: i64) {
-    if ttl_seconds <= 0 || bytes.is_empty() {
+    if ttl_seconds <= 0 || bytes.is_empty() || bytes.len() > MAX_TTS_CACHE_BYTES {
         return;
     }
     let mut cache = TTS_CACHE.lock().unwrap();
     let now = Instant::now();
     cache.retain(|_, entry| entry.expires_at > now);
+    cache.remove(key);
+    let mut total_bytes: usize = cache.values().map(|entry| entry.bytes.len()).sum();
+    while cache.len() >= MAX_TTS_CACHE_ENTRIES
+        || total_bytes.saturating_add(bytes.len()) > MAX_TTS_CACHE_BYTES
+    {
+        let Some((oldest_key, oldest_bytes)) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(key, entry)| (key.clone(), entry.bytes.len()))
+        else {
+            break;
+        };
+        cache.remove(&oldest_key);
+        total_bytes = total_bytes.saturating_sub(oldest_bytes);
+    }
+    total_bytes = total_bytes.saturating_add(bytes.len());
+    if total_bytes > MAX_TTS_CACHE_BYTES {
+        return;
+    }
     cache.insert(
         key.to_string(),
         TtsCacheEntry {

@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.84] - 2026-12-19
+
+Bounded in-process TTS cache.
+
+### TTS cache memory safety
+
+- **Cache bounds**: the in-process TTS cache added in v0.130.80 is now capped
+  at 256 entries and 64 MiB. Expired entries are pruned first, the
+  soonest-expiring entries are evicted to make room, replacing a key never
+  double-counts bytes, and a single response larger than the byte budget is
+  returned without being cached. This keeps long-running NAS deployments from
+  growing process memory without bound (upstream keeps this cache in Redis).
+- **Tests**: added a bounds test covering entry eviction, oversized
+  responses and key replacement, alongside the existing TTL/key/hit tests.
+  Full library suite 2,776 passed.
+
 ## [0.130.83] - 2026-12-19
 
 Docling 2.114.0 upgrade.
