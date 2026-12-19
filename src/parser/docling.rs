@@ -120,6 +120,22 @@ pub struct DoclingClient {
     client: reqwest::Client,
 }
 
+/// Rewrite the multipart source field for older docling-serve endpoints:
+/// v1 accepts `sources`, v1alpha expects `file_sources` (upstream sends a
+/// separate payload per endpoint).
+fn payload_for_endpoint(payload: &Value, endpoint: &str) -> Value {
+    if !endpoint.starts_with("/v1alpha/") {
+        return payload.clone();
+    }
+    let mut rewritten = payload.clone();
+    if let Some(object) = rewritten.as_object_mut() {
+        if let Some(sources) = object.remove("sources") {
+            object.insert("file_sources".to_string(), sources);
+        }
+    }
+    rewritten
+}
+
 impl DoclingClient {
     pub fn new(config: DoclingConfig) -> Result<Self> {
         if config.server_url().is_empty() {
@@ -231,7 +247,8 @@ impl DoclingClient {
         let mut chunk_errors: Vec<String> = Vec::new();
         if let Some(payload) = &chunked_payload {
             for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
-                match self.post_convert(endpoint, payload).await {
+                let endpoint_payload = payload_for_endpoint(payload, endpoint);
+                match self.post_convert(endpoint, &endpoint_payload).await {
                     Ok(body) => {
                         if let Some(chunks) = chunks_from_response(&body) {
                             return Ok(DoclingOutput { content: chunks });
@@ -255,7 +272,8 @@ impl DoclingClient {
         }
         let mut last_error = None;
         for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
-            match self.post_convert(endpoint, &standard_payload).await {
+            let endpoint_payload = payload_for_endpoint(&standard_payload, endpoint);
+            match self.post_convert(endpoint, &endpoint_payload).await {
                 Ok(body) => match output_from_response(&body) {
                     Ok(output) => return Ok(output),
                     Err(error) => last_error = Some(error.to_string()),

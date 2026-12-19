@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.91] - 2026-12-19
+
+Docling v1alpha payload field compatibility.
+
+### Remote Docling endpoints
+
+- **`file_sources` for v1alpha**: the remote Docling client now sends
+  upstream's `file_sources` field to `/v1alpha/convert/source` (both chunked
+  and standard attempts) while keeping `sources` for `/v1/convert/source`, so
+  older docling-serve deployments that reject the v1 field name can convert.
+- **Coverage**: the internal Docling coverage row records the endpoint-specific
+  payload fix and the ledger was re-validated.
+- **Tests**: added a payload rewrite test (v1 preserved, v1alpha renamed) and
+  the full 13-test Docling suite passes. Full library suite 2,783 passed.
+
 ## [0.130.90] - 2026-12-19
 
 SAS_TOKEN fallback for the Azure Blob connector.
