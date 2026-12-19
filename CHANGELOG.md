@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.83] - 2026-12-19
+
+Docling 2.114.0 upgrade.
+
+### Embedded Docling
+
+- **Docling 2.89.1 → 2.114.0**: bumped the embedded `docling` crate (and its
+  `docling-core`, `docling-pdf` and `docling-onnx` companions) to the latest
+  published release; the existing `pdf-text` default feature and optional
+  `docling-ml` (`docling/pdf`) pipeline continue to compile unchanged, with
+  no Python or PyTorch runtime added to the default binary. `Cargo.lock` now
+  records the new versions (including calamine/cfb brought in by the newer
+  Docling stack).
+- **Tests**: all 11 Docling parser/pipeline tests pass (Markdown and DOCX
+  fixtures, remote conversion, chunking fallback, configuration guidance).
+  Full library suite 2,775 passed.
+
 ## [0.130.82] - 2026-12-18
 
 Provider default TTS voices for StepFun and GPUStack.

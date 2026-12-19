@@ -534,6 +534,24 @@ checksum = "f431b67cba6122a1f7d26b7adafc71bbdf07026095fe811f5efc025d8748e1d8"
 dependencies = [
  "atoi_simd",
  "byteorder",
+ "codepage",
+ "encoding_rs",
+ "fast-float2",
+ "log",
+ "quick-xml 0.42.0",
+ "serde",
+ "zip 9.7.3",
+]
+
+[[package]]
+name = "calamine"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9398389a38765d5f346e2c6fff6515d2b222b3d1578c1177bc2222e9e5f17710"
+dependencies = [
+ "atoi_simd",
+ "byteorder",
+ "cfb",
  "chrono",
  "codepage",
  "encoding_rs",
@@ -630,6 +648,17 @@ dependencies = [
  "jobserver",
  "libc",
  "shlex",
+]
+
+[[package]]
+name = "cfb"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef29b910ef2b9dbecc60168d1568d643c633b0518af970c17e83bd5f6e2c94f"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -1061,9 +1090,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
 ]
@@ -1361,13 +1390,13 @@ dependencies = [
 
 [[package]]
 name = "docling"
-version = "2.89.1"
+version = "2.114.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85347a41ee67ba185aa578752e2e24392555bb9551c8f57c1081f669f30e1287"
+checksum = "ab15e4ccabeffdd3e10b94f5ecc3ccf717c878362f050089970384551500c49e"
 dependencies = [
  "aes 0.9.4",
  "base64 0.22.1",
- "calamine",
+ "calamine 0.39.0",
  "chardetng",
  "csv",
  "djvu-rs",
@@ -1399,9 +1428,9 @@ dependencies = [
 
 [[package]]
 name = "docling-core"
-version = "2.89.1"
+version = "2.114.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf05a22bfe1227354161ebe68e9056420812a1355b1a38849253f38f9f32b3fb"
+checksum = "d184097070c3e9707aaaa7f3977b531d6c6e7d4538992f402872dbbe2a4e2427"
 dependencies = [
  "libc",
  "png",
@@ -1413,9 +1442,9 @@ dependencies = [
 
 [[package]]
 name = "docling-onnx"
-version = "2.89.1"
+version = "2.114.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "889f642bfff26e56dd36c2539e7f697de0a7914827199b066808cfd56904f5b1"
+checksum = "e2f2af0fad98245d1afbf2d3c0ea9343d30a86706648686fd1fc22452e248407"
 dependencies = [
  "docling-core",
  "ort",
@@ -1423,10 +1452,11 @@ dependencies = [
 
 [[package]]
 name = "docling-pdf"
-version = "2.89.1"
+version = "2.114.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b1d0bdbe807e241c8179e1d54f06868635263f8b2c16334977cc1be78e463c"
+checksum = "ab1a7191fd1e59f4ed6b1a9dd6f115735afc83f6076e131d0b5147c9fe7ef1e5"
 dependencies = [
+ "ctutils",
  "docling-core",
  "docling-onnx",
  "fast_image_resize",
@@ -4304,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.82"
+version = "0.130.83"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4312,7 +4342,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "calamine",
+ "calamine 0.38.0",
  "candle-core",
  "candle-nn",
  "candle-transformers",
