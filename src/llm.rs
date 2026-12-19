@@ -3359,6 +3359,19 @@ fn build_chat_request_body(
     // chat_template_kwargs form is emitted so llama.cpp-served reasoning
     // models (DeepSeek-R1 style) honor the switch too.
     let model_lower = model.to_ascii_lowercase();
+    // Reasoning models (OpenAI o-series and GPT-5) accept
+    // `max_completion_tokens` instead of the deprecated `max_tokens`.
+    let model_leaf = model_lower.rsplit('/').next().unwrap_or(&model_lower);
+    if model_lower.contains("gpt-5")
+        || model_leaf.starts_with("o1")
+        || model_leaf.starts_with("o3")
+        || model_leaf.starts_with("o4")
+    {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("max_tokens");
+        }
+        body["max_completion_tokens"] = serde_json::json!(generation.max_tokens);
+    }
     if model_lower.contains("qwen3") {
         // -preview variants and the flagship reasoning model qwen3.8-2.4t-a95b
         // only accept enable_thinking=True (upstream _apply_model_family_policies).

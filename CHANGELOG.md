@@ -2,6 +2,18 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.115] - 2026-12-20
+
+Reasoning models use max_completion_tokens.
+
+### OpenAI reasoning token field
+
+- **o-series / GPT-5**: chat requests for OpenAI o1/o3/o4 and GPT-5 model
+  names now send `max_completion_tokens` instead of the deprecated
+  `max_tokens`; other models keep `max_tokens`.
+- **Tests**: extended the sampling policy test with GPT-5 and `openai/o3`
+  assertions and a DeepSeek control case; full library suite 2,795 passed.
+
 ## [0.130.114] - 2026-12-20
 
 GPT-5 Responses and Tencent Hunyuan sampling policies.
