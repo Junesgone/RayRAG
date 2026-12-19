@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.102] - 2026-12-19
+
+Tenant vision clients decode credentials and normalize their base URL.
+
+### Vision provider credentials
+
+- **JSON-wrapped keys and provider bases**: image-to-text models built from
+  tenant providers now go through `ResolvedTenantModel::vision_client()`, which
+  unwraps the stored `{api_key}` JSON envelope and applies the same provider
+  key/base normalization as chat, embedding and rerank. Vision calls to
+  providers with JSON credentials or rewritten bases (for example Azure or
+  Gemini compatibility) no longer send the raw JSON as a bearer token or hit
+  the unnormalized endpoint.
+- **Tests**: added a mock vision endpoint test asserting the decoded bearer key
+  and configured model name; full library suite 2,789 passed.
+
 ## [0.130.101] - 2026-12-19
 
 ASR/TTS clients share the local-model timeout policy.

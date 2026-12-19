@@ -259,6 +259,31 @@ impl ResolvedTenantModel {
         ))
     }
 
+    /// Vision (image-to-text) client with the provider credential and
+    /// inference base normalized like chat/embedding/rerank. Previously the
+    /// vision path passed the raw stored key (JSON-wrapped keys broke bearer
+    /// auth) and an unnormalized base URL.
+    pub fn vision_client(&self) -> crate::vision::VisionClient {
+        let decoded_api_key = decode_tenant_api_key(self.api_key.as_deref());
+        let api_key = crate::model_meta::normalize_provider_api_key(
+            &self.provider_id,
+            &self.provider_name,
+            decoded_api_key.as_deref(),
+        )
+        .unwrap_or_default();
+        let api_base = crate::model_meta::normalize_inference_base(
+            &self.provider_id,
+            &self.provider_name,
+            &self.api_base,
+        );
+        crate::vision::VisionClient::new(crate::vision::VisionConfig {
+            api_base,
+            api_key,
+            model: self.model_name.clone(),
+            lang: "Chinese".into(),
+        })
+    }
+
     pub fn reranker(&self) -> Arc<dyn Reranker> {
         let decoded_api_key = decode_tenant_api_key(self.api_key.as_deref());
         let api_key = crate::model_meta::normalize_provider_api_key(

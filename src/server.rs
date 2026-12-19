@@ -647,14 +647,7 @@ pub(crate) fn kb_vision_for(
     else {
         return Ok(None);
     };
-    Ok(Some(crate::vision::VisionClient::new(
-        crate::vision::VisionConfig {
-            api_base: model.api_base,
-            api_key: model.api_key.unwrap_or_default(),
-            model: model.model_name,
-            lang: "Chinese".into(),
-        },
-    )))
+    Ok(Some(model.vision_client()))
 }
 
 pub(crate) fn kb_reranker_for(
