@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.106] - 2026-12-19
+
+Tenant default ASR/vision models now resolve under RAGFlow API tags.
+
+### Default capability tags
+
+- **ASR/vision defaults**: stored tenant defaults use RAGFlow's API tags
+  (`asr`, `vision`) while capability names are `speech2text`/`image2text`;
+  `resolve_default_capability` now checks the API tag first (and falls back to
+  the raw tag for legacy snapshots), so a user-selected default ASR or vision
+  model is honoured by speech/vision paths instead of being skipped for the
+  deterministic candidate.
+- **Tests**: added a tag-mapping test; full library suite 2,793 passed.
+
 ## [0.130.105] - 2026-12-19
 
 Spark provider capability probes use mapped model versions.

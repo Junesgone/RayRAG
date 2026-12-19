@@ -193,6 +193,16 @@ pub struct ResolvedTenantModel {
     pub capability: ModelCapability,
 }
 
+/// RAGFlow's Tenant default-model columns use API tags: ASR is `asr` and
+/// vision is `vision`, while `ModelCapability::as_str` returns raw tags.
+fn capability_default_tag(capability: ModelCapability) -> &'static str {
+    match capability {
+        ModelCapability::SpeechToText => "asr",
+        ModelCapability::ImageToText => "vision",
+        other => other.as_str(),
+    }
+}
+
 impl ResolvedTenantModel {
     pub fn id(&self) -> String {
         format!(
@@ -1832,7 +1842,12 @@ impl TenantModelStore {
         tenant_id: &str,
         capability: ModelCapability,
     ) -> anyhow::Result<Option<ResolvedTenantModel>> {
-        let selector = self.default_capability_model(tenant_id, capability.as_str());
+        // Stored defaults use RAGFlow's API tags ("asr", "vision") while the
+        // raw capability names are "speech2text"/"image2text"; accept either so
+        // saved defaults and legacy snapshots both resolve.
+        let selector = self
+            .default_capability_model(tenant_id, capability_default_tag(capability))
+            .or_else(|| self.default_capability_model(tenant_id, capability.as_str()));
         self.resolve(providers, tenant_id, capability, selector.as_deref())
     }
 
