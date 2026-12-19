@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.110] - 2026-12-20
+
+Memory search/ingestion uses the tenant's saved default embedding model.
+
+### Memory embedding default
+
+- **Saved default before env**: memories with an empty or `default` embedding
+  binding now resolve the memory owner's saved tenant default embedding model
+  (`resolve_saved_default(Embedding)`) before falling back to the environment
+  embedder, matching the default-KB rule. Explicit memory embedding selectors
+  are unchanged.
+- **Tests**: 70 memory-filtered tests pass; full library suite 2,793 passed.
+
 ## [0.130.109] - 2026-12-20
 
 Knowledge-base embedding falls back to the tenant's saved default embedding model.

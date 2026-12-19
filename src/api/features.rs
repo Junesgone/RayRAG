@@ -4030,6 +4030,15 @@ pub(crate) fn memory_embedder_for(
     memory: &MemoryEntry,
 ) -> anyhow::Result<crate::embed::SharedEmbedder> {
     if memory.embd_id.trim().is_empty() || memory.embd_id == "default" {
+        // Use the memory owner's saved default embedding model before falling
+        // back to the environment-provided embedder (same rule as default KBs).
+        if let Some(model) = state.tenant_models.resolve_saved_default(
+            &state.providers,
+            &memory.tenant_id,
+            crate::api::tenant_models::ModelCapability::Embedding,
+        )? {
+            return Ok(model.embedder());
+        }
         return state
             .embedder
             .clone()
