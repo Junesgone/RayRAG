@@ -302,6 +302,13 @@ fn graphrag_max_errors() -> usize {
     parse_graphrag_usize("GRAPHRAG_MAX_ERRORS", raw.as_deref(), default)
 }
 
+/// Upstream `MAX_CONCURRENT_CHATS` (graphrag/utils.py chat_limiter, default 10).
+fn graphrag_max_chats() -> usize {
+    let raw = std::env::var("MAX_CONCURRENT_CHATS").ok();
+    let default = 10;
+    parse_graphrag_usize("MAX_CONCURRENT_CHATS", raw.as_deref(), default)
+}
+
 /// Run the full per-doc pipeline (extraction → subgraph) — mirrors
 /// `run_graphrag`'s generate_subgraph step without storage hooks.
 pub async fn run_doc_pipeline(
@@ -312,7 +319,10 @@ pub async fn run_doc_pipeline(
     language: &str,
 ) -> Result<(EntityGraph, usize)> {
     let extractor = GraphExtractor::new();
-    let max_concurrency = graphrag_max_concurrency();
+    // RAGFlow bounds extraction workers with MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK
+    // and every chat request with the global chat_limiter (MAX_CONCURRENT_CHATS);
+    // use the smaller cap so both limits are respected.
+    let max_concurrency = graphrag_max_concurrency().min(graphrag_max_chats());
     let max_errors = graphrag_max_errors();
     let results = extract_chunks(
         &extractor,

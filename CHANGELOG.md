@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.87] - 2026-12-19
+
+MAX_CONCURRENT_CHATS cap for GraphRAG extraction.
+
+### GraphRAG chat concurrency
+
+- **`MAX_CONCURRENT_CHATS`** (default 10): GraphRAG extraction now respects
+  RAGFlow's GraphRAG `chat_limiter` by taking
+  `min(MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK, MAX_CONCURRENT_CHATS)` as the
+  per-document concurrency cap. Invalid/zero values log an error via the
+  shared parser and fall back to the default.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (234 env vars, 420 routes).
+- **Tests**: added a bounds/default test for the chat cap alongside the
+  existing GraphRAG env parsing test. Full library suite 2,779 passed.
+
 ## [0.130.86] - 2026-12-19
 
 OpenDataLoader Docling table_cells parity.
