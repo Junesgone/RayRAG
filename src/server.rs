@@ -602,6 +602,17 @@ pub(crate) fn kb_embedder_for(
 ) -> anyhow::Result<SharedEmbedder> {
     let binding = validate_kb_embedding_bindings(state, kb_ids)?;
     if binding == "default" {
+        // Honour the KB owner's saved default embedding model (upstream
+        // Tenant.embd_id) before the environment-provided embedder.
+        if let Some(kb) = kb_ids.first().and_then(|id| state.kbs.get(id))
+            && let Some(model) = state.tenant_models.resolve_saved_default(
+                &state.providers,
+                &kb.owner_id,
+                crate::api::tenant_models::ModelCapability::Embedding,
+            )?
+        {
+            return Ok(model.embedder());
+        }
         return state
             .embedder
             .clone()
@@ -661,7 +672,7 @@ pub(crate) fn kb_reranker_for(
         // No explicit selector: honour the KB owner's saved default rerank model
         // (upstream Tenant.rerank_id) before falling back to the env reranker.
         if let Some(kb) = kb_ids.first().and_then(|id| state.kbs.get(id))
-            && let Some(model) = state.tenant_models.resolve_default_capability(
+            && let Some(model) = state.tenant_models.resolve_saved_default(
                 &state.providers,
                 &kb.owner_id,
                 crate::api::tenant_models::ModelCapability::Rerank,

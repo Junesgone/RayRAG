@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.109] - 2026-12-20
+
+Knowledge-base embedding falls back to the tenant's saved default embedding model.
+
+### Embedding default selection
+
+- **Saved default before env**: knowledge bases whose embedding binding is
+  empty or `default` now resolve the KB owner's saved tenant default embedding
+  model (`resolve_saved_default(Embedding)`) before falling back to the
+  environment embedder. Explicit embedding selectors are unchanged, and a
+  tenant without a saved default keeps the legacy env embedder requirement.
+- **Tests**: default-model tests cover saved embedding resolution and legacy
+  default behaviour; full library suite 2,793 passed.
+
 ## [0.130.108] - 2026-12-20
 
 Search rerank falls back to the tenant's saved default rerank model.

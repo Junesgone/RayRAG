@@ -1833,6 +1833,23 @@ pub fn check_model_available(
 /// models and the added-model ranking/factory fallback.
 impl TenantModelStore {
     /// Composite default selector for a non-chat capability (`None` unset).
+    /// Resolve only an explicitly saved tenant default for a capability; returns
+    /// `None` when no default was stored (callers keep their env/legacy fallback).
+    pub fn resolve_saved_default(
+        &self,
+        providers: &ProviderStore,
+        tenant_id: &str,
+        capability: ModelCapability,
+    ) -> anyhow::Result<Option<ResolvedTenantModel>> {
+        let selector = self
+            .default_capability_model(tenant_id, capability_default_tag(capability))
+            .or_else(|| self.default_capability_model(tenant_id, capability.as_str()));
+        let Some(selector) = selector else {
+            return Ok(None);
+        };
+        self.resolve(providers, tenant_id, capability, Some(&selector))
+    }
+
     /// Resolve the tenant's stored default model for a capability, falling back
     /// to the same deterministic candidate selection upstream uses when no
     /// explicit default was saved.
