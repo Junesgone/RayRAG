@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.95] - 2026-12-19
+
+MAX_CONTENT_LENGTH now caps the whole request body.
+
+### Request-body ceiling
+
+- **Router body limit**: `build_router` previously multiplied the upload
+  limit by an unlimited document count, effectively disabling any cap. It now
+  applies RAGFlow's `MAX_CONTENT_LENGTH` (default 1 GiB) to the entire request
+  body plus a 1 MiB multipart allowance, matching Quart's body limit.
+  `RAYRAG_MAX_UPLOAD_BYTES=0` still means unlimited; other overrides only
+  affect the per-file limit while the body stays bounded by
+  `MAX_CONTENT_LENGTH`; invalid values log and fall back to 1 GiB.
+- **Template/docs**: `.env.example` explains the request-body behaviour.
+- **Tests**: added a resolution test (default, MAX_CONTENT_LENGTH, unlimited
+  override, invalid/zero values). Full library suite 2,786 passed.
+
 ## [0.130.94] - 2026-12-19
 
 HuggingFace TEI rerank protocol.

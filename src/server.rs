@@ -1842,6 +1842,43 @@ fn max_upload_bytes() -> usize {
     resolve_max_upload_bytes(override_value.as_deref(), max_content.as_deref())
 }
 
+/// Resolve the total request-body ceiling: RAGFlow's `MAX_CONTENT_LENGTH`
+/// (default 1 GiB) applies to the whole Flask/Quart body, not just one file.
+/// A documented `RAYRAG_MAX_UPLOAD_BYTES=0` (no per-file limit) also removes
+/// this ceiling; any other explicit per-file override still keeps the request
+/// body bounded by `MAX_CONTENT_LENGTH`. Invalid `MAX_CONTENT_LENGTH` values
+/// fall back to 1 GiB.
+fn resolve_max_request_body_bytes(
+    override_value: Option<&str>,
+    max_content: Option<&str>,
+) -> usize {
+    if override_value.map(str::trim) == Some("0") {
+        return usize::MAX;
+    }
+    match max_content.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
+            Ok(_) => {
+                tracing::error!(
+                    "Invalid MAX_CONTENT_LENGTH={raw:?}: expected a positive integer; using 1 GiB"
+                );
+                crate::settings::DEFAULT_DOC_MAXIMUM_SIZE as usize
+            }
+            Err(error) => {
+                tracing::error!("Invalid MAX_CONTENT_LENGTH={raw:?}: {error}; using 1 GiB");
+                crate::settings::DEFAULT_DOC_MAXIMUM_SIZE as usize
+            }
+        },
+        None => crate::settings::DEFAULT_DOC_MAXIMUM_SIZE as usize,
+    }
+}
+
+fn max_request_body_bytes() -> usize {
+    let override_value = std::env::var("RAYRAG_MAX_UPLOAD_BYTES").ok();
+    let max_content = std::env::var("MAX_CONTENT_LENGTH").ok();
+    resolve_max_request_body_bytes(override_value.as_deref(), max_content.as_deref())
+}
+
 fn validate_zip_container(extension: &str, path: &FsPath) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -8512,10 +8549,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .precompressed_br()
                 .not_found_service(axum::routing::get(unrouted_path)),
         )
+        // RAGFlow caps the whole request body with MAX_CONTENT_LENGTH (1 GiB
+        // default); keep a small multipart framing allowance on top.
         .layer(DefaultBodyLimit::max(
-            max_upload_bytes()
-                .saturating_mul(MAX_DOCUMENTS_PER_UPLOAD)
-                .saturating_add(MULTIPART_OVERHEAD_BYTES),
+            max_request_body_bytes().saturating_add(MULTIPART_OVERHEAD_BYTES),
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
