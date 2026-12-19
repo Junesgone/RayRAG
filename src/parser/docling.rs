@@ -372,7 +372,7 @@ struct DoclingResponse {
     #[serde(default)]
     documents: Vec<ExportDocument>,
     #[serde(default)]
-    results: Vec<DoclingResult>,
+    results: Vec<Value>,
 }
 
 impl DoclingResponse {
@@ -383,10 +383,14 @@ impl DoclingResponse {
         }
         docs.extend(self.documents.clone());
         for result in &self.results {
-            if let Some(document) = &result.document {
-                docs.push(document.clone());
-            } else if let Some(document) = &result.result {
-                docs.push(document.clone());
+            // Upstream `_extract_remote_document_entries` accepts `results[]`
+            // carrying `document`, `result`, or the document fields directly.
+            let candidate = result
+                .get("document")
+                .or_else(|| result.get("result"))
+                .unwrap_or(result);
+            if let Ok(document) = serde_json::from_value::<ExportDocument>(candidate.clone()) {
+                docs.push(document);
             }
         }
         for document in docs {
@@ -420,12 +424,6 @@ struct ExportDocument {
     md_content: Option<String>,
     text_content: Option<String>,
     json_content: Option<Value>,
-}
-
-#[derive(Deserialize, Default)]
-struct DoclingResult {
-    document: Option<ExportDocument>,
-    result: Option<ExportDocument>,
 }
 
 /// Convert one document with the embedded Rust port of Docling

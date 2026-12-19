@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.92] - 2026-12-19
+
+Docling direct results[] document entries.
+
+### Remote Docling result shapes
+
+- **`results[]` direct documents**: remote Docling standard responses whose
+  `results[]` entries carry `md_content`/`text_content`/`json_content`
+  directly (without nesting under `document` or `result`) are now parsed,
+  matching upstream `_extract_remote_document_entries`. Nested `document`,
+  `result`, `documents[]` and top-level `document` shapes keep working.
+- **Coverage**: the internal Docling coverage row records the direct-entry
+  support and the ledger was re-validated.
+- **Tests**: added a direct/nested/wrapped result-shape test; all 14 Docling
+  tests pass and the full library suite reaches 2,784 passed.
+
 ## [0.130.91] - 2026-12-19
 
 Docling v1alpha payload field compatibility.
