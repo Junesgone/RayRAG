@@ -272,6 +272,12 @@ impl ResolvedTenantModel {
             &self.api_base,
         );
         let reranker = RemoteReranker::new(&api_base);
+        let provider = if self.provider_name.trim().is_empty() {
+            self.provider_id.as_str()
+        } else {
+            self.provider_name.as_str()
+        };
+        let reranker = reranker.with_provider(provider);
         let reranker = match api_key.as_deref().filter(|key| !key.is_empty()) {
             Some(key) => reranker.with_api_key(key),
             None => reranker,

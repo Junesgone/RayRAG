@@ -322,6 +322,10 @@ enum RerankProtocol {
     /// SiliconFlow rerank: `/rerank` with upstream's extra payload fields
     /// (`return_documents`, `max_chunks_per_doc`, `overlap_tokens`).
     SiliconFlow,
+    /// HuggingFace TEI rerank (upstream `HuggingfaceRerank`): `/rerank` with
+    /// `{query, texts, raw_scores: false, truncate: false}` in batches of 8 and
+    /// a bare `[{index, score}]` response array.
+    HuggingFace,
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -335,6 +339,9 @@ pub struct RemoteReranker {
     api_key: Option<String>,
     /// Optional model name sent as `model` in the request body
     model: Option<String>,
+    /// Optional RAGFlow provider/factory name (selects provider-native
+    /// protocols such as HuggingFace TEI that are not distinguishable by URL).
+    provider: Option<String>,
     /// HTTP client
     client: reqwest::Client,
 }
@@ -346,6 +353,7 @@ impl RemoteReranker {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
             model: None,
+            provider: None,
             client: if crate::common::cmd_timeout::is_local_model_endpoint(base_url) {
                 // A local reranker (llama.cpp / vLLM / a GPU box on the LAN) can be
                 // slow; like local chat models it must not be cut off by a timeout.
@@ -370,6 +378,14 @@ impl RemoteReranker {
     pub fn with_model(mut self, model: &str) -> Self {
         let model = model.trim();
         self.model = (!model.is_empty()).then(|| model.to_string());
+        self
+    }
+
+    /// Name the RAGFlow provider/factory so provider-native protocols (e.g.
+    /// HuggingFace TEI) can be selected even when the base URL has no hint.
+    pub fn with_provider(mut self, provider: &str) -> Self {
+        let provider = provider.trim();
+        self.provider = (!provider.is_empty()).then(|| provider.to_string());
         self
     }
 
@@ -413,6 +429,13 @@ impl RemoteReranker {
         // rejected, so it gets its own body shape.
         if base.contains("voyageai.com") {
             return RerankProtocol::Voyage;
+        }
+        if self
+            .provider
+            .as_deref()
+            .is_some_and(|provider| provider.to_ascii_lowercase().contains("huggingface"))
+        {
+            return RerankProtocol::HuggingFace;
         }
         let model = self
             .model
@@ -481,6 +504,10 @@ impl RemoteReranker {
         if self.base_url.ends_with("/rerank") {
             return self.base_url.clone();
         }
+        if self.protocol() == RerankProtocol::HuggingFace {
+            // Upstream HuggingfaceRerank appends "/rerank" directly to the base.
+            return format!("{}/rerank", self.base_url);
+        }
         if self.base_url.ends_with("/v1") {
             format!("{}/rerank", self.base_url)
         } else {
@@ -527,6 +554,71 @@ impl RemoteReranker {
         } else {
             base.to_string()
         }
+    }
+
+    /// HuggingFace TEI rerank (upstream `HuggingfaceRerank`): batches of 8,
+    /// body `{query, texts, raw_scores: false, truncate: false}`, response is a
+    /// bare array `[{index, score}]`; missing entries keep score 0.0.
+    async fn huggingface_rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        let url = self.endpoint();
+        let mut scores = vec![0.0_f32; documents.len()];
+        for (offset, batch) in documents.chunks(8).enumerate() {
+            let body = serde_json::json!({
+                "query": query,
+                "texts": batch,
+                "raw_scores": false,
+                "truncate": false,
+            });
+            let mut req = self.client.post(&url).json(&body);
+            if let Some(ref key) = self.api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req.send().await.map_err(|error| {
+                anyhow::anyhow!(
+                    "HuggingFace rerank batch {} request failed: {}. {RERANKER_GUIDANCE}",
+                    offset / 8 + 1,
+                    error.without_url()
+                )
+            })?;
+            let status = resp.status();
+            let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+                resp,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "HuggingFace rerank",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "HuggingFace rerank batch {} response failed (HTTP {status}): {error}. {RERANKER_GUIDANCE}",
+                    offset / 8 + 1
+                )
+            })?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "HuggingFace rerank batch {} returned HTTP {status}: {json}. {RERANKER_GUIDANCE}",
+                    offset / 8 + 1
+                );
+            }
+            let batch_scores = parse_hf_rerank_batch(&json, batch.len())?;
+            for (index, score) in batch_scores.into_iter().enumerate() {
+                scores[offset + index] = score;
+            }
+        }
+        let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+        normalize_rerank_scores(&mut ranked);
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked.truncate(top_k.min(documents.len()));
+        Ok(ranked)
     }
 
     async fn baidu_access_token(&self, root: &str) -> Result<String> {
@@ -882,6 +974,9 @@ impl Reranker for RemoteReranker {
         if protocol == RerankProtocol::Baidu {
             return self.baidu_rerank(query, documents, top_k).await;
         }
+        if protocol == RerankProtocol::HuggingFace {
+            return self.huggingface_rerank(query, documents, top_k).await;
+        }
         let url = self.endpoint();
         if protocol == RerankProtocol::Mws {
             crate::mws::require_mws_token(self.api_key.as_deref())?;
@@ -933,8 +1028,8 @@ impl Reranker for RemoteReranker {
                 "max_chunks_per_doc": 1024,
                 "overlap_tokens": 80,
             }),
-            RerankProtocol::Bedrock | RerankProtocol::Baidu => {
-                unreachable!("Bedrock/Baidu are dispatched before the HTTP body")
+            RerankProtocol::Bedrock | RerankProtocol::Baidu | RerankProtocol::HuggingFace => {
+                unreachable!("Bedrock/Baidu/HuggingFace are dispatched before the HTTP body")
             }
         };
         if matches!(
@@ -986,8 +1081,8 @@ impl Reranker for RemoteReranker {
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,
             RerankProtocol::Mws => parse_mws_rerank_results(&json, documents.len())?,
             RerankProtocol::DashScope => parse_dashscope_rerank_results(&json, documents.len())?,
-            RerankProtocol::Bedrock | RerankProtocol::Baidu => {
-                unreachable!("Bedrock/Baidu are dispatched before the HTTP body")
+            RerankProtocol::Bedrock | RerankProtocol::Baidu | RerankProtocol::HuggingFace => {
+                unreachable!("Bedrock/Baidu/HuggingFace are dispatched before the HTTP body")
             }
         };
         normalize_rerank_scores(&mut ranked);
@@ -1173,6 +1268,44 @@ fn parse_dashscope_rerank_results(
         );
     }
     Ok(ranked)
+}
+
+/// TEI rerank batch response: bare array of `{index, score}`. Missing entries
+/// keep 0.0 (upstream zero-initializes the score array); invalid indices or
+/// non-finite scores fail with actionable guidance.
+fn parse_hf_rerank_batch(json: &serde_json::Value, batch_len: usize) -> Result<Vec<f32>> {
+    let entries = json.as_array().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid HuggingFace rerank response: expected a JSON array of {{index, score}}. {RERANKER_GUIDANCE}"
+        )
+    })?;
+    let mut scores = vec![0.0_f32; batch_len];
+    for entry in entries {
+        let index = entry
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid HuggingFace rerank response: entry missing integer index. {RERANKER_GUIDANCE}"
+                )
+            })? as usize;
+        let score = entry
+            .get("score")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid HuggingFace rerank response: entry {index} missing finite score. {RERANKER_GUIDANCE}"
+                )
+            })? as f32;
+        if index >= batch_len {
+            anyhow::bail!(
+                "Invalid HuggingFace rerank response: index {index} out of range for {batch_len} texts. {RERANKER_GUIDANCE}"
+            );
+        }
+        scores[index] = score;
+    }
+    Ok(scores)
 }
 
 fn parse_rerank_results(json: &serde_json::Value, expected: usize) -> Result<Vec<(usize, f32)>> {

@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.94] - 2026-12-19
+
+HuggingFace TEI rerank protocol.
+
+### HuggingFace rerank
+
+- **TEI `/rerank`**: the `HuggingFace` provider now uses upstream
+  `HuggingfaceRerank` semantics instead of the generic OpenAI body:
+  `{query, texts, raw_scores: false, truncate: false}` in batches of 8,
+  response parsed as a bare `[{index, score}]` array with missing entries
+  scored 0 and invalid index/score surfaced with guidance.
+- **Provider-aware client**: `RemoteReranker` can carry the provider name (set
+  by the tenant-model builder) so provider-native protocols are selected even
+  when the base URL has no hint; other providers keep their existing paths.
+- **Coverage/tests**: the internal rerank coverage row records the new
+  protocol; added a report-shape/endpoint test. Full library suite 2,785
+  passed.
+
 ## [0.130.93] - 2026-12-19
 
 Documentation sync for implemented agent and sandbox envs.
