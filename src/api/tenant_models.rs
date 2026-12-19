@@ -259,6 +259,48 @@ impl ResolvedTenantModel {
         ))
     }
 
+    /// Decode the stored API key and normalize the provider key/base URL,
+    /// shared by the native speech and vision clients.
+    fn normalized_credentials(&self) -> (String, String) {
+        let decoded_api_key = decode_tenant_api_key(self.api_key.as_deref());
+        let api_key = crate::model_meta::normalize_provider_api_key(
+            &self.provider_id,
+            &self.provider_name,
+            decoded_api_key.as_deref(),
+        )
+        .unwrap_or_default();
+        let api_base = crate::model_meta::normalize_inference_base(
+            &self.provider_id,
+            &self.provider_name,
+            &self.api_base,
+        );
+        (api_base, api_key)
+    }
+
+    /// Text-to-speech client for a tenant default TTS model.
+    pub fn tts_client(&self) -> crate::audio::TtsClient {
+        let (api_base, api_key) = self.normalized_credentials();
+        let voice = crate::audio::tts_voice_for(&api_base, &self.model_name);
+        crate::audio::TtsClient::with_voice(
+            crate::audio::AudioConfig {
+                api_base,
+                api_key,
+                model: self.model_name.clone(),
+            },
+            voice,
+        )
+    }
+
+    /// Speech-to-text client for a tenant default ASR model.
+    pub fn asr_client(&self) -> crate::audio::AsrClient {
+        let (api_base, api_key) = self.normalized_credentials();
+        crate::audio::AsrClient::new(crate::audio::AudioConfig {
+            api_base,
+            api_key,
+            model: self.model_name.clone(),
+        })
+    }
+
     /// Vision (image-to-text) client with the provider credential and
     /// inference base normalized like chat/embedding/rerank. Previously the
     /// vision path passed the raw stored key (JSON-wrapped keys broke bearer
@@ -1781,6 +1823,19 @@ pub fn check_model_available(
 /// models and the added-model ranking/factory fallback.
 impl TenantModelStore {
     /// Composite default selector for a non-chat capability (`None` unset).
+    /// Resolve the tenant's stored default model for a capability, falling back
+    /// to the same deterministic candidate selection upstream uses when no
+    /// explicit default was saved.
+    pub fn resolve_default_capability(
+        &self,
+        providers: &ProviderStore,
+        tenant_id: &str,
+        capability: ModelCapability,
+    ) -> anyhow::Result<Option<ResolvedTenantModel>> {
+        let selector = self.default_capability_model(tenant_id, capability.as_str());
+        self.resolve(providers, tenant_id, capability, selector.as_deref())
+    }
+
     pub fn default_capability_model(&self, tenant_id: &str, tag: &str) -> Option<String> {
         self.default_capability_models
             .read()

@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.104] - 2026-12-19
+
+Speech endpoints now use tenant default TTS/ASR models.
+
+### Tenant speech models
+
+- **Default capability models**: `/api/v1/chat/audio/speech` and
+  `/api/v1/chat/audio/transcription` now resolve the caller tenant's stored
+  default TTS / ASR model (with the same deterministic fallback upstream uses
+  when no explicit default was saved) and fall back to the `RAYRAG_TTS_*` /
+  `RAYRAG_ASR_*` environment configuration only when no tenant model exists.
+  Tenant speech clients decode JSON-wrapped keys and normalize the provider
+  base URL like chat/embedding/rerank/vision, and default voices follow the
+  existing StepFun/GPUStack/OpenAI rules.
+- **Tests**: added a mock TTS test asserting decoded bearer auth and model
+  forwarding; all 7 audio tests still pass. Full library suite 2,791 passed.
+
 ## [0.130.103] - 2026-12-19
 
 XunFei Spark display model names map to endpoint versions.

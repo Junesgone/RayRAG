@@ -189,8 +189,8 @@ pub struct SpeechRequest {
 
 /// `POST /api/v1/chat/audio/speech`.
 pub async fn speech(
-    State(_state): State<Arc<AppState>>,
-    Extension(_auth): Extension<AuthContext>,
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<SpeechRequest>,
 ) -> Response {
     let text = body.text.trim();
@@ -203,10 +203,21 @@ pub async fn speech(
             "required argument are missing: text",
         );
     }
-    let client = match crate::audio::tts_from_env() {
-        Ok(Some(client)) => client,
-        Ok(None) => return data_error("No default TTS model is set"),
+    let tenant_client = match state.tenant_models.resolve_default_capability(
+        &state.providers,
+        &auth.user_id,
+        crate::api::tenant_models::ModelCapability::TextToSpeech,
+    ) {
+        Ok(model) => model.map(|model| model.tts_client()),
         Err(error) => return data_error(&error.to_string()),
+    };
+    let client = match tenant_client {
+        Some(client) => client,
+        None => match crate::audio::tts_from_env() {
+            Ok(Some(client)) => client,
+            Ok(None) => return data_error("No default TTS model is set"),
+            Err(error) => return data_error(&error.to_string()),
+        },
     };
     let cache_key = tts_cache_key(
         &client.config.api_base,
@@ -235,7 +246,7 @@ pub async fn speech(
 /// `POST /api/v1/chat/audio/transcription`.
 pub async fn transcription(
     State(state): State<Arc<AppState>>,
-    Extension(_auth): Extension<AuthContext>,
+    Extension(auth): Extension<AuthContext>,
     request: Request,
 ) -> Response {
     // A raw request rather than an extractor argument: axum refuses a multipart body on a route
@@ -254,10 +265,21 @@ pub async fn transcription(
     if !ALLOWED_AUDIO_EXTENSIONS.contains(&suffix.as_str()) {
         return data_error(&unsupported_format_message(&suffix));
     }
-    let client = match crate::audio::asr_from_env() {
-        Ok(Some(client)) => client,
-        Ok(None) => return data_error("No default ASR model is set"),
+    let tenant_client = match state.tenant_models.resolve_default_capability(
+        &state.providers,
+        &auth.user_id,
+        crate::api::tenant_models::ModelCapability::SpeechToText,
+    ) {
+        Ok(model) => model.map(|model| model.asr_client()),
         Err(error) => return data_error(&error.to_string()),
+    };
+    let client = match tenant_client {
+        Some(client) => client,
+        None => match crate::audio::asr_from_env() {
+            Ok(Some(client)) => client,
+            Ok(None) => return data_error("No default ASR model is set"),
+            Err(error) => return data_error(&error.to_string()),
+        },
     };
     // The provider is given a name carrying the suffix it must see: the extension is how these APIs
     // tell a wav from an mp3.

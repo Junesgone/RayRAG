@@ -80,6 +80,21 @@ fn default_tts_voice(
 /// `RAYRAG_TTS_API_KEY` + `RAYRAG_TTS_MODEL` + `RAYRAG_TTS_VOICE`). Returns `Ok(None)` when the base
 /// URL is unset or blank, which is what makes `POST /api/v1/chat/audio/speech` answer
 /// "No default TTS model is set" instead of guessing an endpoint.
+/// Resolve the default TTS voice for a provider endpoint/model using the
+/// explicit voice and provider-specific environment defaults.
+pub fn tts_voice_for(api_base: &str, model: &str) -> String {
+    let explicit_voice = std::env::var("RAYRAG_TTS_VOICE").ok();
+    let stepfun_voice = std::env::var("STEPFUN_TTS_VOICE").ok();
+    let gpustack_voice = std::env::var("GPUSTACK_TTS_VOICE").ok();
+    default_tts_voice(
+        api_base,
+        model,
+        explicit_voice.as_deref(),
+        stepfun_voice.as_deref(),
+        gpustack_voice.as_deref(),
+    )
+}
+
 pub fn tts_from_env() -> Result<Option<TtsClient>> {
     let Some(api_base) = std::env::var("RAYRAG_TTS_API_BASE")
         .ok()
