@@ -29,8 +29,9 @@ pub const PAGERANK_FLD: &str = "pagerank_fea";
 /// Tag feature field name (`rag/settings.py::TAG_FLD`).
 pub const TAG_FLD: &str = "tag_feas";
 
-/// Default maximum document upload size (`MAX_CONTENT_LENGTH`, 128 MiB).
-pub const DEFAULT_DOC_MAXIMUM_SIZE: u64 = 128 * 1024 * 1024;
+/// Default maximum document upload size (`MAX_CONTENT_LENGTH`, 1 GiB — upstream
+/// `api/apps/__init__.py` default `1024 * 1024 * 1024`).
+pub const DEFAULT_DOC_MAXIMUM_SIZE: u64 = 1024 * 1024 * 1024;
 /// Default documents per bulk write (`DOC_BULK_SIZE`).
 pub const DEFAULT_DOC_BULK_SIZE: u32 = 4;
 /// Default embeddings per batch (`EMBEDDING_BATCH_SIZE`).

@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.89] - 2026-12-19
+
+MAX_CONTENT_LENGTH upload ceiling compatibility.
+
+### Upload size defaults
+
+- **`MAX_CONTENT_LENGTH`**: the upload ceiling now honours RAGFlow's
+  `MAX_CONTENT_LENGTH`, whose default is corrected from 128 MiB to upstream's
+  1 GiB. When `RAYRAG_MAX_UPLOAD_BYTES` is unset, `MAX_CONTENT_LENGTH`
+  (default 1 GiB) becomes the per-file/request-body ceiling; an explicit
+  `RAYRAG_MAX_UPLOAD_BYTES` still wins and `0` keeps unlimited. Invalid values
+  log an error and fall back to 1 GiB.
+- **Template/docs**: `.env.example` documents `MAX_CONTENT_LENGTH=1073741824`
+  and updates the `RAYRAG_MAX_UPLOAD_BYTES` note; `docker-compose.yml`
+  forwards `MAX_CONTENT_LENGTH`; the internal parameter registry was
+  regenerated (236 env vars, 420 routes).
+- **Tests**: added a resolution test (override, fallback, zero, invalid) and
+  updated the settings default assertion. Full library suite 2,781 passed.
+
 ## [0.130.88] - 2026-12-19
 
 RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES for rendered web uploads.

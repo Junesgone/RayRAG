@@ -1802,16 +1802,44 @@ const TASK_DISPATCH_INTERVAL_MS: u64 = 5_000;
 const TASK_COMMIT_LEASE_DURATION_MS: u64 = 120_000;
 const DEFAULT_MAX_CONCURRENT_DOCUMENT_TASKS: usize = 4;
 
-fn max_upload_bytes() -> usize {
-    match std::env::var("RAYRAG_MAX_UPLOAD_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
+/// Resolve the per-file upload ceiling: RAYRAG_MAX_UPLOAD_BYTES wins when set
+/// (0 = unlimited); otherwise RAGFlow's MAX_CONTENT_LENGTH applies (default
+/// 1 GiB). Invalid values are reported and fall back to the next default.
+fn resolve_max_upload_bytes(override_value: Option<&str>, max_content: Option<&str>) -> usize {
+    if let Some(raw) = override_value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
     {
-        // 0 is the documented "no limit" value.
-        Some(0) => usize::MAX,
-        Some(value) => value,
-        None => DEFAULT_MAX_UPLOAD_BYTES,
+        match raw.parse::<usize>() {
+            Ok(0) => return usize::MAX,
+            Ok(value) => return value,
+            Err(error) => {
+                tracing::error!(
+                    "Invalid RAYRAG_MAX_UPLOAD_BYTES={raw:?}: {error}; falling back to MAX_CONTENT_LENGTH"
+                );
+            }
+        }
     }
+    if let Some(raw) = max_content.map(str::trim).filter(|text| !text.is_empty()) {
+        match raw.parse::<u64>() {
+            Ok(value) if value > 0 => return usize::try_from(value).unwrap_or(usize::MAX),
+            Ok(_) => {
+                tracing::error!(
+                    "Invalid MAX_CONTENT_LENGTH={raw:?}: expected a positive integer; using 1 GiB"
+                );
+            }
+            Err(error) => {
+                tracing::error!("Invalid MAX_CONTENT_LENGTH={raw:?}: {error}; using 1 GiB");
+            }
+        }
+    }
+    crate::settings::DEFAULT_DOC_MAXIMUM_SIZE as usize
+}
+
+fn max_upload_bytes() -> usize {
+    let override_value = std::env::var("RAYRAG_MAX_UPLOAD_BYTES").ok();
+    let max_content = std::env::var("MAX_CONTENT_LENGTH").ok();
+    resolve_max_upload_bytes(override_value.as_deref(), max_content.as_deref())
 }
 
 fn validate_zip_container(extension: &str, path: &FsPath) -> bool {
