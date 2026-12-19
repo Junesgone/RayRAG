@@ -3368,6 +3368,37 @@ fn build_chat_request_body(
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
     }
     apply_deepseek_options(&mut body, config, generation);
+    // Upstream `_apply_model_family_policies`: OpenAI/Azure GPT-5 models do not
+    // accept temperature/top_p; Moonshot thinking/Kimi K2.5/K2.6 requests use
+    // top_p=0.95 without temperature and with penalties disabled.
+    if model_lower.contains("gpt-5") {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("temperature");
+            object.remove("top_p");
+        }
+    }
+    let provider_lower = config
+        .provider
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base_lower = config.api_base.to_ascii_lowercase();
+    let moonshot = provider_lower.contains("moonshot")
+        || base_lower.contains("moonshot")
+        || base_lower.contains("api.moonshot");
+    if (moonshot && generation.reasoning)
+        || model_lower.contains("kimi-k2.5")
+        || model_lower.contains("kimi-k2.6")
+    {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("temperature");
+            object.remove("top_p");
+        }
+        body["top_p"] = serde_json::json!(0.95);
+        body["n"] = serde_json::json!(1);
+        body["presence_penalty"] = serde_json::json!(0.0);
+        body["frequency_penalty"] = serde_json::json!(0.0);
+    }
     body
 }
 

@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.113] - 2026-12-20
+
+GPT-5 and Moonshot Kimi sampling parameters follow upstream policies.
+
+### GPT-5 / Kimi sampling
+
+- **GPT-5**: chat requests for models whose names contain `gpt-5` no longer
+  send `temperature`/`top_p` (upstream drops both for OpenAI/Azure GPT-5).
+- **Moonshot/Kimi**: Moonshot thinking requests and `kimi-k2.5`/`kimi-k2.6`
+  now omit `temperature`, force `top_p=0.95`, `n=1` and zero presence/
+  frequency penalties, matching upstream `_apply_model_family_policies`.
+- **Tests**: added a policy test covering GPT-5, Kimi K2.6 and unaffected
+  DeepSeek requests; full library suite 2,795 passed.
+
 ## [0.130.112] - 2026-12-20
 
 Claude sampling parameters follow Anthropic/Bedrock generation rules.
