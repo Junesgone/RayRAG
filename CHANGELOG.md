@@ -2,6 +2,24 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.85] - 2026-12-19
+
+MAX_CONCURRENT_CHUNK_BUILDERS embedding concurrency.
+
+### Embedding batches
+
+- **`MAX_CONCURRENT_CHUNK_BUILDERS`** (default 1): embedding batch requests
+  can now run concurrently, matching RAGFlow's `task_executor_limiter`
+  chunk-builder cap. Order is preserved across concurrent batches, errors keep
+  the batch number and actionable guidance, invalid values log and fall back
+  to 1, and values below 1 clamp to 1.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (233 env vars, 420 routes).
+- **Tests**: added a parsing test for defaults, positive, zero/negative clamp
+  and invalid text alongside the existing batch-order test. Full library
+  suite 2,777 passed.
+
 ## [0.130.84] - 2026-12-19
 
 Bounded in-process TTS cache.

@@ -32,6 +32,36 @@ pub fn embedding_batch_size() -> usize {
         .min(256)
 }
 
+/// Parse RAGFlow's `MAX_CONCURRENT_CHUNK_BUILDERS` (default 1): how many
+/// embedding batches may be in flight at once. Invalid text is reported and
+/// falls back to 1; values below 1 clamp to 1.
+pub fn parse_embedding_concurrency(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = text.parse::<i64>().map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid MAX_CONCURRENT_CHUNK_BUILDERS {text:?}: {error}. Expected a positive integer (default 1)."
+                )
+            })?;
+            Ok(Some(parsed.max(1) as usize))
+        }
+    }
+}
+
+/// Effective embedding-batch concurrency for ingestion.
+pub fn embedding_concurrency() -> usize {
+    let raw = std::env::var("MAX_CONCURRENT_CHUNK_BUILDERS").ok();
+    match parse_embedding_concurrency(raw.as_deref()) {
+        Ok(Some(value)) => value,
+        Ok(None) => 1,
+        Err(error) => {
+            tracing::error!("{error}; falling back to 1");
+            1
+        }
+    }
+}
+
 /// Embedding model trait.
 #[async_trait::async_trait]
 pub trait Embedder: Send + Sync {
@@ -58,29 +88,73 @@ pub trait Embedder: Send + Sync {
         }
         let batch_size = embedding_batch_size();
         let batches = texts.len().div_ceil(batch_size);
-        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-        for (index, batch) in texts.chunks(batch_size).enumerate() {
-            let vectors = self.embed(batch).await.map_err(|error| {
-                anyhow::anyhow!(
-                    "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
-                    index + 1,
-                    batch.len()
-                )
-            })?;
-            if vectors.len() != batch.len() {
-                anyhow::bail!(
-                    "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
-                    vectors.len(),
-                    index + 1,
-                    batch.len()
+        let concurrency = embedding_concurrency().min(batches.max(1));
+        let mut ordered: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(batches);
+        if concurrency <= 1 {
+            for (index, batch) in texts.chunks(batch_size).enumerate() {
+                let vectors = self.embed(batch).await.map_err(|error| {
+                    anyhow::anyhow!(
+                        "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
+                        index + 1,
+                        batch.len()
+                    )
+                })?;
+                if vectors.len() != batch.len() {
+                    anyhow::bail!(
+                        "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
+                        vectors.len(),
+                        index + 1,
+                        batch.len()
+                    );
+                }
+                tracing::debug!(
+                    batch = index + 1,
+                    batches,
+                    texts = batch.len(),
+                    "embedded batch"
                 );
+                ordered.push((index + 1, vectors));
             }
-            tracing::debug!(
-                batch = index + 1,
-                batches,
-                texts = batch.len(),
-                "embedded batch"
-            );
+        } else {
+            for window_start in (0..batches).step_by(concurrency) {
+                let window_end = (window_start + concurrency).min(batches);
+                let futures = (window_start..window_end).map(|index| {
+                    let start = index * batch_size;
+                    let end = (start + batch_size).min(texts.len());
+                    let batch = &texts[start..end];
+                    async move {
+                        let vectors = self.embed(batch).await.map_err(|error| {
+                            anyhow::anyhow!(
+                                "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
+                                index + 1,
+                                batch.len()
+                            )
+                        })?;
+                        if vectors.len() != batch.len() {
+                            anyhow::bail!(
+                                "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
+                                vectors.len(),
+                                index + 1,
+                                batch.len()
+                            );
+                        }
+                        tracing::debug!(
+                            batch = index + 1,
+                            batches,
+                            texts = batch.len(),
+                            "embedded batch"
+                        );
+                        Ok::<(usize, Vec<Vec<f32>>), anyhow::Error>((index + 1, vectors))
+                    }
+                });
+                for result in futures_util::future::join_all(futures).await {
+                    ordered.push(result?);
+                }
+            }
+        }
+        ordered.sort_by_key(|(index, _)| *index);
+        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for (_, vectors) in ordered {
             embeddings.extend(vectors);
         }
         Ok(embeddings)
