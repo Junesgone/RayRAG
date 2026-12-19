@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.118] - 2026-12-20
+
+MWS chat requests use the provider's strict request body.
+
+### MWS chat body
+
+- **Strict fields**: MWS project-root chat requests now keep only
+  `temperature` and `max_completion_tokens` (with model/messages), dropping
+  `top_p`, penalties, `max_tokens`, `n`, matching upstream `MWSChat`.
+  Streaming requests add `stream_options: {include_usage: true}`.
+- **Tests**: added an MWS strict-body unit test; full library suite 2,797
+  passed.
+
 ## [0.130.117] - 2026-12-20
 
 BaiChuan requests trim unsupported sampling fields.

@@ -2837,6 +2837,9 @@ impl LlmClient {
             .collect::<Vec<_>>();
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         body["stream"] = serde_json::json!(true);
+        if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
         let (url, azure_auth) = chat_endpoint_for(
             &self.config.api_base,
@@ -3447,6 +3450,23 @@ fn build_chat_request_body(
             Some(serde_json::Value::Array(existing)) => existing.push(tool),
             _ => body["tools"] = serde_json::Value::Array(vec![tool]),
         }
+    }
+    // Upstream MWSChat sends a strict body: only temperature and
+    // max_completion_tokens alongside model/messages.
+    if crate::mws::mws_endpoint_if_project(&config.api_base, "openai/v1").is_some() {
+        if let Some(object) = body.as_object_mut() {
+            for key in [
+                "top_p",
+                "frequency_penalty",
+                "presence_penalty",
+                "max_tokens",
+                "max_completion_tokens",
+                "n",
+            ] {
+                object.remove(key);
+            }
+        }
+        body["max_completion_tokens"] = serde_json::json!(generation.max_tokens);
     }
     body
 }
