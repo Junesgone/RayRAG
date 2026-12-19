@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.107
+version               = 0.130.108
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.107: 图像解析使用租户已保存的默认视觉模型；含 v0.130.106 的默认能力标签修复与 v0.130.38 baseline zvec。
+changelog             = v0.130.108: 无显式 rerank 选择器时回退租户默认重排模型；含 v0.130.107 的视觉默认模型与 v0.130.38 baseline zvec。

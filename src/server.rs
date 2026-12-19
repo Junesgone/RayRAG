@@ -658,6 +658,17 @@ pub(crate) fn kb_reranker_for(
     selector: Option<&str>,
 ) -> anyhow::Result<Option<Arc<dyn Reranker>>> {
     let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) else {
+        // No explicit selector: honour the KB owner's saved default rerank model
+        // (upstream Tenant.rerank_id) before falling back to the env reranker.
+        if let Some(kb) = kb_ids.first().and_then(|id| state.kbs.get(id))
+            && let Some(model) = state.tenant_models.resolve_default_capability(
+                &state.providers,
+                &kb.owner_id,
+                crate::api::tenant_models::ModelCapability::Rerank,
+            )?
+        {
+            return Ok(Some(model.reranker()));
+        }
         return Ok(state.reranker.current());
     };
     let mut binding: Option<String> = None;

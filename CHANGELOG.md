@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.108] - 2026-12-20
+
+Search rerank falls back to the tenant's saved default rerank model.
+
+### Rerank default selection
+
+- **Saved default before env**: when a search/chat request enables reranking
+  but supplies no explicit rerank model, `kb_reranker_for` now uses the KB
+  owner's saved tenant default rerank model (`resolve_default_capability`)
+  before falling back to the environment-configured reranker. Requests with an
+  explicit selector are unchanged.
+- **Tests**: extended the tenant default persistence test to assert the saved
+  rerank default resolves via `resolve_default_capability`; full library suite
+  2,793 passed.
+
 ## [0.130.107] - 2026-12-20
 
 Vision parsing honours the tenant's saved default vision model.
