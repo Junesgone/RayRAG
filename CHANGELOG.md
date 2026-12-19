@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.96] - 2026-12-19
+
+QUART_BODY_TIMEOUT upload read timeout.
+
+### Upload body timeout
+
+- **`QUART_BODY_TIMEOUT`**: multipart upload reads now abort when no chunk
+  arrives within the configured body timeout (default 600s, matching Quart);
+  the error names the timeout and variable. Zero, negative, non-numeric or
+  empty values log an error and fall back to 600s.
+- **Template/docs**: `.env.example` documents `QUART_BODY_TIMEOUT`,
+  `docker-compose.yml` forwards it and the internal parameter registry was
+  regenerated (243 env vars, 420 routes).
+- **Tests**: added a resolution test (default, custom, zero/negative/invalid);
+  full library suite 2,787 passed. Also re-ran the browser UI page and click
+  audits (21 routes, 0 console/page/network errors).
+
 ## [0.130.95] - 2026-12-19
 
 MAX_CONTENT_LENGTH now caps the whole request body.

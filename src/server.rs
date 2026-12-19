@@ -2139,6 +2139,37 @@ pub(crate) async fn persist_single_upload(
     upload.ok_or_else(|| anyhow::anyhow!("multipart field 'file' is required"))
 }
 
+/// Default body-read timeout (seconds) matching Quart's `QUART_BODY_TIMEOUT`.
+const DEFAULT_QUART_BODY_TIMEOUT_SECONDS: u64 = 600;
+
+/// Resolve the upload body stall timeout from Quart's `QUART_BODY_TIMEOUT`
+/// (default 600s). Positive integers are seconds; zero, negative, non-numeric
+/// or empty values log an error and fall back to 600s.
+fn resolve_upload_body_timeout(raw: Option<&str>) -> std::time::Duration {
+    let default = std::time::Duration::from_secs(DEFAULT_QUART_BODY_TIMEOUT_SECONDS);
+    let Some(value) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return default;
+    };
+    match value.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => std::time::Duration::from_secs(seconds),
+        Ok(seconds) => {
+            tracing::error!(
+                "Invalid QUART_BODY_TIMEOUT={seconds}: expected a positive integer number of seconds; using 600s"
+            );
+            default
+        }
+        Err(error) => {
+            tracing::error!("Invalid QUART_BODY_TIMEOUT={value:?}: {error}; using 600s");
+            default
+        }
+    }
+}
+
+fn upload_body_timeout() -> std::time::Duration {
+    let raw = std::env::var("QUART_BODY_TIMEOUT").ok();
+    resolve_upload_body_timeout(raw.as_deref())
+}
+
 async fn persist_upload_field(
     mut field: Field<'_>,
     destination_dir: &FsPath,
@@ -2170,7 +2201,16 @@ async fn persist_upload_field(
             .await?;
         let mut size = 0_usize;
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        while let Some(chunk) = field.chunk().await? {
+        let body_timeout = upload_body_timeout();
+        while let Some(chunk) = tokio::time::timeout(body_timeout, field.chunk())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Upload body read timed out after {}s (QUART_BODY_TIMEOUT)",
+                    body_timeout.as_secs()
+                )
+            })??
+        {
             size = size
                 .checked_add(chunk.len())
                 .ok_or_else(|| anyhow::anyhow!("Uploaded file is too large"))?;
