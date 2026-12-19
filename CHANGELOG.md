@@ -2,6 +2,26 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.93] - 2026-12-19
+
+Documentation sync for implemented agent and sandbox envs.
+
+### Parameter registry visibility
+
+- **Component execution timeout**: `COMPONENT_EXEC_TIMEOUT` (default 600s,
+  already honoured per-component by the agent runtime, with
+  `COMPONENT_EXEC_TIMEOUT_<COMPONENT>` overrides) is now documented in the
+  env template, compose file and parameter registry.
+- **Sandbox runtime settings**: `SANDBOX_EXECUTOR_MANAGER_IMAGE`,
+  `SANDBOX_EXECUTOR_MANAGER_POOL_SIZE`, `SANDBOX_EXECUTOR_MANAGER_PORT`,
+  `SANDBOX_ENABLE_SECCOMP`, `SANDBOX_MAX_MEMORY` and `SANDBOX_TIMEOUT` — all
+  already read by the sandbox admin surface — are now listed alongside their
+  upstream defaults.
+- **Template/docs**: `.env.example`, `docker-compose.yml` and the internal
+  parameter registry are in sync (244 env vars, 420 routes).
+- **Tests**: full library suite re-run after the resource-only sync; 2,784
+  passed.
+
 ## [0.130.92] - 2026-12-19
 
 Docling direct results[] document entries.
