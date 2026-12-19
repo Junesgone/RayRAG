@@ -638,11 +638,13 @@ pub(crate) fn kb_vision_for(
         .kbs
         .get(first_kb_id)
         .ok_or_else(|| anyhow::anyhow!("Knowledge base not found: {first_kb_id}"))?;
-    let Some(model) = state.tenant_models.resolve(
+    // Honour the tenant's saved default vision model (upstream
+    // `get_tenant_default_model_by_type(tenant_id, LLMType.IMAGE2TEXT)`);
+    // fall back to the deterministic candidate when no default was saved.
+    let Some(model) = state.tenant_models.resolve_default_capability(
         &state.providers,
         &kb.owner_id,
         crate::api::tenant_models::ModelCapability::ImageToText,
-        None,
     )?
     else {
         return Ok(None);

@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.107] - 2026-12-20
+
+Vision parsing honours the tenant's saved default vision model.
+
+### Vision default selection
+
+- **Saved default used**: `kb_vision_for` now resolves through
+  `resolve_default_capability(ImageToText)` instead of ignoring the tenant's
+  stored `vision` default and always picking the first candidate; when no
+  default was saved it keeps the previous deterministic selection.
+- **Tests**: extended the default-model persistence test to assert the saved
+  default resolves via `resolve_default_capability`; full library suite 2,793
+  passed.
+
 ## [0.130.106] - 2026-12-19
 
 Tenant default ASR/vision models now resolve under RAGFlow API tags.
