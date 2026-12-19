@@ -277,7 +277,9 @@ impl ResolvedTenantModel {
         } else {
             self.provider_name.as_str()
         };
-        let reranker = reranker.with_provider(provider);
+        let reranker = reranker
+            .with_provider(provider)
+            .with_model(&self.model_name);
         let reranker = match api_key.as_deref().filter(|key| !key.is_empty()) {
             Some(key) => reranker.with_api_key(key),
             None => reranker,

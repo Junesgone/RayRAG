@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.100] - 2026-12-19
+
+Tenant reranker now sends its configured model name.
+
+### Reranker model selection
+
+- **Model name forwarded**: rerankers built from tenant model providers now
+  call `.with_model(&model_name)`, so endpoints that require a model (Jina,
+  Cohere, Voyage, SiliconFlow, vLLM, TEI) receive the configured
+  `model` instead of silently using the endpoint's default model. Blank model
+  names remain omitted.
+- **Tests**: added a mock-endpoint test asserting the configured model and
+  query reach `/v1/rerank`; full library suite 2,788 passed.
+
 ## [0.130.99] - 2026-12-19
 
 COMPONENT_EXEC_TIMEOUT global override precedence.
