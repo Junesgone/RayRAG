@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.111] - 2026-12-20
+
+Qwen3 preview/flagship models force thinking enabled.
+
+### Qwen3 thinking policy
+
+- **Preview and flagship**: `qwen3` models whose names contain `-preview` or
+  `2.4t-a95b` now always send `enable_thinking: true` (both `extra_body` and
+  `chat_template_kwargs`), matching upstream `_apply_model_family_policies`
+  because those endpoints reject thinking disabled. Other Qwen3 models keep
+  the generation reasoning toggle.
+- **Tests**: extended the Qwen3 request-body test with `qwen3.8-max-preview` and
+  `qwen3.8-2.4t-a95b`; full library suite 2,793 passed.
+
 ## [0.130.110] - 2026-12-20
 
 Memory search/ingestion uses the tenant's saved default embedding model.

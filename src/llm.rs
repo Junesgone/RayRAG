@@ -3212,9 +3212,18 @@ fn build_chat_request_body(
     // explicitly enabled for the Qwen3 family; for any other model the
     // chat_template_kwargs form is emitted so llama.cpp-served reasoning
     // models (DeepSeek-R1 style) honor the switch too.
-    if model.to_ascii_lowercase().contains("qwen3") {
-        body["extra_body"] = serde_json::json!({"enable_thinking": generation.reasoning});
-        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": generation.reasoning});
+    let model_lower = model.to_ascii_lowercase();
+    if model_lower.contains("qwen3") {
+        // -preview variants and the flagship reasoning model qwen3.8-2.4t-a95b
+        // only accept enable_thinking=True (upstream _apply_model_family_policies).
+        let enable_thinking =
+            if model_lower.contains("-preview") || model_lower.contains("2.4t-a95b") {
+                true
+            } else {
+                generation.reasoning
+            };
+        body["extra_body"] = serde_json::json!({"enable_thinking": enable_thinking});
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enable_thinking});
     } else if generation.reasoning {
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
     }
