@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.101] - 2026-12-19
+
+ASR/TTS clients share the local-model timeout policy.
+
+### Speech client timeouts
+
+- **No total timeout for local speech endpoints**: ASR and TTS clients now
+  build their HTTP client with the shared `model_client_for` policy instead
+  of the global command timeout, matching chat/embedding/rerank: local and LAN
+  OpenAI-compatible speech servers (for example a slow Whisper or GPUStack
+  deployment) are no longer cut off after the configured command timeout.
+  Public endpoints keep the remote model timeout budget.
+- **Tests**: all 7 audio tests pass; full library suite 2,788 passed.
+
 ## [0.130.100] - 2026-12-19
 
 Tenant reranker now sends its configured model name.

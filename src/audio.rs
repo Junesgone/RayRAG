@@ -12,8 +12,6 @@
 //! exposes either endpoint, including domestic (China) deployments such as
 //! StepFun, SiliconFlow, Xinference and Ollama.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, anyhow, bail};
 
 /// Configuration shared by the ASR and TTS clients.
@@ -147,11 +145,9 @@ pub fn asr_from_env() -> Result<Option<AsrClient>> {
 
 impl AsrClient {
     pub fn new(config: AudioConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(crate::common::cmd_timeout::duration())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client build");
+        // Local/LAN speech servers can be slow; use the same timeout policy as
+        // chat/embedding/rerank clients (no total timeout for local endpoints).
+        let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
         Self { config, client }
     }
 
@@ -240,11 +236,9 @@ impl TtsClient {
     }
 
     pub fn with_voice(config: AudioConfig, default_voice: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(crate::common::cmd_timeout::duration())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client build");
+        // Local/LAN speech servers can be slow; use the same timeout policy as
+        // chat/embedding/rerank clients (no total timeout for local endpoints).
+        let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
         Self {
             config,
             default_voice: default_voice.into(),
