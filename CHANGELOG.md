@@ -2,6 +2,23 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.99] - 2026-12-19
+
+COMPONENT_EXEC_TIMEOUT global override precedence.
+
+### Component timeout precedence
+
+- **Global override wins**: upstream decorators read `COMPONENT_EXEC_TIMEOUT`
+  directly, so a positive global value now overrides every component's
+  built-in default (for example `Retrieval=12s`, `Agent=1200s`); previously
+  known components ignored the global variable and only honoured their
+  hard-coded default. Precedence is now
+  `COMPONENT_EXEC_TIMEOUT_<COMPONENT>` → `COMPONENT_EXEC_TIMEOUT` → built-in
+  default → 600s fallback; invalid global values are ignored.
+- **Tests**: updated the timeout resolution test to assert global overrides
+  for Retrieval, search/finance tools, Agent and ExeSQL while per-component
+  overrides still win; full library suite 2,787 passed.
+
 ## [0.130.98] - 2026-12-19
 
 Agent component timeout defaults aligned with RAGFlow.

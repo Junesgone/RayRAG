@@ -3714,6 +3714,11 @@ fn resolve_component_timeout_with(
     {
         return timeout;
     }
+    // Upstream decorators read `COMPONENT_EXEC_TIMEOUT` directly, so a global
+    // override must win over each component's built-in default.
+    if let Some(timeout) = parse_positive_timeout(read_env("COMPONENT_EXEC_TIMEOUT")) {
+        return timeout;
+    }
     if let Some(timeout) = match upper.as_str() {
         "LLM" | "MESSAGE" => Some(Duration::from_secs(600)),
         // Upstream `agent/component/agent_with_tools.py` and `browser.py`.
@@ -3736,8 +3741,7 @@ fn resolve_component_timeout_with(
     } {
         return timeout;
     }
-    parse_positive_timeout(read_env("COMPONENT_EXEC_TIMEOUT"))
-        .unwrap_or_else(|| Duration::from_secs(600))
+    Duration::from_secs(600)
 }
 
 fn parse_positive_timeout(value: Option<String>) -> Option<Duration> {
