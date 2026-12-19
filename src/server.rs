@@ -2372,6 +2372,17 @@ async fn upload_web_document(
             );
         }
     };
+    let max_bytes = browser_upload_url_max_bytes();
+    if pdf.len() > max_bytes {
+        return api_error_result(
+            StatusCode::OK,
+            102,
+            &format!(
+                "The rendered page is {} bytes, exceeding RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES={max_bytes}",
+                pdf.len()
+            ),
+        );
+    }
     let upload_dir = FsPath::new(&state.static_dir).join("../uploads");
     if let Err(error) = tokio::fs::create_dir_all(&upload_dir).await {
         return api_error_result(
@@ -2479,6 +2490,34 @@ fn browser_fetch_semaphore() -> &'static tokio::sync::Semaphore {
     static SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
         std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(browser_fetch_concurrency()));
     &SEM
+}
+
+/// RAGFlow `Browser._resolve_upload_url_max_bytes` default: 100 MiB.
+const DEFAULT_BROWSER_UPLOAD_URL_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// Parse `RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES`: positive integers override the
+/// 100 MiB default; blank, non-numeric or non-positive values fall back to the
+/// default (mirroring upstream `_resolve_upload_url_max_bytes`) with a warning
+/// for malformed input.
+fn parse_browser_upload_url_max_bytes(value: Option<&str>) -> usize {
+    let Some(raw) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return DEFAULT_BROWSER_UPLOAD_URL_MAX_BYTES;
+    };
+    match raw.parse::<i64>() {
+        Ok(parsed) if parsed > 0 => usize::try_from(parsed).unwrap_or(usize::MAX),
+        Ok(_) => DEFAULT_BROWSER_UPLOAD_URL_MAX_BYTES,
+        Err(error) => {
+            tracing::warn!(
+                "Invalid RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES={raw:?}: {error}; using default {DEFAULT_BROWSER_UPLOAD_URL_MAX_BYTES}"
+            );
+            DEFAULT_BROWSER_UPLOAD_URL_MAX_BYTES
+        }
+    }
+}
+
+fn browser_upload_url_max_bytes() -> usize {
+    let raw = std::env::var("RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES").ok();
+    parse_browser_upload_url_max_bytes(raw.as_deref())
 }
 
 async fn render_url_to_pdf(url: &str) -> anyhow::Result<Vec<u8>> {

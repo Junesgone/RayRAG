@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.88] - 2026-12-19
+
+RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES for rendered web uploads.
+
+### Browser upload size limit
+
+- **`RAGFLOW_BROWSER_UPLOAD_URL_MAX_BYTES`** (default 100 MiB): web-page
+  uploads rendered to PDF are now rejected before writing to disk when the
+  rendered bytes exceed the configured limit, returning a clear error with the
+  actual size; blank, non-positive or non-numeric values fall back to the
+  upstream default (malformed values log a warning). This mirrors RAGFlow's
+  `Browser._resolve_upload_url_max_bytes` cap and bounds memory/disk use on
+  hostile or huge pages.
+- **Template/docs**: `.env.example` documents the variable;
+  `docker-compose.yml` forwards it; the internal parameter registry was
+  regenerated (235 env vars, 420 routes).
+- **Tests**: added a parsing test covering unset/blank/valid/zero/negative/
+  non-numeric values. Full library suite 2,780 passed.
+
 ## [0.130.87] - 2026-12-19
 
 MAX_CONCURRENT_CHATS cap for GraphRAG extraction.
