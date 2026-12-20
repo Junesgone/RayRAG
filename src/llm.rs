@@ -546,6 +546,77 @@ fn percent_encode_path_segment(value: &str) -> String {
     encoded
 }
 
+/// True for MiniMax's OpenAI-compatible endpoints or provider name.
+fn is_minimax_chat(provider: Option<&str>, api_base: &str) -> bool {
+    let provider = provider.unwrap_or_default().to_ascii_lowercase();
+    provider.contains("minimax") || api_base.to_ascii_lowercase().contains("minimax")
+}
+
+/// True for OpenRouter endpoints or provider name.
+fn is_openrouter_chat(provider: Option<&str>, api_base: &str) -> bool {
+    let provider = provider.unwrap_or_default().to_ascii_lowercase();
+    provider.contains("openrouter") || api_base.to_ascii_lowercase().contains("openrouter")
+}
+
+/// Parse a provider instance key stored as a JSON credential object by
+/// RAGFlow's provider modal (MiniMax `{api_key, group_id}`, OpenRouter
+/// `{api_key, provider_order}`). Plain string keys return `None`.
+fn provider_key_object(api_key: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str::<serde_json::Value>(api_key.trim()) {
+        Ok(serde_json::Value::Object(object)) => Some(object),
+        _ => None,
+    }
+}
+
+fn provider_key_string(api_key: &str, field: &str) -> Option<String> {
+    provider_key_object(api_key)?
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Bearer token for OpenAI-compatible providers whose key is a JSON credential
+/// object. Plain string keys are returned unchanged.
+fn provider_bearer_token(provider: Option<&str>, api_base: &str, api_key: &str) -> String {
+    if is_minimax_chat(provider, api_base) || is_openrouter_chat(provider, api_base) {
+        if let Some(token) = provider_key_string(api_key, "api_key") {
+            return token;
+        }
+    }
+    api_key.to_string()
+}
+
+/// OpenRouter routing order from the credential JSON (`provider_order` as a
+/// comma-separated string or array of provider names).
+fn openrouter_provider_order(api_key: &str) -> Option<Vec<String>> {
+    let value = provider_key_object(api_key)?.get("provider_order")?.clone();
+    let order = match value {
+        serde_json::Value::String(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        _ => return None,
+    };
+    (!order.is_empty()).then_some(order)
+}
+
+/// MiniMax requires its GroupId as a `GroupId` query parameter; RAGFlow stores
+/// it together with the API key in the provider instance's JSON key.
+fn minimax_group_id(api_key: &str) -> Option<String> {
+    provider_key_string(api_key, "group_id")
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum BedrockAuth {
     SigV4(crate::aws_sigv4::AwsCredentials),
@@ -1232,7 +1303,17 @@ pub(crate) fn chat_endpoint_for(
         let origin = base.strip_suffix("/v1").unwrap_or(base);
         return (format!("{origin}/compatibility/v1/chat/completions"), None);
     }
-    (chat_completions_url(api_base), None)
+    let mut url = chat_completions_url(api_base);
+    if lower.contains("minimax")
+        && let Some(group_id) = minimax_group_id(api_key)
+    {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!(
+            "{separator}GroupId={}",
+            percent_encode_path_segment(&group_id)
+        ));
+    }
+    (url, None)
 }
 
 /// MWS calls require their bearer token; reject an empty one before the request
@@ -2675,8 +2756,13 @@ impl LlmClient {
             .client
             .post(responses_endpoint(&self.config.api_base))
             .json(body);
-        if !self.config.api_key.is_empty() {
-            request = request.bearer_auth(&self.config.api_key);
+        let token = provider_bearer_token(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        );
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
         }
         request
     }
@@ -2904,7 +2990,11 @@ impl LlmClient {
         let body = build_chat_request_body(&self.config, public_messages, generation);
 
         let json = self.send_chat_request(&body).await?;
-        parse_openai_chat_completion(&json)
+        let mut completion = parse_openai_chat_completion(&json)?;
+        if is_minimax_chat(self.config.provider.as_deref(), &self.config.api_base) {
+            completion.content = strip_minimax_control_tokens(&completion.content);
+        }
+        Ok(completion)
     }
 
     /// Run one tool-calling round: OpenAI-compatible, Anthropic Messages or the
@@ -2979,8 +3069,15 @@ impl LlmClient {
             if !value.is_empty() {
                 request = request.header(header, value);
             }
-        } else if !self.config.api_key.is_empty() {
-            request = request.bearer_auth(&self.config.api_key);
+        } else {
+            let token = provider_bearer_token(
+                self.config.provider.as_deref(),
+                &self.config.api_base,
+                &self.config.api_key,
+            );
+            if !token.is_empty() {
+                request = request.bearer_auth(token);
+            }
         }
         let response = request.send().await?;
         if !response.status().is_success() {
@@ -2998,6 +3095,9 @@ impl LlmClient {
         let mut answer = String::new();
         let mut generated_text = String::new();
         let mut length_notified = false;
+        let mut minimax_sanitizer =
+            is_minimax_chat(self.config.provider.as_deref(), &self.config.api_base)
+                .then(MinimaxStreamSanitizer::new);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -3060,22 +3160,22 @@ impl LlmClient {
                                     reasoning_start = false;
                                     full.push_str("</think>");
                                     on_chunk("</think>");
-                                    full.push_str(content);
-                                    on_chunk(content);
-                                    answer.push_str(content);
-                                    generated_text.push_str(content);
                                 }
-                            } else {
-                                if reasoning_start && !content.is_empty() {
-                                    reasoning_start = false;
-                                    full.push_str("</think>");
-                                    on_chunk("</think>");
-                                }
-                                if !content.is_empty() {
-                                    full.push_str(content);
-                                    on_chunk(content);
-                                    answer.push_str(content);
-                                    generated_text.push_str(content);
+                            } else if reasoning_start && !content.is_empty() {
+                                reasoning_start = false;
+                                full.push_str("</think>");
+                                on_chunk("</think>");
+                            }
+                            if !content.is_empty() {
+                                answer.push_str(content);
+                                generated_text.push_str(content);
+                                let emitted = match minimax_sanitizer.as_mut() {
+                                    Some(sanitizer) => sanitizer.feed(content),
+                                    None => content.to_string(),
+                                };
+                                if !emitted.is_empty() {
+                                    full.push_str(&emitted);
+                                    on_chunk(&emitted);
                                 }
                             }
                             if finish_reason == "length" && !length_notified {
@@ -3112,6 +3212,13 @@ impl LlmClient {
         if reasoning_start {
             full.push_str("</think>");
             on_chunk("</think>");
+        }
+        if let Some(sanitizer) = minimax_sanitizer.as_mut() {
+            let tail = sanitizer.flush();
+            if !tail.is_empty() {
+                full.push_str(&tail);
+                on_chunk(&tail);
+            }
         }
         if filtered || !refusal.is_empty() {
             let text = if refusal.is_empty() {
@@ -3163,7 +3270,7 @@ impl LlmClient {
         }
         let public_messages = messages
             .iter()
-            .map(serde_json::to_value)
+            .map(openai_tool_history_message)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         if !tools.is_empty() {
@@ -3184,7 +3291,11 @@ impl LlmClient {
             );
         }
         let json = self.send_chat_request(&body).await?;
-        parse_openai_tool_chat_completion(&json)
+        let mut completion = parse_openai_tool_chat_completion(&json)?;
+        if is_minimax_chat(self.config.provider.as_deref(), &self.config.api_base) {
+            completion.content = strip_minimax_control_tokens(&completion.content);
+        }
+        Ok(completion)
     }
 
     async fn send_chat_request(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
@@ -3216,7 +3327,11 @@ impl LlmClient {
                     request = request.header(*header, value.as_str());
                 }
             } else {
-                request = request.bearer_auth(&self.config.api_key);
+                request = request.bearer_auth(provider_bearer_token(
+                    self.config.provider.as_deref(),
+                    &self.config.api_base,
+                    &self.config.api_key,
+                ));
             }
             let resp = request.send().await?;
             let status = resp.status();
@@ -3286,8 +3401,13 @@ impl LlmClient {
         form: reqwest::multipart::Form,
     ) -> Result<serde_json::Value> {
         let mut request = self.client.post(url).multipart(form);
-        if !self.config.api_key.is_empty() {
-            request = request.bearer_auth(&self.config.api_key);
+        let token = provider_bearer_token(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        );
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
         }
         let resp = request.send().await?;
         if !resp.status().is_success() {
@@ -3301,8 +3421,13 @@ impl LlmClient {
     /// Raw JSON POST returning bytes — used by TTS (`/audio/speech`).
     pub async fn raw_post_bytes(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
         let mut request = self.client.post(url).json(body);
-        if !self.config.api_key.is_empty() {
-            request = request.bearer_auth(&self.config.api_key);
+        let token = provider_bearer_token(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        );
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
         }
         let resp = request.send().await?;
         if !resp.status().is_success() {
@@ -3490,6 +3615,12 @@ fn build_chat_request_body(
     // chat_template_kwargs form is emitted so llama.cpp-served reasoning
     // models (DeepSeek-R1 style) honor the switch too.
     let model_lower = model.to_ascii_lowercase();
+    let provider_lower = config
+        .provider
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base_lower = config.api_base.to_ascii_lowercase();
     // Reasoning models (OpenAI o-series and GPT-5) accept
     // `max_completion_tokens` instead of the deprecated `max_tokens`.
     let model_leaf = model_lower.rsplit('/').next().unwrap_or(&model_lower);
@@ -3524,18 +3655,35 @@ fn build_chat_request_body(
             } else {
                 generation.reasoning
             };
-        body["extra_body"] = serde_json::json!({"enable_thinking": enable_thinking});
-        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enable_thinking});
+        // Upstream LiteLLM's DashScope/Qwen providers send the native
+        // `enable_thinking` root field; every other endpoint receives the
+        // `chat_template_kwargs.enable_thinking` form (which the OpenAI SDK's
+        // extra_body would flatten to the request root). A literal `extra_body`
+        // key is a client-side transport detail and must never reach the wire.
+        let dashscope = provider_lower.contains("dashscope")
+            || provider_lower.contains("tongyi")
+            || provider_lower.contains("qianwen")
+            || base_lower.contains("dashscope");
+        if dashscope {
+            body["enable_thinking"] = serde_json::json!(enable_thinking);
+        } else {
+            body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enable_thinking});
+        }
     } else if generation.reasoning {
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
     }
     apply_deepseek_options(&mut body, config, generation);
-    let provider_lower = config
-        .provider
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let base_lower = config.api_base.to_ascii_lowercase();
+    // Upstream OpenRouter reads its optional routing order from the JSON key
+    // and forwards it as the request's `provider` field. The OpenAI SDK's
+    // extra_body flattens that field to the root, which is what raw HTTP needs.
+    if is_openrouter_chat(config.provider.as_deref(), &config.api_base)
+        && let Some(order) = openrouter_provider_order(&config.api_key)
+    {
+        body["provider"] = serde_json::json!({
+            "order": order,
+            "allow_fallbacks": false,
+        });
+    }
     // Upstream `_apply_model_family_policies`: OpenAI/Azure GPT-5 models do not
     // accept temperature/top_p; Moonshot thinking/Kimi K2.5/K2.6 requests use
     // top_p=0.95 without temperature and with penalties disabled.
@@ -3702,6 +3850,111 @@ const LENGTH_NOTIFICATION_CN: &str =
 const LENGTH_NOTIFICATION_EN: &str =
     "...\nThe answer is truncated by your chosen LLM due to its limitation on context length.";
 
+/// MiniMax models sometimes emit their bracket-delimited control tokens (for
+/// example `]<]minimax[>[`) into content instead of as structured control.
+/// Upstream `_MINIMAX_CONTROL_TOKEN_RE = r"[\[\]<>]+\s*minimax\s*[\[\]<>]+"`
+/// only matches the vendor name wrapped in bracket noise on both sides, so
+/// ordinary prose mentioning MiniMax is left untouched.
+fn strip_minimax_control_tokens(input: &str) -> String {
+    if input.len() < 7 || !input.to_ascii_lowercase().contains("minimax") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let lower = bytes
+        .iter()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let is_bracket = |byte: u8| matches!(byte, b'[' | b']' | b'<' | b'>');
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while search + 7 <= lower.len() {
+        let Some(offset) = lower[search..]
+            .windows(7)
+            .position(|window| window == b"minimax".as_slice())
+        else {
+            break;
+        };
+        let start = search + offset;
+        let end = start + 7;
+        let mut left = start;
+        while left > 0 && bytes[left - 1].is_ascii_whitespace() {
+            left -= 1;
+        }
+        let after_leading_whitespace = left;
+        while left > 0 && is_bracket(bytes[left - 1]) {
+            left -= 1;
+        }
+        let has_left_brackets = left < after_leading_whitespace;
+        let mut right = end;
+        while right < bytes.len() && bytes[right].is_ascii_whitespace() {
+            right += 1;
+        }
+        let before_trailing_whitespace = right;
+        while right < bytes.len() && is_bracket(bytes[right]) {
+            right += 1;
+        }
+        let has_right_brackets = right > before_trailing_whitespace;
+        if has_left_brackets && has_right_brackets {
+            if left >= cursor {
+                output.push_str(&input[cursor..left]);
+            }
+            cursor = right;
+            search = right;
+        } else {
+            search = end;
+        }
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
+/// Upstream `_StreamSanitizer`: holds back the trailing run of bracket/letter
+/// characters so a MiniMax control token split across SSE deltas is still
+/// matched as one token. `keep` caps the hold so a very long separator-less
+/// word cannot stall the stream forever.
+struct MinimaxStreamSanitizer {
+    buffer: String,
+}
+
+impl MinimaxStreamSanitizer {
+    const KEEP: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            buffer: String::new(),
+        }
+    }
+
+    fn feed(&mut self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        self.buffer.push_str(text);
+        let bytes = self.buffer.as_bytes();
+        let mut hold_start = bytes.len();
+        while hold_start > 0 {
+            let byte = bytes[hold_start - 1];
+            if matches!(byte, b'[' | b']' | b'<' | b'>') || byte.is_ascii_alphabetic() {
+                hold_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.len() - hold_start > Self::KEEP {
+            hold_start = bytes.len() - Self::KEEP;
+        }
+        let emit_source = self.buffer[..hold_start].to_string();
+        self.buffer = self.buffer[hold_start..].to_string();
+        strip_minimax_control_tokens(&emit_source)
+    }
+
+    fn flush(&mut self) -> String {
+        let remainder = std::mem::take(&mut self.buffer);
+        strip_minimax_control_tokens(&remainder)
+    }
+}
+
 /// Approximate upstream `rag.nlp.is_chinese`: more than 20% CJK ideographs.
 fn is_chinese_ratio(text: &str) -> bool {
     let mut chinese = 0usize;
@@ -3786,6 +4039,25 @@ fn parse_openai_chat_completion(json: &serde_json::Value) -> Result<ChatCompleti
     append_length_notice_if_needed(&mut content, json);
     let usage = parse_token_usage(json);
     Ok(ChatCompletion { content, usage })
+}
+
+/// OpenAI-compatible tool history mirrors upstream
+/// `LiteLLMBase._append_history_batch`: strip `</think>` from tool results and
+/// re-close a dangling `<think>` so a tool result cannot break the reasoning
+/// envelope sent back to the model.
+fn openai_tool_history_message(message: &ToolChatMessage) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(message)?;
+    if message.role.trim().eq_ignore_ascii_case("tool")
+        && let Some(content) = message.content.as_deref()
+        && (content.contains("<think>") || content.contains("</think>"))
+    {
+        let mut sanitized = content.replace("</think>", "");
+        if content.contains("<think>") {
+            sanitized.push_str("</think>");
+        }
+        value["content"] = serde_json::Value::String(sanitized);
+    }
+    Ok(value)
 }
 
 fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {

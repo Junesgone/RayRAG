@@ -613,7 +613,7 @@ impl Pipeline {
         }
 
         if is_opendataloader_layout(&self.config.layout_recognize) && mime == "application/pdf" {
-            let guidance = "Check the OpenDataLoader provider's opendataloader_apiserver and opendataloader_api_key or OPENDATALOADER_APISERVER and OPENDATALOADER_API_KEY (if authentication is required). Verify access to /health and /file_parse and that the selected parsing models are loaded, then reparse. 请检查 OpenDataLoader 客户端地址、密钥、服务连接和模型加载状态，修复后重新解析。";
+            let guidance = "Check the OpenDataLoader provider's opendataloader_apiserver and opendataloader_api_key or OPENDATALOADER_APISERVER and OPENDATALOADER_API_KEY (if authentication is required). Verify access to /health and /v1/convert/file (or /file_parse on legacy services) and that the selected parsing models are loaded, then reparse. 请检查 OpenDataLoader 客户端地址、密钥、服务连接和模型加载状态，修复后重新解析。";
             let client = self.opendataloader.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "OpenDataLoader layout requested but no client is configured. {guidance}"

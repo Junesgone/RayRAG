@@ -1322,3 +1322,6 @@ select:disabled option{color:#8a8f98}
 .chunk-search{min-width:180px;height:32px;padding:6px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--t);font:inherit;font-size:13px}
 .chunk-search:focus{outline:none;border-color:var(--p);box-shadow:0 0 0 3px color-mix(in srgb,var(--p) 18%,transparent)}
 .chunk-card-meta{color:var(--tm);font-size:11px;margin-left:10px}
+.ds-layout>*{min-width:0;max-width:100%}
+@media(max-width:767px){.ds-layout{grid-template-columns:minmax(0,1fr)}.agent-log-toolbar>*{min-width:0;max-width:100%}.agent-log-range{flex-wrap:wrap;max-width:100%}.agent-log-range input{min-width:0;max-width:100%}}
+@media(max-width:1023px){.chunk-panels{flex-direction:column}.chunk-panel{width:100%;min-width:0;border-left:0}.chunk-toolbar{padding:0 16px;flex-wrap:wrap;gap:8px}.chunk-toolbar-actions{flex-wrap:wrap;min-width:0;max-width:100%}.chunk-panel-body{padding:0 16px}}

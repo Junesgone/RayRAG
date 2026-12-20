@@ -2,6 +2,48 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.130] - 2026-12-20
+
+Multi-agent compatibility batch: parser, LLM, embedding/rerank and UI parity.
+
+### Parser providers
+
+- **OpenDataLoader**: supports the Python `/v1/convert/file` endpoint, nested
+  Docling-style responses and stringified cell values; **SoMark** layout
+  display-name suffixes split into model/layout names.
+
+### LLM providers
+
+- **Qwen3 transport**: DashScope roots receive `enable_thinking` in the native
+  place; other endpoints use `chat_template_kwargs` without literal
+  `extra_body` payloads.
+- **MiniMax**: JSON credentials supply `api_key` + `GroupId`, MiniMax control
+  tokens are stripped from content (including split SSE deltas).
+- **OpenRouter**: JSON credentials route `provider_order`, and tool-result
+  history sanitizes stray `</think>` tags.
+
+### Embedding / rerank providers
+
+- **Embedding**: Perplexity base64-int8 and contextualized endpoints, NVIDIA
+  model remaps/input types, AIMLAPI attribution headers, OpenRouter
+  `drop_params`/provider order, and DashScope/Baidu host routing.
+- **Rerank**: versioned provider paths, empty-query short-circuit, Xinference
+  flags/auth handling, Qwen3 DashScope `return_documents` conditions and
+  broader provider capability declarations.
+
+### UI and pages
+
+- **Shared chat**: fixed the `/chats/share` streaming script syntax so shared
+  conversations load and send again.
+- **Controls**: fixed four slider `oninput` handlers, MCP export field/icon
+  paths, and admin monitoring service-detail links (reuse services dialog).
+- **Responsive layout**: fixed mobile horizontal overflow for dataset layout,
+  chunk panels, agent-log toolbar and skill rows.
+
+### Verification
+
+- **Tests**: full library suite **2,827 passed / 0 failed** (34 ignored).
+
 ## [0.130.129] - 2026-12-20
 
 Anthropic tool responses also show the max_tokens truncation notice.

@@ -6,7 +6,6 @@
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -121,7 +120,7 @@ fn non_empty_trimmed(value: impl AsRef<str>) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// Optional multipart fields accepted by OpenDataLoader's `/file_parse`.
+/// Optional multipart fields accepted by OpenDataLoader's convert endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenDataLoaderOptions {
     pub hybrid: Option<String>,
@@ -180,19 +179,46 @@ impl OpenDataLoaderClient {
             .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
     }
 
-    /// Submit PDF bytes to `/file_parse`, rebuilding the multipart body for
-    /// each of RAGFlow's three immediate attempts.
+    /// Submit PDF bytes to the Docling Fast Server endpoint (`/v1/convert/file`,
+    /// the Python parser's target), falling back to the legacy `/file_parse`
+    /// endpoint used by the Go driver when the service only exposes that route.
+    /// RAGFlow retries the request immediately up to three times.
     pub async fn parse_pdf(
         &self,
         file_name: &str,
         data: &[u8],
         options: &OpenDataLoaderOptions,
     ) -> Result<OpenDataLoaderOutput> {
+        let mut legacy_endpoint = false;
+        let mut attempt = 0usize;
         let mut last_error = None;
-        for _ in 0..3 {
-            match self.parse_pdf_once(file_name, data, options).await {
-                Ok(output) => return Ok(output),
-                Err(error) => last_error = Some(error),
+        while attempt < 3 {
+            match self.submit_once(file_name, data, options, legacy_endpoint).await {
+                Ok((status, body)) => {
+                    // Servers running the older `/file_parse` contract return
+                    // 404/405 for `/v1/convert/file`; switch routes without
+                    // consuming one of the three retry attempts.
+                    if !legacy_endpoint && matches!(status.as_u16(), 404 | 405) {
+                        legacy_endpoint = true;
+                        continue;
+                    }
+                    let result = if !status.is_success() {
+                        Err(anyhow::anyhow!("OpenDataLoader HTTP {status}: {body}"))
+                    } else {
+                        convert_response_body(&body)
+                    };
+                    match result {
+                        Ok(output) => return Ok(output),
+                        Err(error) => {
+                            last_error = Some(error);
+                            attempt += 1;
+                        }
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    attempt += 1;
+                }
             }
         }
         let error = last_error
@@ -201,17 +227,23 @@ impl OpenDataLoaderClient {
         anyhow::bail!("OpenDataLoader service call failed after 3 attempts: {error}")
     }
 
-    async fn parse_pdf_once(
+    async fn submit_once(
         &self,
         file_name: &str,
         data: &[u8],
         options: &OpenDataLoaderOptions,
-    ) -> Result<OpenDataLoaderOutput> {
+        legacy_endpoint: bool,
+    ) -> Result<(reqwest::StatusCode, String)> {
         let part = reqwest::multipart::Part::bytes(data.to_vec())
             .file_name(file_name.to_owned())
             .mime_str("application/pdf")
             .map_err(|error| anyhow::anyhow!("OpenDataLoader PDF multipart: {error}"))?;
-        let mut form = reqwest::multipart::Form::new().part("file", part);
+        let field_name = if legacy_endpoint { "file" } else { "files" };
+        let mut form = reqwest::multipart::Form::new().part(field_name, part);
+        if !legacy_endpoint {
+            // Upstream Python always requests Docling JSON + Markdown output.
+            form = form.text("to_formats", "[\"json\", \"md\"]");
+        }
         if let Some(hybrid) = options.hybrid.as_deref() {
             form = form.text("hybrid", hybrid.to_owned());
         }
@@ -225,9 +257,14 @@ impl OpenDataLoaderClient {
             );
         }
 
+        let endpoint = if legacy_endpoint {
+            "/file_parse"
+        } else {
+            "/v1/convert/file"
+        };
         let mut request = self
             .client
-            .post(format!("{}/file_parse", self.config.api_url))
+            .post(format!("{}{endpoint}", self.config.api_url))
             .multipart(form);
         if let Some(api_key) = self.config.api_key() {
             request = request.bearer_auth(api_key);
@@ -241,19 +278,8 @@ impl OpenDataLoaderClient {
             .text()
             .await
             .map_err(|error| anyhow::anyhow!("OpenDataLoader response read: {error}"))?;
-        if !status.is_success() {
-            anyhow::bail!("OpenDataLoader HTTP {status}: {body}");
-        }
-        let payload: OpenDataLoaderResponse = serde_json::from_str(&body)
-            .map_err(|error| anyhow::anyhow!("OpenDataLoader response decode: {error}"))?;
-        response_to_output(payload.json_doc, payload.md_text.as_deref())
+        Ok((status, body))
     }
-}
-
-#[derive(Deserialize)]
-struct OpenDataLoaderResponse {
-    json_doc: Option<Value>,
-    md_text: Option<String>,
 }
 
 #[derive(Default)]
@@ -272,6 +298,54 @@ fn response_to_output(
     if let Some(root) = json_doc.as_ref() {
         walk_elements(root, &mut converted);
     }
+    finish_output(converted, md_text)
+}
+
+fn convert_response_body(body: &str) -> Result<OpenDataLoaderOutput> {
+    let payload: Value = serde_json::from_str(body)
+        .map_err(|error| anyhow::anyhow!("OpenDataLoader response decode: {error}"))?;
+    let mut converted = ConvertedElements::default();
+    let mut md_text: Option<String> = None;
+    match &payload {
+        Value::String(text) => md_text = Some(text.clone()),
+        Value::Object(result) => {
+            let parsed_inner = result
+                .get("document")
+                .and_then(Value::as_object)
+                .and_then(|doc| doc.get("json_content"))
+                .and_then(|value| match value {
+                    Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+                    Value::Object(_) => Some(value.clone()),
+                    _ => None,
+                });
+            if let Some(inner) = parsed_inner.as_ref().filter(|value| is_docling_document(value)) {
+                walk_elements(&docling_elements(inner), &mut converted);
+            } else if let Some(doc) = result
+                .get("document")
+                .filter(|value| is_docling_document(value))
+            {
+                walk_elements(&docling_elements(doc), &mut converted);
+            } else if is_docling_document(&payload) {
+                walk_elements(&docling_elements(&payload), &mut converted);
+            } else {
+                if let Some(root) = result.get("json_doc").filter(|value| !value.is_null()) {
+                    walk_elements(root, &mut converted);
+                }
+                md_text = result
+                    .get("md_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        _ => {}
+    }
+    finish_output(converted, md_text.as_deref())
+}
+
+fn finish_output(
+    mut converted: ConvertedElements,
+    md_text: Option<&str>,
+) -> Result<OpenDataLoaderOutput> {
 
     let structured = !converted.blocks.is_empty();
     if converted.sections == 0
@@ -290,6 +364,88 @@ fn response_to_output(
         table_count: converted.tables,
         image_count: converted.images,
     })
+}
+
+/// A DoclingDocument carries `texts`/`tables`/`pictures` collections. The
+/// opendataloader-pdf-hybrid service returns this shape nested under
+/// `document.json_content`; legacy endpoints return a flat `json_doc`.
+fn is_docling_document(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.contains_key("texts")
+            || object.contains_key("tables")
+            || object.contains_key("pictures")
+    })
+}
+
+/// Normalize a DoclingDocument into the intermediate element list consumed by
+/// [`walk_elements`], mirroring upstream `_normalize_docling_response`.
+fn docling_elements(doc: &Value) -> Value {
+    let mut elements: Vec<Value> = Vec::new();
+    if let Some(texts) = doc.get("texts").and_then(Value::as_array) {
+        for item in texts {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(label.as_str(), "page_header" | "page_footer") {
+                continue;
+            }
+            let mut element = serde_json::Map::new();
+            element.insert("type".to_owned(), Value::String(label));
+            element.insert(
+                "text".to_owned(),
+                item.get("text").cloned().unwrap_or(Value::String(String::new())),
+            );
+            elements.push(Value::Object(element));
+        }
+    }
+    if let Some(tables) = doc.get("tables").and_then(Value::as_array) {
+        for item in tables {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let mut element = serde_json::Map::new();
+            element.insert("type".to_owned(), Value::String("table".to_owned()));
+            element.insert(
+                "table_cells".to_owned(),
+                item.get("table_cells")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new())),
+            );
+            element.insert(
+                "num_rows".to_owned(),
+                item.get("num_rows").cloned().unwrap_or(Value::from(0)),
+            );
+            element.insert(
+                "num_cols".to_owned(),
+                item.get("num_cols").cloned().unwrap_or(Value::from(0)),
+            );
+            elements.push(Value::Object(element));
+        }
+    }
+    if let Some(pictures) = doc.get("pictures").and_then(Value::as_array) {
+        for item in pictures {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let caption = item
+                .get("data")
+                .and_then(Value::as_object)
+                .and_then(|data| data.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let mut element = serde_json::Map::new();
+            element.insert("type".to_owned(), Value::String("picture".to_owned()));
+            element.insert("content".to_owned(), Value::String(caption));
+            elements.push(Value::Object(element));
+        }
+    }
+    Value::Array(elements)
 }
 
 fn walk_elements(node: &Value, converted: &mut ConvertedElements) {
@@ -325,7 +481,7 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let text = element_text(element);
+    let text = element_text(element).trim().to_owned();
     match element_type.as_str() {
         "table" => {
             let table = element
@@ -367,21 +523,15 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
 }
 
 fn element_text(element: &Value) -> String {
-    for key in ["content", "text"] {
-        if let Some(text) = element
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            return text.to_owned();
-        }
+    // Upstream `_element_text`: content wins even when empty, then text, then
+    // row-wise `cells`; callers strip the returned value.
+    if let Some(content) = element.get("content").and_then(Value::as_str) {
+        return content.to_owned();
     }
-    let cells = cells_text(element.get("cells"));
-    if !cells.is_empty() {
-        return cells;
+    if let Some(text) = element.get("text").and_then(Value::as_str) {
+        return text.to_owned();
     }
-    cells_text(element.get("table_cells"))
+    cells_text(element.get("cells"))
 }
 
 /// Docling/OpenDataLoader `table_cells` → HTML table (mirrors upstream
@@ -416,10 +566,18 @@ fn table_cells_html(element: &Value) -> Option<String> {
         let Some(cell) = cell.as_object() else {
             continue;
         };
-        let row = json_index(cell.get("start_row_offset_idx")).unwrap_or(0);
-        let col = json_index(cell.get("start_col_offset_idx")).unwrap_or(0);
-        let row_span = json_index(cell.get("row_span")).unwrap_or(1).max(1) as usize;
-        let col_span = json_index(cell.get("col_span")).unwrap_or(1).max(1) as usize;
+        let Some(row) = cell_offset(cell.get("start_row_offset_idx")) else {
+            continue;
+        };
+        let Some(col) = cell_offset(cell.get("start_col_offset_idx")) else {
+            continue;
+        };
+        let Some(row_span) = cell_span(cell.get("row_span")) else {
+            continue;
+        };
+        let Some(col_span) = cell_span(cell.get("col_span")) else {
+            continue;
+        };
         if row < 0 || col < 0 {
             continue;
         }
@@ -427,25 +585,24 @@ fn table_cells_html(element: &Value) -> Option<String> {
         if row >= num_rows || col >= num_cols {
             continue;
         }
-        let text = cell.get("text").and_then(Value::as_str).unwrap_or_default();
+        let text = python_cell_string(cell.get("text")).unwrap_or_default();
         grid[row][col] = Cell {
-            text: escape_html(text),
+            text: escape_html(&text),
             row_span,
             col_span,
             skip: false,
         };
-        for dr in 0..row_span {
-            for dc in 0..col_span {
-                if dr == 0 && dc == 0 {
+        let row_end = row.saturating_add(row_span).min(num_rows);
+        let col_end = col.saturating_add(col_span).min(num_cols);
+        for rr in row..row_end {
+            for cc in col..col_end {
+                if rr == row && cc == col {
                     continue;
                 }
-                let (rr, cc) = (row + dr, col + dc);
-                if rr < num_rows && cc < num_cols {
-                    grid[rr][cc] = Cell {
-                        skip: true,
-                        ..Cell::default()
-                    };
-                }
+                grid[rr][cc] = Cell {
+                    skip: true,
+                    ..Cell::default()
+                };
             }
         }
     }
@@ -475,9 +632,45 @@ fn table_cells_html(element: &Value) -> Option<String> {
 
 fn json_index(value: Option<&Value>) -> Option<i64> {
     match value? {
-        Value::Number(number) => number.as_i64(),
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().filter(|value| value.is_finite()).map(|value| value as i64)),
         Value::String(text) => text.trim().parse::<i64>().ok(),
         _ => None,
+    }
+}
+
+/// Upstream `int(c.get(offset) or 0)`: missing/null become 0, non-numeric
+/// values skip the cell (`continue`).
+fn cell_offset(value: Option<&Value>) -> Option<i64> {
+    match value {
+        None | Some(Value::Null) => Some(0),
+        other => json_index(other),
+    }
+}
+
+/// Upstream `max(1, int(c.get(span) or 1))`; missing/null/zero become 1.
+fn cell_span(value: Option<&Value>) -> Option<usize> {
+    let raw = match value {
+        None | Some(Value::Null) => 1,
+        Some(Value::Number(number)) if number.as_f64() == Some(0.0) => 1,
+        other => json_index(other)?,
+    };
+    Some(raw.max(1) as usize)
+}
+
+/// Python `str(value or "")` for cell payloads: None/false/0/empty map to
+/// `None` so callers can fall back to the next field; numbers/true stringify.
+fn python_cell_string(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Null => None,
+        Value::Bool(false) => None,
+        Value::Bool(true) => Some("True".to_owned()),
+        Value::Number(number) if number.as_f64() == Some(0.0) => None,
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) if text.is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -502,17 +695,19 @@ fn cells_text(cells: Option<&Value>) -> String {
     };
     let mut rows: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     for cell in cells {
-        let row = cell
+        let Some(cell) = cell.as_object() else {
+            continue;
+        };
+        // Upstream treats row 0 as a real index (no `or`-chain fallback) and
+        // only consults `row_index` when `row` is absent/null.
+        let raw_row = cell
             .get("row")
-            .and_then(Value::as_i64)
-            .filter(|row| *row != 0)
-            .or_else(|| cell.get("row_index").and_then(Value::as_i64))
-            .unwrap_or(0);
-        let content = ["content", "text"]
-            .into_iter()
-            .find_map(|key| cell.get(key).and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_owned();
+            .filter(|value| !value.is_null())
+            .or_else(|| cell.get("row_index").filter(|value| !value.is_null()));
+        let row = raw_row.and_then(|value| json_index(Some(value))).unwrap_or(0);
+        let content = python_cell_string(cell.get("content"))
+            .or_else(|| python_cell_string(cell.get("text")))
+            .unwrap_or_default();
         rows.entry(row).or_default().push(content);
     }
     rows.into_values()

@@ -326,6 +326,23 @@ enum RerankProtocol {
     /// `{query, texts, raw_scores: false, truncate: false}` in batches of 8 and
     /// a bare `[{index, score}]` response array.
     HuggingFace,
+    /// Xinference rerank (upstream `XInferenceRerank`): `return_documents` /
+    /// `return_len` flags instead of `top_n`, and no Authorization header when
+    /// the key is empty or the placeholder `x`.
+    Xinference,
+}
+
+/// Upstream `ensure_v1` version probe: a URL already carrying a `v<digit>`
+/// path segment keeps its path and gets `/rerank` appended instead of a second
+/// version prefix (e.g. Zhipu `/api/paas/v4`, Novita `/v3/openai`).
+fn base_has_version_segment(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.path().split('/').any(|segment| {
+            let mut chars = segment.chars();
+            matches!(chars.next(), Some('v'))
+                && chars.next().is_some_and(|c| c.is_ascii_digit())
+        })
+    })
 }
 
 /// Sends POST to the provider endpoint, asking it to score **every** document
@@ -437,6 +454,13 @@ impl RemoteReranker {
         {
             return RerankProtocol::HuggingFace;
         }
+        if self
+            .provider
+            .as_deref()
+            .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("Xinference"))
+        {
+            return RerankProtocol::Xinference;
+        }
         let model = self
             .model
             .as_deref()
@@ -508,7 +532,7 @@ impl RemoteReranker {
             // Upstream HuggingfaceRerank appends "/rerank" directly to the base.
             return format!("{}/rerank", self.base_url);
         }
-        if self.base_url.ends_with("/v1") {
+        if self.base_url.ends_with("/v1") || base_has_version_segment(&self.base_url) {
             format!("{}/rerank", self.base_url)
         } else {
             format!("{}/v1/rerank", self.base_url)
@@ -963,6 +987,12 @@ impl Reranker for RemoteReranker {
         if documents.is_empty() || top_k == 0 {
             return Ok(Vec::new());
         }
+        // Upstream `Base.similarity` short-circuits an empty query before any
+        // token-limit or backend call and returns a zero score per document.
+        if query.is_empty() {
+            let count = top_k.min(documents.len());
+            return Ok((0..count).map(|index| (index, 0.0)).collect());
+        }
         let token_mode = rerank_token_limit_mode()?;
         let limited_documents =
             apply_rerank_token_limit(query, documents, token_mode, MAX_RERANK_TOKEN)?;
@@ -1009,11 +1039,20 @@ impl Reranker for RemoteReranker {
                     .collect::<Vec<_>>(),
                 "top_n": documents.len(),
             }),
-            RerankProtocol::DashScope => serde_json::json!({
-                "model": self.model.clone().unwrap_or_default(),
-                "input": {"query": query, "documents": documents},
-                "parameters": {"top_n": documents.len(), "return_documents": false},
-            }),
+            RerankProtocol::DashScope => {
+                let model = self.model.clone().unwrap_or_default();
+                // qwen3-rerank rejects `return_documents`; upstream omits it
+                // for that model family and sends false for gte-rerank-v2.
+                let mut parameters = serde_json::json!({"top_n": documents.len()});
+                if !model.starts_with("qwen3-rerank") {
+                    parameters["return_documents"] = serde_json::Value::Bool(false);
+                }
+                serde_json::json!({
+                    "model": model,
+                    "input": {"query": query, "documents": documents},
+                    "parameters": parameters,
+                })
+            }
             RerankProtocol::Voyage => serde_json::json!({
                 "query": query,
                 "documents": documents,
@@ -1028,7 +1067,16 @@ impl Reranker for RemoteReranker {
                 "max_chunks_per_doc": 1024,
                 "overlap_tokens": 80,
             }),
-            RerankProtocol::Bedrock | RerankProtocol::Baidu | RerankProtocol::HuggingFace => {
+            RerankProtocol::Xinference => serde_json::json!({
+                "model": self.model.clone().unwrap_or_default(),
+                "query": query,
+                "return_documents": "true",
+                "return_len": "true",
+                "documents": documents,
+            }),
+            RerankProtocol::Bedrock
+            | RerankProtocol::Baidu
+            | RerankProtocol::HuggingFace => {
                 unreachable!("Bedrock/Baidu/HuggingFace are dispatched before the HTTP body")
             }
         };
@@ -1041,8 +1089,15 @@ impl Reranker for RemoteReranker {
         }
 
         let mut req = self.client.post(&url).json(&body);
+        if protocol == RerankProtocol::Xinference {
+            req = req.header("accept", "application/json");
+        }
         if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
+            let omit_placeholder = protocol == RerankProtocol::Xinference
+                && (key.trim().is_empty() || key.trim() == "x");
+            if !omit_placeholder {
+                req = req.bearer_auth(key);
+            }
         }
 
         let resp = req.send().await.map_err(|error| {
@@ -1075,13 +1130,18 @@ impl Reranker for RemoteReranker {
         }
 
         let mut ranked = match protocol {
-            RerankProtocol::OpenAi | RerankProtocol::Voyage | RerankProtocol::SiliconFlow => {
+            RerankProtocol::OpenAi
+            | RerankProtocol::Voyage
+            | RerankProtocol::SiliconFlow
+            | RerankProtocol::Xinference => {
                 parse_rerank_results(&json, documents.len())?
             }
             RerankProtocol::Nvidia => parse_nvidia_rankings(&json, documents.len())?,
             RerankProtocol::Mws => parse_mws_rerank_results(&json, documents.len())?,
             RerankProtocol::DashScope => parse_dashscope_rerank_results(&json, documents.len())?,
-            RerankProtocol::Bedrock | RerankProtocol::Baidu | RerankProtocol::HuggingFace => {
+            RerankProtocol::Bedrock
+            | RerankProtocol::Baidu
+            | RerankProtocol::HuggingFace => {
                 unreachable!("Bedrock/Baidu/HuggingFace are dispatched before the HTTP body")
             }
         };

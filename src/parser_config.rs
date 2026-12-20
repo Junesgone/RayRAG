@@ -68,6 +68,17 @@ pub fn normalize_layout_recognizer(raw: Option<&str>) -> (Option<String>, Option
             ),
             "OpenDataLoader",
         )
+    } else if lowered.ends_with("@somark") {
+        (
+            Some(
+                layout_recognizer_raw
+                    .rsplit_once('@')
+                    .unwrap()
+                    .0
+                    .to_string(),
+            ),
+            "SoMark",
+        )
     } else {
         (None, layout_recognizer_raw)
     };

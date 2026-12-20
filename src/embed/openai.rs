@@ -10,6 +10,7 @@
 
 use super::Embedder;
 use crate::Result;
+use base64::Engine as _;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -32,6 +33,10 @@ struct EmbedRequest {
     input: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drop_params: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Value>,
 }
 
 impl OpenAIEmbedder {
@@ -118,6 +123,174 @@ impl OpenAIEmbedder {
         self.embed_jina_with(texts, jina_task_for(false)).await
     }
 
+    /// Perplexity embeddings (upstream `PerplexityEmbed`): the standard and
+    /// contextualized endpoints both request `encoding_format: base64_int8`,
+    /// whose response carries signed int8 bytes in base64 instead of floats.
+    async fn embed_perplexity(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let contextualized = self.model.contains("context");
+        let url = perplexity_endpoint(&self.api_base, contextualized);
+        let batches = texts.len().div_ceil(512);
+        let mut ordered = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(512).enumerate() {
+            let request = if contextualized {
+                let input: Vec<Vec<&str>> = batch.iter().map(|text| vec![*text]).collect();
+                serde_json::json!({
+                    "model": self.model.as_str(),
+                    "input": input,
+                    "encoding_format": "base64_int8",
+                })
+            } else {
+                serde_json::json!({
+                    "model": self.model.as_str(),
+                    "input": batch,
+                    "encoding_format": "base64_int8",
+                })
+            };
+            let response = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Perplexity embedding request for batch {}/{batches} failed: {}. {GUIDANCE}",
+                        index + 1,
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Perplexity embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Perplexity embedding API response could not be read as JSON (HTTP {status}): {error}. {GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                let message = body
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("message").and_then(Value::as_str))
+                    .unwrap_or("Unknown error");
+                anyhow::bail!("Perplexity embedding API error ({status}): {message}. {GUIDANCE}");
+            }
+            let vectors = if contextualized {
+                parse_perplexity_contextualized_embeddings(&body, batch.len())
+            } else {
+                parse_perplexity_embeddings(&body, batch.len())
+            }
+            .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?;
+            ordered.extend(vectors);
+        }
+        Ok(ordered)
+    }
+
+    /// NVIDIA NIM embeddings (upstream `NvidiaEmbed`): `input_type` is
+    /// `passage` for documents and `query` for retrieval queries, inputs are
+    /// sent in batches of 16 with `encoding_format: float` and
+    /// `truncate: END`, and two legacy model names address dedicated NVIDIA
+    /// retrieval endpoints with a remapped model name.
+    async fn embed_nvidia_with(
+        &self,
+        texts: &[&str],
+        input_type: &'static str,
+    ) -> Result<Vec<Vec<f32>>> {
+        let (url, model) = self.nvidia_embed_target();
+        let batches = texts.len().div_ceil(16);
+        let mut ordered = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(16).enumerate() {
+            let request = serde_json::json!({
+                "input": batch,
+                "input_type": input_type,
+                "model": model.as_str(),
+                "encoding_format": "float",
+                "truncate": "END",
+            });
+            let response = self
+                .client
+                .post(&url)
+                .header("accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("authorization", format!("Bearer {}", self.api_key))
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "NVIDIA embedding request for batch {}/{batches} failed: {}. {GUIDANCE}",
+                        index + 1,
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "NVIDIA embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "NVIDIA embedding API response could not be read as JSON (HTTP {status}): {error}. {GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                let message = body
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("message").and_then(Value::as_str))
+                    .unwrap_or("Unknown error");
+                anyhow::bail!("NVIDIA embedding API error ({status}): {message}. {GUIDANCE}");
+            }
+            let vectors = parse_embeddings(&body, batch.len())
+                .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?;
+            ordered.extend(vectors);
+        }
+        Ok(ordered)
+    }
+
+    /// Endpoint/model pair for NVIDIA embeddings. Official NVIDIA hosts route
+    /// the two legacy model names to their dedicated retrieval endpoints like
+    /// upstream; any other configured base (including a local test/proxy URL)
+    /// is kept and normalized to `{version}/embeddings`.
+    fn nvidia_embed_target(&self) -> (String, String) {
+        let base = self.api_base.trim().trim_end_matches('/');
+        let official = base.is_empty() || host_matches(base, "nvidia.com");
+        if official {
+            match self.model.as_str() {
+                "nvidia/embed-qa-4" => {
+                    return (
+                        "https://ai.api.nvidia.com/v1/retrieval/nvidia/embeddings".to_string(),
+                        "NV-Embed-QA".to_string(),
+                    );
+                }
+                "snowflake/arctic-embed-l" => {
+                    return (
+                        "https://ai.api.nvidia.com/v1/retrieval/snowflake/arctic-embed-l/embeddings"
+                            .to_string(),
+                        self.model.clone(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let base = if base.is_empty() {
+            "https://integrate.api.nvidia.com/v1"
+        } else {
+            base
+        };
+        (ensure_versioned_embeddings_endpoint(base), self.model.clone())
+    }
+
     async fn embed_jina_with(&self, texts: &[&str], task: &'static str) -> Result<Vec<Vec<f32>>> {
         let url = embeddings_endpoint(&self.api_base);
         let multivector = self.model.contains("v4");
@@ -177,6 +350,8 @@ impl OpenAIEmbedder {
             model: self.model.clone(),
             input: texts.iter().map(|t| t.to_string()).collect(),
             input_type: None,
+            drop_params: None,
+            provider: None,
         };
         let mut builder = self.client.post(&url);
         if !value.is_empty() {
@@ -532,6 +707,27 @@ impl OpenAIEmbedder {
             || api_base.to_ascii_lowercase().contains("api.siliconflow.cn")
     }
 
+    fn uses_dashscope_embed(&self) -> bool {
+        Self::is_qwen_provider(self.provider.as_deref())
+            || self
+                .api_base
+                .ends_with("/services/embeddings/text-embedding/text-embedding")
+            || is_dashscope_embed_base(&self.api_base)
+    }
+
+    fn uses_baidu_embed(&self) -> bool {
+        Self::is_baidu_provider(self.provider.as_deref())
+            || is_baidu_embed_base(&self.api_base)
+    }
+
+    fn uses_perplexity_embed(&self) -> bool {
+        is_perplexity_embed_base(&self.api_base, self.provider.as_deref())
+    }
+
+    fn uses_nvidia_embed(&self) -> bool {
+        is_nvidia_embed_base(&self.api_base, self.provider.as_deref())
+    }
+
     /// Resolve the DashScope native text-embedding endpoint from the configured
     /// base. Known DashScope hosts map to their native /api/v1 root (intl vs
     /// CN); an explicit native endpoint is preserved; any other base falls back
@@ -541,8 +737,7 @@ impl OpenAIEmbedder {
         if base.ends_with("/services/embeddings/text-embedding/text-embedding") {
             return base.to_string();
         }
-        let lower = base.to_ascii_lowercase();
-        if lower.contains("dashscope-intl.aliyuncs.com") {
+        if host_matches(base, "dashscope-intl.aliyuncs.com") {
             return "https://dashscope-intl.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding".to_string();
         }
         "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
@@ -1153,6 +1348,287 @@ fn parse_jina_embeddings(
     Ok(ordered)
 }
 
+/// Lowercased host for a configured API base (scheme optional), when it parses.
+fn api_base_host(api_base: &str) -> Option<String> {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    reqwest::Url::parse(&candidate)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+}
+
+fn host_matches(api_base: &str, domain: &str) -> bool {
+    api_base_host(api_base).is_some_and(|host| {
+        host == domain.to_ascii_lowercase()
+            || host.ends_with(&format!(".{}", domain.to_ascii_lowercase()))
+    })
+}
+
+fn is_dashscope_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "dashscope.aliyuncs.com")
+        || host_matches(api_base, "dashscope-intl.aliyuncs.com")
+}
+
+fn is_baidu_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "qianfan.baidubce.com")
+        || host_matches(api_base, "aip.baidubce.com")
+        || api_base.to_ascii_lowercase().contains("wenxinworkshop")
+}
+
+fn is_perplexity_embed_base(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("Perplexity"))
+        || host_matches(api_base, "perplexity.ai")
+}
+
+fn is_nvidia_embed_base(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("NVIDIA"))
+        || host_matches(api_base, "nvidia.com")
+}
+
+fn is_aimlapi_embed_base(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("aimlapi.com"))
+        || host_matches(api_base, "aimlapi.com")
+}
+
+fn is_openrouter_embed_base(api_base: &str, provider: Option<&str>) -> bool {
+    provider.is_some_and(|name| name.to_ascii_lowercase().contains("openrouter"))
+        || api_base.to_ascii_lowercase().contains("openrouter")
+}
+
+/// OpenRouter stores `{api_key, provider_order}` as a JSON credential object
+/// (upstream `OpenRouterEmbed`): the bearer token comes from `api_key` and a
+/// non-empty `provider_order` becomes `provider: {order, allow_fallbacks:
+/// false}` alongside `drop_params: true`.
+fn openrouter_embed_credentials(
+    api_base: &str,
+    provider: Option<&str>,
+    api_key: &str,
+) -> (String, Option<Vec<String>>) {
+    if !is_openrouter_embed_base(api_base, provider) {
+        return (api_key.to_string(), None);
+    }
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(api_key.trim()) else {
+        return (api_key.to_string(), None);
+    };
+    let token = object
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| api_key.to_string());
+    let order = match object.get("provider_order") {
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let order = (!order.is_empty()).then_some(order);
+    (token, order)
+}
+
+/// Perplexity endpoint path: upstream always targets `{base}/v1/embeddings`
+/// (or `/v1/contextualizedembeddings`), while tolerating a base that already
+/// carries `/v1` or the full endpoint path.
+fn perplexity_endpoint(api_base: &str, contextualized: bool) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        "https://api.perplexity.ai"
+    } else {
+        base
+    };
+    let path = if contextualized {
+        "contextualizedembeddings"
+    } else {
+        "embeddings"
+    };
+    if base.ends_with(&format!("/{path}")) {
+        return base.to_string();
+    }
+    if base.ends_with("/v1") {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/v1/{path}")
+    }
+}
+
+fn decode_base64_int8(encoded: &str) -> Result<Vec<f32>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| {
+            anyhow::anyhow!("Invalid Perplexity base64_int8 embedding: {error}. {GUIDANCE}")
+        })?;
+    Ok(bytes.into_iter().map(|byte| (byte as i8) as f32).collect())
+}
+
+fn parse_perplexity_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .context("Perplexity embedding response is missing the data array")?;
+    if items.len() != count {
+        bail!("Perplexity embedding API returned {} items for {count} texts", items.len());
+    }
+    let indexed = items.iter().any(|item| item.get("index").is_some());
+    let mut ordered = vec![Vec::new(); count];
+    let mut dimension: Option<usize> = None;
+    for (position, item) in items.iter().enumerate() {
+        let index = if indexed {
+            item.get("index")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Perplexity embedding item {position} has a missing or invalid index")
+                })?
+        } else {
+            position
+        };
+        if index >= count {
+            bail!("Perplexity embedding index {index} is out of range");
+        }
+        if !ordered[index].is_empty() {
+            bail!("Perplexity embedding response has duplicate index {index}");
+        }
+        let encoded = item
+            .get("embedding")
+            .and_then(Value::as_str)
+            .with_context(|| format!("Perplexity embedding item {position} has no base64 string"))?;
+        let vector = decode_base64_int8(encoded)?;
+        if vector.is_empty() {
+            bail!("Perplexity embedding item {position} has an empty vector");
+        }
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!("Perplexity embedding API returned inconsistent vector dimensions at item {position}");
+        }
+        ordered[index] = vector;
+    }
+    if ordered.iter().any(Vec::is_empty) {
+        bail!("Perplexity embedding response is missing one or more entries");
+    }
+    Ok(ordered)
+}
+
+fn parse_perplexity_contextualized_embeddings(
+    body: &Value,
+    count: usize,
+) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let documents = body
+        .get("data")
+        .and_then(Value::as_array)
+        .context("Perplexity contextualized embedding response is missing the data array")?;
+    if documents.len() != count {
+        bail!(
+            "Perplexity contextualized embedding API returned {} documents for {count} texts",
+            documents.len()
+        );
+    }
+    let indexed = documents.iter().any(|doc| doc.get("index").is_some());
+    let mut ordered: Vec<Option<&Value>> = vec![None; count];
+    for (position, doc) in documents.iter().enumerate() {
+        let index = if indexed {
+            doc.get("index")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Perplexity contextualized embedding item {position} has a missing or invalid index"
+                    )
+                })?
+        } else {
+            position
+        };
+        if index >= count {
+            bail!("Perplexity contextualized embedding index {index} is out of range");
+        }
+        if ordered[index].is_some() {
+            bail!("Perplexity contextualized embedding response has duplicate index {index}");
+        }
+        ordered[index] = Some(doc);
+    }
+    let mut vectors = Vec::with_capacity(count);
+    let mut dimension: Option<usize> = None;
+    for (position, doc) in ordered.into_iter().enumerate() {
+        let doc = doc.with_context(|| {
+            format!("Perplexity contextualized embedding response is missing document {position}")
+        })?;
+        let chunks = doc
+            .get("data")
+            .and_then(Value::as_array)
+            .with_context(|| {
+                format!("Perplexity contextualized embedding document {position} is missing data")
+            })?;
+        if chunks.len() != 1 {
+            bail!(
+                "Perplexity contextualized embedding document {position} returned {} chunk embeddings for 1 chunk",
+                chunks.len()
+            );
+        }
+        let encoded = chunks[0]
+            .get("embedding")
+            .and_then(Value::as_str)
+            .with_context(|| {
+                format!("Perplexity contextualized embedding document {position} has no base64 string")
+            })?;
+        let vector = decode_base64_int8(encoded)?;
+        if vector.is_empty() {
+            bail!("Perplexity contextualized embedding document {position} has an empty vector");
+        }
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!(
+                "Perplexity contextualized embedding API returned inconsistent vector dimensions at document {position}"
+            );
+        }
+        vectors.push(vector);
+    }
+    Ok(vectors)
+}
+
+/// Normalize an NVIDIA API base like upstream `append_api_path(ensure_v1(base),
+/// "embeddings")`: add `/v1` only when no path segment starts with `v<digit>`,
+/// then append `/embeddings` exactly once.
+fn ensure_versioned_embeddings_endpoint(api_base: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    let Ok(mut url) = reqwest::Url::parse(base) else {
+        return if base.ends_with("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        };
+    };
+    let mut path = url.path().trim_end_matches('/').to_string();
+    let has_version = path.split('/').any(|segment| {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some('v')) && chars.next().is_some_and(|c| c.is_ascii_digit())
+    });
+    if !has_version {
+        path.push_str("/v1");
+    }
+    if !path.ends_with("/embeddings") {
+        path.push_str("/embeddings");
+    }
+    url.set_path(&path);
+    url.to_string().trim_end_matches('/').to_string()
+}
+
 /// Voyage AI hosts expect `input_type` on `/v1/embeddings`.
 fn is_voyage_embed_base(api_base: &str) -> bool {
     api_base.to_ascii_lowercase().contains("voyageai.com")
@@ -1372,24 +1848,26 @@ impl Embedder for OpenAIEmbedder {
                 return self.embed_tei_at(&url, texts).await;
             }
         }
-        if Self::is_qwen_provider(self.provider.as_deref())
-            || self
-                .api_base
-                .ends_with("/services/embeddings/text-embedding/text-embedding")
-        {
+        if self.uses_dashscope_embed() {
             return self.embed_dashscope(texts, "document").await;
         }
         if Self::is_siliconflow_provider(self.provider.as_deref(), &self.api_base) {
             return self.embed_siliconflow(texts).await;
         }
-        if Self::is_baidu_provider(self.provider.as_deref()) {
+        if self.uses_baidu_embed() {
             return self.embed_baidu(texts).await;
+        }
+        if self.uses_perplexity_embed() {
+            return self.embed_perplexity(texts).await;
         }
         if is_replicate_embed_base(&self.api_base, self.provider.as_deref()) {
             return self.embed_replicate(texts).await;
         }
         if is_cohere_embed_base(&self.api_base) {
             return self.embed_cohere(texts).await;
+        }
+        if self.uses_nvidia_embed() {
+            return self.embed_nvidia_with(texts, "passage").await;
         }
         if self.api_base.ends_with("/embed") {
             return self.embed_tei(texts).await;
@@ -1418,11 +1896,7 @@ impl Embedder for OpenAIEmbedder {
             let mut vectors = self.embed_bedrock_with(&[text], key, input_type).await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
-        if Self::is_qwen_provider(self.provider.as_deref())
-            || self
-                .api_base
-                .ends_with("/services/embeddings/text-embedding/text-embedding")
-        {
+        if self.uses_dashscope_embed() {
             let mut vectors = self.embed_dashscope(&[text], "query").await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
@@ -1430,8 +1904,12 @@ impl Embedder for OpenAIEmbedder {
             let mut vectors = self.embed_siliconflow(&[text]).await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
-        if Self::is_baidu_provider(self.provider.as_deref()) {
+        if self.uses_baidu_embed() {
             let mut vectors = self.embed_baidu(&[text]).await?;
+            return Ok(vectors.drain(..).next().unwrap_or_default());
+        }
+        if self.uses_nvidia_embed() {
+            let mut vectors = self.embed_nvidia_with(&[text], "query").await?;
             return Ok(vectors.drain(..).next().unwrap_or_default());
         }
         if is_cohere_embed_base(&self.api_base) {
@@ -1465,17 +1943,33 @@ impl OpenAIEmbedder {
         if crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.api_key))?;
         }
+        let openrouter = is_openrouter_embed_base(&self.api_base, self.provider.as_deref());
+        let (bearer, provider_order) = openrouter_embed_credentials(
+            &self.api_base,
+            self.provider.as_deref(),
+            &self.api_key,
+        );
         let req = EmbedRequest {
             model: self.model.clone(),
             input: texts.iter().map(|t| t.to_string()).collect(),
             input_type,
+            drop_params: openrouter.then_some(true),
+            provider: provider_order.map(|order| {
+                serde_json::json!({"order": order, "allow_fallbacks": false})
+            }),
         };
 
-        let resp = self
+        let mut request = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&req)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .json(&req);
+        if is_aimlapi_embed_base(&self.api_base, self.provider.as_deref()) {
+            for (name, value) in crate::aimlapi::attribution_headers() {
+                request = request.header(name, value);
+            }
+        }
+        let resp = request
             .send()
             .await
             .map_err(|error| {
