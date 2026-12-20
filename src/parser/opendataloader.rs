@@ -192,6 +192,10 @@ impl OpenDataLoaderClient {
         let mut legacy_endpoint = false;
         let mut attempt = 0usize;
         let mut last_error = None;
+        // 72-DPI rendered page boxes: upstream converts Docling TOPLEFT
+        // coordinates and legacy bottom-left boxes into image-space tags using
+        // the locally rendered page heights.
+        let page_sizes = super::pdf_text::pdf_page_sizes(data);
         while attempt < 3 {
             match self.submit_once(file_name, data, options, legacy_endpoint).await {
                 Ok((status, body)) => {
@@ -205,7 +209,7 @@ impl OpenDataLoaderClient {
                     let result = if !status.is_success() {
                         Err(anyhow::anyhow!("OpenDataLoader HTTP {status}: {body}"))
                     } else {
-                        convert_response_body(&body)
+                        convert_response_body_with_sizes(&body, &page_sizes)
                     };
                     match result {
                         Ok(output) => return Ok(output),
@@ -294,14 +298,29 @@ fn response_to_output(
     json_doc: Option<Value>,
     md_text: Option<&str>,
 ) -> Result<OpenDataLoaderOutput> {
+    response_to_output_with_sizes(json_doc, md_text, &[])
+}
+
+fn response_to_output_with_sizes(
+    json_doc: Option<Value>,
+    md_text: Option<&str>,
+    page_sizes: &[Option<(f64, f64)>],
+) -> Result<OpenDataLoaderOutput> {
     let mut converted = ConvertedElements::default();
     if let Some(root) = json_doc.as_ref() {
-        walk_elements(root, &mut converted);
+        walk_elements(root, &mut converted, page_sizes);
     }
     finish_output(converted, md_text)
 }
 
 fn convert_response_body(body: &str) -> Result<OpenDataLoaderOutput> {
+    convert_response_body_with_sizes(body, &[])
+}
+
+fn convert_response_body_with_sizes(
+    body: &str,
+    page_sizes: &[Option<(f64, f64)>],
+) -> Result<OpenDataLoaderOutput> {
     let payload: Value = serde_json::from_str(body)
         .map_err(|error| anyhow::anyhow!("OpenDataLoader response decode: {error}"))?;
     let mut converted = ConvertedElements::default();
@@ -317,19 +336,19 @@ fn convert_response_body(body: &str) -> Result<OpenDataLoaderOutput> {
                     Value::String(text) => serde_json::from_str::<Value>(text).ok(),
                     Value::Object(_) => Some(value.clone()),
                     _ => None,
-                });
+            });
             if let Some(inner) = parsed_inner.as_ref().filter(|value| is_docling_document(value)) {
-                walk_elements(&docling_elements(inner), &mut converted);
+                walk_elements(&docling_elements(inner, page_sizes), &mut converted, page_sizes);
             } else if let Some(doc) = result
                 .get("document")
                 .filter(|value| is_docling_document(value))
             {
-                walk_elements(&docling_elements(doc), &mut converted);
+                walk_elements(&docling_elements(doc, page_sizes), &mut converted, page_sizes);
             } else if is_docling_document(&payload) {
-                walk_elements(&docling_elements(&payload), &mut converted);
+                walk_elements(&docling_elements(&payload, page_sizes), &mut converted, page_sizes);
             } else {
                 if let Some(root) = result.get("json_doc").filter(|value| !value.is_null()) {
-                    walk_elements(root, &mut converted);
+                    walk_elements(root, &mut converted, page_sizes);
                 }
                 md_text = result
                     .get("md_text")
@@ -379,7 +398,7 @@ fn is_docling_document(value: &Value) -> bool {
 
 /// Normalize a DoclingDocument into the intermediate element list consumed by
 /// [`walk_elements`], mirroring upstream `_normalize_docling_response`.
-fn docling_elements(doc: &Value) -> Value {
+fn docling_elements(doc: &Value, page_sizes: &[Option<(f64, f64)>]) -> Value {
     let mut elements: Vec<Value> = Vec::new();
     if let Some(texts) = doc.get("texts").and_then(Value::as_array) {
         for item in texts {
@@ -400,6 +419,7 @@ fn docling_elements(doc: &Value) -> Value {
                 "text".to_owned(),
                 item.get("text").cloned().unwrap_or(Value::String(String::new())),
             );
+            apply_docling_provenance(item, &mut element, page_sizes);
             elements.push(Value::Object(element));
         }
     }
@@ -424,6 +444,7 @@ fn docling_elements(doc: &Value) -> Value {
                 "num_cols".to_owned(),
                 item.get("num_cols").cloned().unwrap_or(Value::from(0)),
             );
+            apply_docling_provenance(item, &mut element, page_sizes);
             elements.push(Value::Object(element));
         }
     }
@@ -442,13 +463,18 @@ fn docling_elements(doc: &Value) -> Value {
             let mut element = serde_json::Map::new();
             element.insert("type".to_owned(), Value::String("picture".to_owned()));
             element.insert("content".to_owned(), Value::String(caption));
+            apply_docling_provenance(item, &mut element, page_sizes);
             elements.push(Value::Object(element));
         }
     }
     Value::Array(elements)
 }
 
-fn walk_elements(node: &Value, converted: &mut ConvertedElements) {
+fn walk_elements(
+    node: &Value,
+    converted: &mut ConvertedElements,
+    page_sizes: &[Option<(f64, f64)>],
+) {
     match node {
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str).is_some()
@@ -459,22 +485,26 @@ fn walk_elements(node: &Value, converted: &mut ConvertedElements) {
                     || object.get("html").is_some()
                     || object.get("html_content").is_some())
             {
-                convert_element(node, converted);
+                convert_element(node, converted, page_sizes);
             }
             for child in object.values() {
-                walk_elements(child, converted);
+                walk_elements(child, converted, page_sizes);
             }
         }
         Value::Array(items) => {
             for item in items {
-                walk_elements(item, converted);
+                walk_elements(item, converted, page_sizes);
             }
         }
         _ => {}
     }
 }
 
-fn convert_element(element: &Value, converted: &mut ConvertedElements) {
+fn convert_element(
+    element: &Value,
+    converted: &mut ConvertedElements,
+    page_sizes: &[Option<(f64, f64)>],
+) {
     let element_type = element
         .get("type")
         .and_then(Value::as_str)
@@ -482,6 +512,7 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
         .trim()
         .to_ascii_lowercase();
     let text = element_text(element).trim().to_owned();
+    let tag = element_line_tag(element, page_sizes);
     match element_type.as_str() {
         "table" => {
             let table = element
@@ -496,7 +527,7 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
             if !table.is_empty() {
                 converted
                     .blocks
-                    .push(format!("<!--TABLE_START-->\n{table}\n<!--TABLE_END-->"));
+                    .push(format!("<!--TABLE_START-->\n{table}{tag}\n<!--TABLE_END-->"));
                 converted.tables += 1;
             }
         }
@@ -504,21 +535,134 @@ fn convert_element(element: &Value, converted: &mut ConvertedElements) {
             let caption = if text.is_empty() { "[Image]" } else { &text };
             converted
                 .blocks
-                .push(format!("<!--IMAGE_START-->\n{caption}\n<!--IMAGE_END-->"));
+                .push(format!("<!--IMAGE_START-->\n{caption}{tag}\n<!--IMAGE_END-->"));
             converted.images += 1;
         }
         "formula" | "equation" => {
             if !text.is_empty() {
-                converted.blocks.push(text);
+                converted.blocks.push(format!("{text}{tag}"));
                 converted.sections += 1;
             }
         }
         _ => {
             if !text.is_empty() {
-                converted.blocks.push(text);
+                converted.blocks.push(format!("{text}{tag}"));
                 converted.sections += 1;
             }
         }
+    }
+}
+
+/// Upstream `_normalize_docling_response` → `_extract_docling_prov`: attach
+/// 1-based page number and bottom-left bounding box from the first provenance
+/// entry. Docling's TOPLEFT `t`/`b` are flipped through the page height when a
+/// page box is known, matching the rendered-page height upstream uses.
+fn apply_docling_provenance(
+    item: &serde_json::Map<String, Value>,
+    element: &mut serde_json::Map<String, Value>,
+    page_sizes: &[Option<(f64, f64)>],
+) {
+    let Some(prov) = item
+        .get("prov")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let Some(page_no) = prov.get("page_no").and_then(|value| json_index(Some(value))) else {
+        return;
+    };
+    if page_no <= 0 {
+        return;
+    }
+    let Some(bbox) = prov.get("bbox").and_then(Value::as_object) else {
+        return;
+    };
+    let (Some(left), Some(top), Some(right), Some(bottom)) = (
+        bbox.get("l").and_then(json_float),
+        bbox.get("t").and_then(json_float),
+        bbox.get("r").and_then(json_float),
+        bbox.get("b").and_then(json_float),
+    ) else {
+        return;
+    };
+    let page_height = page_sizes
+        .get((page_no - 1) as usize)
+        .copied()
+        .flatten()
+        .map(|(_, height)| height);
+    let (bottom_to_bottom, top_to_bottom) = match page_height {
+        Some(height) => (height - bottom, height - top),
+        None => (bottom, top),
+    };
+    element.insert("page_number".to_owned(), Value::from(page_no));
+    element.insert(
+        "bounding_box".to_owned(),
+        serde_json::json!([left, bottom_to_bottom, right, top_to_bottom]),
+    );
+}
+
+/// Upstream `_make_line_tag`: emit a position tag only when the page was
+/// rendered (here: its PDF page box is known). Legacy OpenDataLoader boxes use
+/// bottom-left PDF points; normalized Docling boxes were flipped above, so the
+/// subtraction below returns Docling's original top-left `t`/`b` values.
+fn element_line_tag(element: &Value, page_sizes: &[Option<(f64, f64)>]) -> String {
+    let Some(object) = element.as_object() else {
+        return String::new();
+    };
+    let Some(page_number) = object
+        .get("page number")
+        .or_else(|| object.get("page_number"))
+        .or_else(|| object.get("page"))
+        .and_then(|value| json_index(Some(value)))
+        .filter(|page| *page > 0)
+    else {
+        return String::new();
+    };
+    let Some((_, page_height)) = page_sizes
+        .get((page_number - 1) as usize)
+        .copied()
+        .flatten()
+    else {
+        return String::new();
+    };
+    if page_height <= 0.0 {
+        return String::new();
+    }
+    let Some(bbox) = object
+        .get("bounding box")
+        .or_else(|| object.get("bounding_box"))
+        .or_else(|| object.get("bbox"))
+        .and_then(Value::as_array)
+        .filter(|bbox| bbox.len() >= 4)
+    else {
+        return String::new();
+    };
+    let mut coords = [0.0_f64; 4];
+    for (target, value) in coords.iter_mut().zip(bbox.iter().take(4)) {
+        let Some(value) = json_float(value).filter(|value| value.is_finite()) else {
+            return String::new();
+        };
+        *target = value;
+    }
+    let [left, bottom, right, top] = coords;
+    let x0 = left.min(right);
+    let x1 = left.max(right);
+    let y0 = bottom.min(top);
+    let y1 = bottom.max(top);
+    format!(
+        "@@{page_number}\t{x0:.1}\t{x1:.1}\t{:.1}\t{:.1}##",
+        page_height - y1,
+        page_height - y0
+    )
+}
+
+fn json_float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
     }
 }
 

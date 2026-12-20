@@ -603,8 +603,8 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::Embedding,
             ProviderKind::ImageToText,
         ],
-        models: &["gemini-2.5-pro", "gemini-2.5-flash", "text-embedding-004"],
-        note: "Google Gemini（OpenAI 兼容 /v1beta/openai；聊天/embedding/视觉）",
+        models: &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-embedding-001"],
+        note: "Google Gemini（聊天/视觉走 OpenAI 兼容 /v1beta/openai；embedding 走原生 :batchEmbedContents，带 RETRIEVAL_DOCUMENT taskType 与 title）",
     },
     ProviderPreset {
         id: "xAI",
@@ -652,7 +652,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::Embedding],
         models: &["mistral-large-latest", "mistral-embed"],
-        note: "Mistral",
+        note: "Mistral（embedding 走 OpenAI 兼容 /v1/embeddings，16 条/批，瞬时失败最多重试 5 次）",
     },
     ProviderPreset {
         id: "Cohere",

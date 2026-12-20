@@ -16,19 +16,26 @@ use std::sync::Arc;
 
 
 
-/// How many chunks one embedding request may carry.
-///
-/// RAGFlow's OpenAI-compatible encoders call `_batched_encode` with a per-provider
-/// batch size (OpenAI 16, LocalAI 4, others 10+) instead of posting every chunk at
+/// Batch size for an embedder with no provider-specific value: RAGFlow's
+/// OpenAI-compatible encoders call `_batched_encode` with a per-provider batch
+/// size (OpenAI 16, LocalAI 4, others 10+) instead of posting every chunk at
 /// once. Sending a whole 300-chunk document in one request is rejected by OpenAI
 /// (batch limit) and exceeds a local llama.cpp context, which then stalls the parse.
 /// `RAYRAG_EMBED_BATCH_SIZE` overrides the default; the value is clamped to 1..=256.
 pub fn embedding_batch_size() -> usize {
+    embedding_batch_size_for(8)
+}
+
+/// Batch size for a provider whose upstream encoder uses `provider_default`
+/// texts per request (for example Mistral and Gemini use 16).
+/// `RAYRAG_EMBED_BATCH_SIZE` still overrides the provider default; the value is
+/// clamped to 1..=256.
+pub fn embedding_batch_size_for(provider_default: usize) -> usize {
     std::env::var("RAYRAG_EMBED_BATCH_SIZE")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(8)
+        .unwrap_or(provider_default.max(1))
         .min(256)
 }
 
@@ -77,6 +84,14 @@ pub trait Embedder: Send + Sync {
         Ok(vectors.drain(..).next().unwrap_or_default())
     }
 
+    /// Number of texts sent per provider request by [`Embedder::embed_texts`]
+    /// and [`Embedder::embed_chunks`]. Defaults to [`embedding_batch_size`];
+    /// providers whose upstream encoder batches a different number of inputs
+    /// override it (Mistral and Gemini use 16).
+    fn batch_size(&self) -> usize {
+        embedding_batch_size()
+    }
+
     /// Embed a list of texts in provider-sized batches, preserving order.
     ///
     /// This is the same `_batched_encode` contract as RAGFlow: callers that hold
@@ -86,7 +101,7 @@ pub trait Embedder: Send + Sync {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let batch_size = embedding_batch_size();
+        let batch_size = self.batch_size();
         let batches = texts.len().div_ceil(batch_size);
         let concurrency = embedding_concurrency().min(batches.max(1));
         let mut ordered: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(batches);
@@ -166,7 +181,7 @@ pub trait Embedder: Send + Sync {
             return Ok(());
         }
         let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
-        let batch_size = embedding_batch_size();
+        let batch_size = self.batch_size();
         let batches = texts.len().div_ceil(batch_size);
         let started = std::time::Instant::now();
         tracing::info!(
@@ -249,6 +264,10 @@ impl HybridEmbedder {
 impl Embedder for HybridEmbedder {
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         self.embed_or_fallback(texts).await
+    }
+
+    fn batch_size(&self) -> usize {
+        self.primary.batch_size()
     }
 }
 

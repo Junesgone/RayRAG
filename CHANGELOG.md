@@ -2,6 +2,44 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.132] - 2026-12-20
+
+Third multi-agent batch: LLM error/retry/Vertex, Gemini native embeddings, parser position tags and touch UI.
+
+### LLM
+
+- **Error classification and retry**: LiteLLMBase-style `**ERROR**: CODE - detail`
+  prefixes, retry only rate-limit/server errors with attempt counts, and
+  streaming retry on classified failures.
+- **Vertex native chat**: Google Cloud/Vertex Gemini `generateContent` and
+  `streamGenerateContent` with service-account JWT/OAuth token cache and
+  explicit tool/Claude-unsupported errors.
+- **Request context**: task-local `current_llm_user` injected into OpenAI,
+  Responses and raw requests when callers wrap with the request context.
+
+### Embedding / rerank
+
+- **Gemini**: native `:batchEmbedContents` with `x-goog-api-key`,
+  `RETRIEVAL_DOCUMENT`/title, 16-item batches and 2048-token truncation.
+- **Mistral**: 16-item batches and bounded retries for transient failures.
+
+### Parser
+
+- **Position tags**: MinerU and OpenDataLoader now emit `@@page...##` tags
+  from bbox/page geometry and pass them into chunk position metadata.
+- **Vision prompts**: figure prompts render the requested OCR language.
+- **MinerU**: table cleanup limited to `table_enable=false`.
+
+### UI
+
+- **Touch/narrow screens**: hover-only row/card actions stay visible on touch
+  devices, 320px dataset/log/knowledge-graph overflow fixed and home cards
+  support Enter/Space activation.
+
+### Verification
+
+- **Tests**: full library suite **2,870 passed / 0 failed** (34 ignored).
+
 ## [0.130.131] - 2026-12-20
 
 Second multi-agent batch: parser model-name parity, BaiduYiyan protocol, embedding truncation and UI dead-link fixes.

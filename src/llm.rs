@@ -12,6 +12,98 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 
+tokio::task_local! {
+    static LLM_REQUEST_CONTEXT: Option<LlmRequestContext>;
+}
+
+/// Per-request identifiers forwarded to upstream LLM providers as the
+/// OpenAI-standard `user` request field (upstream
+/// `common/llm_request_context.py`). A chat turn, agent run, or parse/ingest
+/// flow scopes the originating session/user with [`with_llm_request_context`];
+/// chat completions read the value through [`current_llm_user`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmRequestContext {
+    pub session_id: Option<String>,
+    pub user_id: Option<String>,
+}
+
+impl LlmRequestContext {
+    pub fn new(session_id: Option<&str>, user_id: Option<&str>) -> Self {
+        let session_id = session_id
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(128).collect());
+        let user_id = user_id.and_then(normalize_llm_user_id);
+        Self {
+            session_id,
+            user_id,
+        }
+    }
+
+    /// Upstream `current_llm_user`: prefer the session id, fall back to the
+    /// user id.
+    pub fn user(&self) -> Option<&str> {
+        self.session_id.as_deref().or(self.user_id.as_deref())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.session_id.is_none() && self.user_id.is_none()
+    }
+}
+
+/// Sanitize an optional end-user id (upstream `normalize_llm_user_id`):
+/// trim whitespace, reject blanks and cap at 128 characters.
+pub fn normalize_llm_user_id(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(128).collect())
+}
+
+/// Identifier to forward as the provider `user` field, or `None` when no
+/// request context is active. Prefers `session_id` over `user_id`.
+pub fn current_llm_user() -> Option<String> {
+    LLM_REQUEST_CONTEXT
+        .try_with(|context| {
+            context
+                .as_ref()
+                .and_then(|context| context.user().map(str::to_string))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Install the current request identifiers for the duration of `future`
+/// (upstream `set_llm_request_context` / `reset_llm_request_context`). The
+/// scope restores the previous context when the future completes.
+pub async fn with_llm_request_context<F>(
+    session_id: Option<&str>,
+    user_id: Option<&str>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    let context = LlmRequestContext::new(session_id, user_id);
+    let value = (!context.is_empty()).then_some(context);
+    LLM_REQUEST_CONTEXT.scope(value, future).await
+}
+
+/// Add the request-context user field unless the caller already supplied a
+/// `user` key (an explicit empty string suppresses forwarding, matching
+/// upstream's key-presence check).
+fn inject_current_llm_user(body: &mut serde_json::Value) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("user") {
+        return;
+    }
+    if let Some(user) = current_llm_user() {
+        object.insert("user".into(), serde_json::Value::String(user));
+    }
+}
+
 /// A single message in a conversation (OpenAI format).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -403,6 +495,7 @@ enum ChatProtocol {
     Anthropic,
     Responses,
     Bedrock,
+    Vertex,
     Replicate,
     BaiduYiyan,
 }
@@ -653,6 +746,378 @@ fn baidu_chat_url(root: &str, model: &str) -> String {
         baidu_chat_endpoint_suffix(model)
     )
 }
+
+const VERTEX_CHAT_GUIDANCE: &str =
+    "Check the Google Cloud project id, region, service account key permissions (Vertex AI User / aiplatform.endpoints.predict) and network access, then retry.";
+
+/// True for Google Cloud's native Vertex AI chat protocol (upstream
+/// `GoogleChat`, provider "Google Cloud"). Gemini on Google AI Studio keeps
+/// the OpenAI-compatible `/v1beta/openai` path.
+fn is_vertex_chat_endpoint(provider: Option<&str>, api_base: &str, api_key: &str) -> bool {
+    let provider_lower = provider.unwrap_or_default().trim().to_ascii_lowercase();
+    let base_lower = api_base.trim().to_ascii_lowercase();
+    if provider_lower.contains("google cloud")
+        || provider_lower.contains("googlecloud")
+        || provider_lower.contains("vertex")
+        || base_lower.contains("aiplatform.googleapis.com")
+    {
+        return true;
+    }
+    provider_key_object(api_key).is_some_and(|object| {
+        object.contains_key("google_project_id")
+            || object.contains_key("google_service_account_key")
+    })
+}
+
+/// Google Cloud provider key parsed from the JSON credential the Google Cloud
+/// modal stores (`google_project_id`, `google_region`,
+/// `google_service_account_key`).
+#[derive(Debug, Clone)]
+pub(crate) struct VertexChatKey {
+    project: String,
+    region: String,
+    service_account: Option<serde_json::Value>,
+}
+
+fn parse_vertex_chat_key(api_key: &str) -> Result<VertexChatKey> {
+    let value: serde_json::Value = serde_json::from_str(api_key.trim()).map_err(|error| {
+        anyhow::anyhow!(
+            "Google Cloud key must be a JSON object with google_project_id, google_region and google_service_account_key: {error}. {VERTEX_CHAT_GUIDANCE}"
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!("Google Cloud key must be a JSON object. {VERTEX_CHAT_GUIDANCE}")
+    })?;
+    let field = |name: &str| {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let project = field("google_project_id");
+    if project.is_empty() {
+        anyhow::bail!("Google Cloud key is missing google_project_id. {VERTEX_CHAT_GUIDANCE}");
+    }
+    let region = field("google_region");
+    if region.is_empty() {
+        anyhow::bail!("Google Cloud key is missing google_region. {VERTEX_CHAT_GUIDANCE}");
+    }
+    let raw_service_account = field("google_service_account_key");
+    let service_account = if raw_service_account.is_empty() {
+        vertex_adc_service_account()?
+    } else {
+        Some(parse_vertex_service_account(&raw_service_account)?)
+    };
+    Ok(VertexChatKey {
+        project,
+        region,
+        service_account,
+    })
+}
+
+/// Upstream falls back to Google Application Default Credentials when the
+/// service-account field is blank. Only the local
+/// `GOOGLE_APPLICATION_CREDENTIALS` service-account file is handled (no GCE
+/// metadata-server probe).
+fn vertex_adc_service_account() -> Result<Option<serde_json::Value>> {
+    let Some(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|error| {
+        anyhow::anyhow!(
+            "Google Cloud application default credentials file {path:?} could not be read: {error}. {VERTEX_CHAT_GUIDANCE}"
+        )
+    })?;
+    let service: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "Google Cloud application default credentials file {path:?} is not valid JSON: {error}. {VERTEX_CHAT_GUIDANCE}"
+        )
+    })?;
+    Ok(Some(service))
+}
+
+fn parse_vertex_service_account(raw: &str) -> Result<serde_json::Value> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && value.is_object()
+    {
+        return Ok(value);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(trimmed.trim_end_matches('='))
+        })
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud google_service_account_key must be base64-encoded service account JSON: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).map_err(|error| {
+        anyhow::anyhow!(
+            "Google Cloud google_service_account_key is not valid service account JSON: {error}. {VERTEX_CHAT_GUIDANCE}"
+        )
+    })?;
+    if !value.is_object() {
+        anyhow::bail!(
+            "Google Cloud google_service_account_key must decode to a service account JSON object. {VERTEX_CHAT_GUIDANCE}"
+        );
+    }
+    Ok(value)
+}
+
+fn vertex_model_segment(model: &str) -> String {
+    let trimmed = model.trim();
+    let trimmed = trimmed
+        .strip_prefix("publishers/google/models/")
+        .or_else(|| trimmed.strip_prefix("models/"))
+        .unwrap_or(trimmed);
+    percent_encode_path_segment(trimmed)
+}
+
+fn vertex_chat_url(api_base: &str, key: &VertexChatKey, model: &str, stream: bool) -> String {
+    let region = key.region.trim();
+    let region_lower = region.to_ascii_lowercase();
+    let base = api_base.trim().trim_end_matches('/');
+    let base_lower = base.to_ascii_lowercase();
+    let root = if base.is_empty()
+        || base_lower.contains("aiplatform.googleapis.com")
+        || base_lower.contains("minimaxi.com")
+    {
+        match region_lower.as_str() {
+            "eu" => "https://aiplatform.eu.rep.googleapis.com/v1".to_string(),
+            "us" => "https://aiplatform.us.rep.googleapis.com/v1".to_string(),
+            _ => format!("https://{region}-aiplatform.googleapis.com/v1"),
+        }
+    } else {
+        base.to_string()
+    };
+    let action = if stream {
+        ":streamGenerateContent?alt=sse"
+    } else {
+        ":generateContent"
+    };
+    format!(
+        "{root}/projects/{}/locations/{}/publishers/google/models/{}{action}",
+        percent_encode_path_segment(&key.project),
+        percent_encode_path_segment(region),
+        vertex_model_segment(model)
+    )
+}
+
+/// Build the RS256 service-account assertion and return it with the OAuth
+/// token endpoint (`token_uri`). Same flow as the BigQuery connector, with
+/// the `cloud-platform` scope upstream `GoogleChat` requests.
+fn vertex_service_account_jwt(service: &serde_json::Value) -> Result<(String, String)> {
+    use base64::Engine as _;
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::signature::{SignatureEncoding, Signer};
+    use sha2::Sha256;
+    let field = |name: &str| -> Result<&str> {
+        service
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Google Cloud service account JSON is missing {name}. {VERTEX_CHAT_GUIDANCE}"
+                )
+            })
+    };
+    let email = field("client_email")?;
+    let key_pem = field("private_key")?;
+    let token_uri = service
+        .get("token_uri")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("https://oauth2.googleapis.com/token")
+        .to_string();
+    let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(key_pem)
+        .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(key_pem))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud service account private_key could not be parsed: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+    let now = chrono::Utc::now().timestamp();
+    let header = serde_json::json!({"alg": "RS256", "typ": "JWT"});
+    let claims = serde_json::json!({
+        "iss": email,
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": token_uri,
+        "iat": now,
+        "exp": now + 3600,
+    });
+    let encode = |value: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string().as_bytes())
+    };
+    let signing_input = format!("{}.{}", encode(&header), encode(&claims));
+    let signing_key = SigningKey::<Sha256>::new(private_key);
+    let signature = signing_key.sign(signing_input.as_bytes());
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    Ok((format!("{signing_input}.{signature}"), token_uri))
+}
+
+struct CachedVertexToken {
+    token: String,
+    expires_at: std::time::Instant,
+}
+
+fn vertex_token_cache() -> &'static Mutex<HashMap<String, CachedVertexToken>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, CachedVertexToken>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn vertex_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
+    let system = messages
+        .first()
+        .filter(|message| message.role.trim().eq_ignore_ascii_case("system"))
+        .map(|message| message.content.clone())
+        .filter(|content| !content.trim().is_empty());
+    let mut contents = Vec::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        if role == "system" || role == "developer" {
+            continue;
+        }
+        if message.content.trim().is_empty() {
+            continue;
+        }
+        let role = if role == "assistant" || role == "model" {
+            "model"
+        } else {
+            "user"
+        };
+        contents.push(serde_json::json!({
+            "role": role,
+            "parts": [{"text": message.content}],
+        }));
+    }
+    (system, contents)
+}
+
+fn build_vertex_chat_body(
+    messages: &[ChatMessage],
+    generation: GenerationParams,
+) -> Result<serde_json::Value> {
+    let (system, contents) = vertex_messages(messages);
+    if contents.is_empty() {
+        anyhow::bail!(
+            "Google Cloud Vertex AI chat requires at least one non-system message. {VERTEX_CHAT_GUIDANCE}"
+        );
+    }
+    let mut body = serde_json::json!({
+        "contents": contents,
+        "generationConfig": {
+            "temperature": generation.temperature,
+            "topP": generation.top_p,
+            "maxOutputTokens": generation.max_tokens,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    });
+    if let Some(system) = system {
+        body["systemInstruction"] = serde_json::json!({"parts": [{"text": system}]});
+    }
+    Ok(body)
+}
+
+fn vertex_response_text(json: &serde_json::Value) -> Option<String> {
+    let parts = json.pointer("/candidates/0/content/parts")?.as_array()?;
+    let mut text = String::new();
+    for part in parts {
+        if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(value) = part.get("text").and_then(serde_json::Value::as_str) {
+            text.push_str(value);
+        }
+    }
+    Some(text)
+}
+
+fn vertex_token_usage(json: &serde_json::Value) -> Option<TokenUsage> {
+    let usage = json.get("usageMetadata")?;
+    TokenUsage {
+        prompt_tokens: usage
+            .get("promptTokenCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+        completion_tokens: usage
+            .get("candidatesTokenCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+        total_tokens: usage
+            .get("totalTokenCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+    }
+    .normalized()
+}
+
+fn vertex_stream_error_message(json: &serde_json::Value) -> Option<String> {
+    if let Some(error) = json.get("error").filter(|value| !value.is_null()) {
+        return Some(
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string()),
+        );
+    }
+    json.pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+        .map(|reason| format!("request blocked ({reason})"))
+}
+
+fn parse_vertex_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
+    if let Some(reason) = json
+        .pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        anyhow::bail!(
+            "Google Cloud Vertex AI blocked the request: {reason}. {VERTEX_CHAT_GUIDANCE}"
+        );
+    }
+    let content = vertex_response_text(json).unwrap_or_default();
+    let content = if content.is_empty() {
+        if let Some(finish) = json
+            .pointer("/candidates/0/finishReason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|finish| {
+                matches!(
+                    *finish,
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+                )
+            })
+        {
+            anyhow::bail!(
+                "Google Cloud Vertex AI blocked the response: {finish}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        "(empty response)".to_string()
+    } else {
+        content
+    };
+    Ok(ChatCompletion {
+        content,
+        usage: vertex_token_usage(json),
+    })
+}
+
 
 /// Resolve provider-fixed/default chat bases that upstream adapter classes
 /// ignore or transform: Hubris/Synthorai fixed endpoints, LeptonAI's
@@ -1732,6 +2197,7 @@ fn build_responses_request_body(
     if stream {
         body["stream"] = serde_json::Value::Bool(true);
     }
+    inject_current_llm_user(&mut body);
     body
 }
 
@@ -2378,6 +2844,209 @@ fn llm_should_retry_status(status: reqwest::StatusCode) -> bool {
     status.as_u16() == 429 || status.is_server_error()
 }
 
+/// Upstream `LLMErrorCode` (`rag/llm/chat_model.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlmErrorCode {
+    QuotaExceeded,
+    RateLimitExceeded,
+    Authentication,
+    InvalidRequest,
+    ServerError,
+    Timeout,
+    ConnectionError,
+    ContentFiltered,
+    ModelError,
+    MaxRetriesExceeded,
+    Generic,
+}
+
+impl LlmErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
+            Self::RateLimitExceeded => "RATE_LIMIT_EXCEEDED",
+            Self::Authentication => "AUTH_ERROR",
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::ServerError => "SERVER_ERROR",
+            Self::Timeout => "TIMEOUT",
+            Self::ConnectionError => "CONNECTION_ERROR",
+            Self::ContentFiltered => "CONTENT_FILTERED",
+            Self::ModelError => "MODEL_ERROR",
+            Self::MaxRetriesExceeded => "MAX_RETRIES_EXCEEDED",
+            Self::Generic => "GENERIC_ERROR",
+        }
+    }
+
+    fn is_retryable(self) -> bool {
+        matches!(self, Self::RateLimitExceeded | Self::ServerError)
+    }
+}
+
+const LLM_ERROR_PREFIX: &str = "**ERROR**";
+
+/// Upstream `Base._classify_error`: ordered substring checks over the error
+/// text. The first match wins; `max rounds` maps to `MODEL_ERROR` as upstream.
+fn classify_llm_error(error: &str) -> LlmErrorCode {
+    let error = error.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| error.contains(word));
+    if has(&["quota", "capacity", "credit", "billing", "balance", "欠费"]) {
+        return LlmErrorCode::QuotaExceeded;
+    }
+    if has(&[
+        "rate limit",
+        "429",
+        "tpm limit",
+        "too many requests",
+        "requests per minute",
+    ]) {
+        return LlmErrorCode::RateLimitExceeded;
+    }
+    if has(&[
+        "auth",
+        "key",
+        "apikey",
+        "401",
+        "forbidden",
+        "permission",
+    ]) {
+        return LlmErrorCode::Authentication;
+    }
+    if has(&[
+        "invalid",
+        "bad request",
+        "400",
+        "format",
+        "malformed",
+        "parameter",
+    ]) {
+        return LlmErrorCode::InvalidRequest;
+    }
+    if has(&["server", "503", "502", "504", "500", "unavailable"]) {
+        return LlmErrorCode::ServerError;
+    }
+    if has(&["timeout", "timed out"]) {
+        return LlmErrorCode::Timeout;
+    }
+    if has(&["connect", "network", "unreachable", "dns"]) {
+        return LlmErrorCode::ConnectionError;
+    }
+    if has(&[
+        "filter",
+        "content",
+        "policy",
+        "blocked",
+        "safety",
+        "inappropriate",
+    ]) {
+        return LlmErrorCode::ContentFiltered;
+    }
+    if has(&["model", "not found", "does not exist", "not available"]) {
+        return LlmErrorCode::ModelError;
+    }
+    if has(&["max rounds"]) {
+        return LlmErrorCode::ModelError;
+    }
+    LlmErrorCode::Generic
+}
+
+fn format_llm_error(code: LlmErrorCode, detail: &str) -> String {
+    format!("{LLM_ERROR_PREFIX}: {} - {detail}", code.as_str())
+}
+
+/// Format a reqwest failure with its source chain so connection/DNS/TLS
+/// failures carry the tokens upstream `_classify_error` matches on.
+fn reqwest_error_detail(error: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut causes: Vec<String> = Vec::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !causes.iter().any(|existing| existing == &text) {
+            causes.push(text);
+        }
+        source = cause.source();
+    }
+    let mut detail = error.without_url().to_string();
+    for cause in causes {
+        if !detail.contains(&cause) {
+            detail.push_str(": ");
+            detail.push_str(&cause);
+        }
+    }
+    detail
+}
+
+fn is_nvidia_chat(provider: Option<&str>, api_base: &str) -> bool {
+    provider
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("nvidia")
+        || api_base.to_ascii_lowercase().contains("nvidia")
+}
+
+/// Upstream `LiteLLMBase._exceptions_async` NVIDIA endpoint hint.
+fn llm_error_detail(provider: Option<&str>, api_base: &str, model: &str, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if is_nvidia_chat(provider, api_base)
+        && lower.contains("function")
+        && lower.contains("not found for account")
+    {
+        return format!(
+            "NVIDIA hosted endpoint '{model}' is unavailable or deprecated; refresh the provider model list and select an active Free Endpoint. Original error: {detail}"
+        );
+    }
+    detail.to_string()
+}
+
+enum LlmRetryDecision {
+    Retry { code: LlmErrorCode },
+    GiveUp(String),
+}
+
+/// Upstream `_exceptions_async`: classify the failure, retry only
+/// `RATE_LIMIT_EXCEEDED` and `SERVER_ERROR`, and on the final attempt report
+/// `MAX_RETRIES_EXCEEDED` behind the visible `**ERROR**` prefix.
+fn decide_llm_retry(
+    provider: Option<&str>,
+    api_base: &str,
+    model: &str,
+    raw_detail: &str,
+    attempt: usize,
+    settings: LlmRetrySettings,
+) -> LlmRetryDecision {
+    let detail = llm_error_detail(provider, api_base, model, raw_detail);
+    let classified = classify_llm_error(&detail);
+    if attempt == settings.max_retries {
+        let detail = if classified.is_retryable() && !detail.contains("attempts") {
+            format!("{detail} (after {} attempts)", attempt + 1)
+        } else {
+            detail
+        };
+        return LlmRetryDecision::GiveUp(format_llm_error(
+            LlmErrorCode::MaxRetriesExceeded,
+            &detail,
+        ));
+    }
+    if classified.is_retryable() {
+        return LlmRetryDecision::Retry { code: classified };
+    }
+    LlmRetryDecision::GiveUp(format_llm_error(classified, &detail))
+}
+
+async fn sleep_llm_retry(settings: LlmRetrySettings, code: LlmErrorCode, attempt: usize) {
+    use rand::Rng;
+    let delay = settings.base_delay * rand::rng().random_range(10.0..150.0);
+    tracing::warn!(
+        "Error: {}. Retrying in {delay:.2} seconds... (Attempt {}/{})",
+        code.as_str(),
+        attempt + 1,
+        settings.max_retries
+    );
+    if delay > 0.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(delay)).await;
+    }
+}
+
 impl LlmClient {
     /// Create a new LLM client.
     ///
@@ -2453,6 +3122,12 @@ impl LlmClient {
             ChatProtocol::Replicate
         } else if is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
             ChatProtocol::Bedrock
+        } else if is_vertex_chat_endpoint(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        ) {
+            ChatProtocol::Vertex
         } else if is_responses_endpoint(&self.config.api_base) {
             ChatProtocol::Responses
         } else if is_anthropic_endpoint(&self.config.api_base) {
@@ -3055,6 +3730,238 @@ impl LlmClient {
         Ok(full)
     }
 
+    async fn vertex_access_token(&self, key: &VertexChatKey) -> Result<String> {
+        let Some(service) = key.service_account.as_ref() else {
+            anyhow::bail!(
+                "Google Cloud Application Default Credentials are not available: provide google_service_account_key (base64 service account JSON) or set GOOGLE_APPLICATION_CREDENTIALS to a service account file. {VERTEX_CHAT_GUIDANCE}"
+            );
+        };
+        let email = service
+            .get("client_email")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let token_uri = service
+            .get("token_uri")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("https://oauth2.googleapis.com/token");
+        let cache_key = format!("{email}|{token_uri}");
+        if let Ok(cache) = vertex_token_cache().lock()
+            && let Some(cached) = cache.get(&cache_key)
+            && cached.expires_at > std::time::Instant::now()
+        {
+            return Ok(cached.token.clone());
+        }
+        let (assertion, token_uri) = vertex_service_account_jwt(service)?;
+        let response = self
+            .client
+            .post(&token_uri)
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                ),
+                ("assertion", assertion.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud token request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        let status = response.status();
+        let body = crate::common::cmd_timeout::read_body_limited(
+            response,
+            crate::common::cmd_timeout::connector_body_limit_bytes(),
+            "Google Cloud token",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud token response failed: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "Google Cloud token endpoint returned {status}: {}. {VERTEX_CHAT_GUIDANCE}",
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            );
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud token response is not valid JSON: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        let token = value
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Google Cloud token response is missing access_token. {VERTEX_CHAT_GUIDANCE}"
+                )
+            })?
+            .to_string();
+        let expires_in = value
+            .get("expires_in")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(3600)
+            .max(1);
+        let ttl = expires_in.saturating_sub(60).max(1);
+        if let Ok(mut cache) = vertex_token_cache().lock() {
+            cache.insert(
+                cache_key,
+                CachedVertexToken {
+                    token: token.clone(),
+                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl),
+                },
+            );
+        }
+        Ok(token)
+    }
+
+    fn ensure_vertex_gemini_model(&self) -> Result<()> {
+        if self.config.model.to_ascii_lowercase().contains("claude") {
+            anyhow::bail!(
+                "Google Cloud Vertex AI Claude models are not supported by the native chat client yet; select a Gemini model or configure the Anthropic provider directly. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn vertex_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        self.ensure_vertex_gemini_model()?;
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = build_vertex_chat_body(messages, generation)?;
+        let url = vertex_chat_url(&self.config.api_base, &key, &self.config.model, false);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Google Cloud Vertex AI",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud Vertex AI response failed (HTTP {status}): {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            let message = json
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| json.get("message").and_then(serde_json::Value::as_str))
+                .unwrap_or("Unknown error");
+            anyhow::bail!(
+                "Google Cloud Vertex AI error ({status}): {message}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        parse_vertex_chat_completion(&json)
+    }
+
+    async fn vertex_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
+        self.ensure_vertex_gemini_model()?;
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = build_vertex_chat_body(messages, generation)?;
+        let url = vertex_chat_url(&self.config.api_base, &key, &self.config.model, true);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI stream request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Google Cloud Vertex AI stream error ({status}): {text}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        let mut full = String::new();
+        let mut buffer = String::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI stream interrupted: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(newline) = buffer.find('\n') {
+                let line: String = buffer.drain(..=newline).collect();
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let value: serde_json::Value = serde_json::from_str(data).map_err(|error| {
+                    anyhow::anyhow!(
+                        "Google Cloud Vertex AI stream returned an invalid JSON frame: {error}. {VERTEX_CHAT_GUIDANCE}"
+                    )
+                })?;
+                if let Some(message) = vertex_stream_error_message(&value) {
+                    anyhow::bail!(
+                        "Google Cloud Vertex AI stream error: {message}. {VERTEX_CHAT_GUIDANCE}"
+                    );
+                }
+                if let Some(text) = vertex_response_text(&value)
+                    && !text.is_empty()
+                {
+                    full.push_str(&text);
+                    on_chunk(&text);
+                }
+            }
+        }
+        if full.is_empty() {
+            anyhow::bail!(
+                "Google Cloud Vertex AI stream returned no text. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        Ok(full)
+    }
+
     fn anthropic_request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
         let mut request = self
             .client
@@ -3407,6 +4314,9 @@ impl LlmClient {
             ChatProtocol::BaiduYiyan => {
                 return self.baidu_chat_completion(messages, generation).await;
             }
+            ChatProtocol::Vertex => {
+                return self.vertex_chat_completion(messages, generation).await;
+            }
             ChatProtocol::OpenAi => {}
         }
         // Upstream `Base._async_chat` routes QwQ models through the streaming
@@ -3509,6 +4419,11 @@ impl LlmClient {
                     .baidu_chat_stream(messages, generation, on_chunk)
                     .await;
             }
+            ChatProtocol::Vertex => {
+                return self
+                    .vertex_chat_stream(messages, generation, on_chunk)
+                    .await;
+            }
             ChatProtocol::OpenAi => {
                 return self
                     .openai_chat_stream(messages, generation, true, on_chunk)
@@ -3526,6 +4441,30 @@ impl LlmClient {
         generation: GenerationParams,
         include_reasoning: bool,
         on_chunk: &mut F,
+    ) -> Result<String> {
+        let settings = llm_retry_settings()?;
+        self.openai_chat_stream_with_retry(
+            messages,
+            generation,
+            include_reasoning,
+            on_chunk,
+            settings,
+        )
+        .await
+    }
+
+    /// OpenAI-compatible streaming request with RAGFlow's retry policy:
+    /// `RATE_LIMIT_EXCEEDED` and `SERVER_ERROR` failures retry the whole stream
+    /// (upstream `LiteLLMBase.async_chat_streamly` wraps the request and the
+    /// stream iteration in the same retry loop); every other failure gives up
+    /// immediately behind the upstream `**ERROR**: CODE - detail` prefix.
+    async fn openai_chat_stream_with_retry<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        include_reasoning: bool,
+        on_chunk: &mut F,
+        settings: LlmRetrySettings,
     ) -> Result<String> {
         let public_messages = messages
             .iter()
@@ -3545,31 +4484,70 @@ impl LlmClient {
             &self.config.model,
             &self.config.api_key,
         );
-        let mut request = self.client.post(url).json(&body);
+        let token = provider_bearer_token(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        );
+        let provider = self.config.provider.as_deref();
+        let api_base = self.config.api_base.as_str();
+        let model = self.config.model.as_str();
+        for attempt in 0..=settings.max_retries {
+            let outcome = self
+                .openai_chat_stream_once(
+                    &url,
+                    &azure_auth,
+                    &token,
+                    &body,
+                    include_reasoning,
+                    on_chunk,
+                )
+                .await;
+            let detail = match outcome {
+                Ok(full) => return Ok(full),
+                Err(detail) => detail,
+            };
+            match decide_llm_retry(provider, api_base, model, &detail, attempt, settings) {
+                LlmRetryDecision::Retry { code } => {
+                    sleep_llm_retry(settings, code, attempt).await
+                }
+                LlmRetryDecision::GiveUp(message) => {
+                    return Err(anyhow::anyhow!(message));
+                }
+            }
+        }
+        anyhow::bail!("LLM stream request failed")
+    }
+
+    async fn openai_chat_stream_once<F: FnMut(&str) + ?Sized>(
+        &self,
+        url: &str,
+        azure_auth: &Option<(&'static str, String)>,
+        token: &str,
+        body: &serde_json::Value,
+        include_reasoning: bool,
+        on_chunk: &mut F,
+    ) -> std::result::Result<String, String> {
+        let mut request = self.client.post(url).json(body);
         if let Some((header, value)) = azure_auth {
             if !value.is_empty() {
-                request = request.header(header, value);
+                request = request.header(*header, value.as_str());
             }
-        } else {
-            let token = provider_bearer_token(
-                self.config.provider.as_deref(),
-                &self.config.api_base,
-                &self.config.api_key,
-            );
-            if !token.is_empty() {
-                request = request.bearer_auth(token);
-            }
+        } else if !token.is_empty() {
+            request = request.bearer_auth(token);
         }
         request = apply_aimlapi_attribution(
             request,
             self.config.provider.as_deref(),
             &self.config.api_base,
         );
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|error| {
+            format!("LLM stream request failed: {}", reqwest_error_detail(error))
+        })?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("LLM stream error ({}): {}", status, text);
+            return Err(format!("LLM stream error ({status}): {text}"));
         }
         let mut full = String::new();
         let mut stream = response.bytes_stream();
@@ -3585,7 +4563,9 @@ impl LlmClient {
             is_minimax_chat(self.config.provider.as_deref(), &self.config.api_base)
                 .then(MinimaxStreamSanitizer::new);
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(|error| {
+                format!("LLM stream interrupted: {}", reqwest_error_detail(error))
+            })?;
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             // 逐行解析 SSE
             while let Some(newline) = buffer.find('\n') {
@@ -3602,10 +4582,15 @@ impl LlmClient {
                     match serde_json::from_str::<serde_json::Value>(data) {
                         Ok(value) => {
                             // An in-stream error frame is part of the OpenAI SSE contract;
-                            // skipping it would turn a provider failure into a silently
-                            // truncated answer.
-                            if let Some(error) = value.get("error") {
-                                tracing::warn!(%error, "Model stream returned an error frame");
+                            // fail the attempt (so the retry/classifier handles it) instead
+                            // of turning a provider failure into a silently truncated answer.
+                            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                                let message = error
+                                    .get("message")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| error.to_string());
+                                return Err(format!("LLM stream error: {message}"));
                             }
                             let finish_reason = value
                                 .pointer("/choices/0/finish_reason")
@@ -3759,6 +4744,11 @@ impl LlmClient {
                     "BaiduYiyan chat models do not support native tool calling. Use an OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {BAIDU_CHAT_GUIDANCE}"
                 );
             }
+            ChatProtocol::Vertex => {
+                anyhow::bail!(
+                    "Google Cloud Vertex AI chat models do not support native tool calling. Use the OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {VERTEX_CHAT_GUIDANCE}"
+                );
+            }
             ChatProtocol::OpenAi => {}
         }
         let public_messages = messages
@@ -3808,14 +4798,15 @@ impl LlmClient {
         body: &serde_json::Value,
         settings: LlmRetrySettings,
     ) -> Result<serde_json::Value> {
-        use rand::Rng;
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
         let (url, azure_auth) = chat_endpoint_for(
             &self.config.api_base,
             &self.config.model,
             &self.config.api_key,
         );
-        let mut last_error = None;
+        let provider = self.config.provider.as_deref();
+        let api_base = self.config.api_base.as_str();
+        let model = self.config.model.as_str();
         for attempt in 0..=settings.max_retries {
             let mut request = self.client.post(url.clone()).json(body);
             if let Some((header, value)) = &azure_auth {
@@ -3824,52 +4815,48 @@ impl LlmClient {
                 }
             } else {
                 request = request.bearer_auth(provider_bearer_token(
-                    self.config.provider.as_deref(),
-                    &self.config.api_base,
+                    provider,
+                    api_base,
                     &self.config.api_key,
                 ));
             }
-            request = apply_aimlapi_attribution(
-                request,
-                self.config.provider.as_deref(),
-                &self.config.api_base,
-            );
-            let resp = request.send().await?;
-            let status = resp.status();
-            if status.is_success() {
-                return Ok(resp.json().await?);
-            }
-            let text = resp.text().await.unwrap_or_default();
-            if llm_should_retry_status(status) && attempt < settings.max_retries {
-                let code = if status.as_u16() == 429 {
-                    "RATE_LIMIT_EXCEEDED"
-                } else {
-                    "SERVER_ERROR"
-                };
-                let delay = settings.base_delay * rand::rng().random_range(10.0..150.0);
-                tracing::warn!(
-                    "Error: {code}. Retrying in {delay:.2} seconds... (Attempt {}/{})",
-                    attempt + 1,
-                    settings.max_retries
-                );
-                last_error = Some(format!("LLM API error ({status}): {text}"));
-                if delay > 0.0 {
-                    tokio::time::sleep(std::time::Duration::from_secs_f64(delay)).await;
+            request = apply_aimlapi_attribution(request, provider, api_base);
+            let outcome: std::result::Result<serde_json::Value, String> = async {
+                let response = request.send().await.map_err(|error| {
+                    format!("LLM API request failed: {}", reqwest_error_detail(error))
+                })?;
+                let status = response.status();
+                if status.is_success() {
+                    return response.json().await.map_err(|error| {
+                        format!(
+                            "LLM API response could not be parsed as JSON: {}",
+                            reqwest_error_detail(error)
+                        )
+                    });
                 }
-                continue;
+                let text = response.text().await.unwrap_or_default();
+                if attempt == settings.max_retries && llm_should_retry_status(status) {
+                    Err(format!(
+                        "LLM API error ({status}) after {} attempts: {text}",
+                        attempt + 1
+                    ))
+                } else {
+                    Err(format!("LLM API error ({status}): {text}"))
+                }
             }
-            if llm_should_retry_status(status) && attempt >= settings.max_retries {
-                anyhow::bail!(
-                    "LLM API error ({status}) after {} attempts: {text}",
-                    attempt + 1
-                );
+            .await;
+            let detail = match outcome {
+                Ok(json) => return Ok(json),
+                Err(detail) => detail,
+            };
+            match decide_llm_retry(provider, api_base, model, &detail, attempt, settings) {
+                LlmRetryDecision::Retry { code } => {
+                    sleep_llm_retry(settings, code, attempt).await
+                }
+                LlmRetryDecision::GiveUp(message) => anyhow::bail!("{message}"),
             }
-            anyhow::bail!("LLM API error ({status}): {text}");
         }
-        anyhow::bail!(
-            "{}",
-            last_error.unwrap_or_else(|| "LLM API request failed".to_string())
-        )
+        anyhow::bail!("LLM API request failed")
     }
 
     /// Model name of this client (RAGFlow `Base.model_name`).
@@ -3884,13 +4871,14 @@ impl LlmClient {
 
     /// Raw OpenAI-compatible chat request — used by vision (cv) models that
     /// need structured `content` parts (text + image_url).
-    pub async fn chat_raw(&self, body: serde_json::Value) -> Result<serde_json::Value> {
+    pub async fn chat_raw(&self, mut body: serde_json::Value) -> Result<serde_json::Value> {
         if self.chat_protocol() != ChatProtocol::OpenAi {
             anyhow::bail!(
                 "Native {:?} chat_raw requests are not supported; use the typed chat API or an OpenAI-compatible gateway",
                 self.chat_protocol()
             );
         }
+        inject_current_llm_user(&mut body);
         self.send_chat_request(&body).await
     }
 
@@ -4280,6 +5268,7 @@ fn build_chat_request_body(
         }
         body["max_completion_tokens"] = serde_json::json!(generation.max_tokens);
     }
+    inject_current_llm_user(&mut body);
     body
 }
 
@@ -6007,6 +6996,8 @@ fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
+
+
 
 
 

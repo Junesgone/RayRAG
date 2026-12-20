@@ -209,8 +209,17 @@ pub fn clean_markdown_block(text: &str) -> String {
 
 /// `vision_llm_figure_describe_prompt` — figure-specific vision prompt
 /// (port of RAGFlow `rag/prompts/vision_llm_figure_describe_prompt.md`).
+/// Defaults to English, like upstream's `language: str = "English"`.
 pub fn figure_describe_prompt() -> String {
-    FIGURE_DESCRIBE_PROMPT.to_owned()
+    figure_describe_prompt_for_language("English")
+}
+
+/// `vision_llm_figure_describe_prompt(language=...)` — the upstream prompt
+/// template renders the requested output language. An empty/blank language
+/// falls back to `English` (upstream's default parameter).
+pub fn figure_describe_prompt_for_language(language: &str) -> String {
+    let language = render_language(language);
+    FIGURE_DESCRIBE_PROMPT.replace("{{ language }}", language)
 }
 
 /// `vision_llm_figure_describe_prompt_with_context` — figure prompt with
@@ -218,9 +227,25 @@ pub fn figure_describe_prompt() -> String {
 /// `rag/prompts/vision_llm_figure_describe_prompt_with_context.md`).
 /// Context is used only to disambiguate terms visible in the image.
 pub fn figure_describe_prompt_with_context(context_above: &str, context_below: &str) -> String {
+    figure_describe_prompt_with_context_for_language(context_above, context_below, "English")
+}
+
+/// `vision_llm_figure_describe_prompt_with_context(context_above, context_below, language=...)`.
+pub fn figure_describe_prompt_with_context_for_language(
+    context_above: &str,
+    context_below: &str,
+    language: &str,
+) -> String {
+    let language = render_language(language);
     FIGURE_DESCRIBE_PROMPT_WITH_CONTEXT
+        .replace("{{ language }}", language)
         .replace("{{ context_above }}", context_above)
         .replace("{{ context_below }}", context_below)
+}
+
+fn render_language(language: &str) -> &str {
+    let language = language.trim();
+    if language.is_empty() { "English" } else { language }
 }
 
 /// Describe a figure with optional surrounding document context — mirrors
@@ -250,6 +275,12 @@ You are an expert visual data analyst.
 ## GOAL
 
 Analyze the image and produce a textual representation strictly based on what is visible in the image.
+
+## OUTPUT LANGUAGE
+
+- Write all descriptions and field values in {{ language }}.
+- Preserve all visible text verbatim in its original language; do not translate it.
+- Keep the required output field names exactly as specified below.
 
 ## DECISION RULE (CRITICAL)
 
@@ -325,6 +356,12 @@ You are an expert visual data analyst.
 
 Analyze the image and produce a textual representation strictly based on what is visible in the image.
 Surrounding context may be used only for minimal clarification or disambiguation of terms that appear in the image, not as a source of new information.
+
+## OUTPUT LANGUAGE
+
+- Write all descriptions and field values in {{ language }}.
+- Preserve all visible text verbatim in its original language; do not translate it.
+- Keep the required output field names exactly as specified below.
 
 ## CONTEXT (ABOVE)
 

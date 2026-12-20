@@ -17,6 +17,19 @@ use serde_json::Value;
 
 const GUIDANCE: &str = "Check the embedding provider API URL, API key and model in Models and dataset Configuration, then retry.";
 
+/// Upstream `GeminiEmbed` sends up to 16 inputs per native
+/// `:batchEmbedContents` request.
+const GEMINI_EMBED_BATCH_SIZE: usize = 16;
+/// Upstream `MistralEmbed` batches 16 inputs per embeddings request.
+const MISTRAL_EMBED_BATCH_SIZE: usize = 16;
+/// Upstream `MistralEmbed` retries a failed request up to five times.
+const MISTRAL_EMBED_MAX_ATTEMPTS: usize = 5;
+/// First retry delay for transient Mistral failures. Upstream sleeps a random
+/// 20-60 seconds; a bounded exponential backoff keeps ingestion responsive
+/// while still retrying transient errors.
+const MISTRAL_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+const MISTRAL_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+
 pub struct OpenAIEmbedder {
     client: Client,
     api_base: String,
@@ -25,6 +38,9 @@ pub struct OpenAIEmbedder {
     /// RAGFlow provider name when known (e.g. Ollama, HuggingFace); selects
     /// provider-native embedding protocols before URL heuristics.
     provider: Option<String>,
+    /// First delay before retrying a transient Mistral embedding failure;
+    /// doubled per attempt (tests shorten it).
+    mistral_retry_base_delay: std::time::Duration,
 }
 
 #[derive(Serialize)]
@@ -754,6 +770,24 @@ impl OpenAIEmbedder {
         is_nvidia_embed_base(&self.api_base, self.provider.as_deref())
     }
 
+    /// Google Gemini's native embedding protocol (upstream `GeminiEmbed`):
+    /// `models/{model}:batchEmbedContents` with `taskType` and `title`.
+    fn uses_gemini_native_embed(&self) -> bool {
+        self.provider
+            .as_deref()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("Gemini"))
+            || is_gemini_embed_base(&self.api_base)
+    }
+
+    /// Mistral's embedding protocol (upstream `MistralEmbed`): batches of 16
+    /// with row-level retries.
+    fn uses_mistral_embed(&self) -> bool {
+        self.provider
+            .as_deref()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("Mistral"))
+            || is_mistral_embed_base(&self.api_base)
+    }
+
     /// Token budget applied to each input before an OpenAI-compatible
     /// embeddings request, mirroring upstream per-provider truncation.
     /// Local servers (LocalAI/LM-Studio/Xinference, and local bases without a
@@ -1308,6 +1342,7 @@ impl OpenAIEmbedder {
             api_key: api_key.to_string(),
             model: crate::model_meta::strip_model_instance_suffix(model).to_string(),
             provider: None,
+            mistral_retry_base_delay: MISTRAL_RETRY_BASE_DELAY,
         }
     }
 
@@ -1602,6 +1637,76 @@ fn is_gemini_embed_base(api_base: &str) -> bool {
 
 fn is_mistral_embed_base(api_base: &str) -> bool {
     host_matches(api_base, "mistral.ai")
+}
+
+/// Native Gemini REST root for embeddings. The provider preset and legacy
+/// saved instances carry the OpenAI-compatible `/v1beta/openai` base; native
+/// calls strip `/openai`, keep an explicit API version, and default to
+/// `/v1beta` for a bare host (upstream google-genai's Gemini Developer API).
+fn gemini_native_api_root(api_base: &str) -> String {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    let stripped = match trimmed.len().checked_sub("/openai".len()) {
+        Some(index) if trimmed[index..].eq_ignore_ascii_case("/openai") => {
+            trimmed[..index].trim_end_matches('/')
+        }
+        _ => trimmed,
+    };
+    if stripped.is_empty() {
+        return "https://generativelanguage.googleapis.com/v1beta".to_string();
+    }
+    let has_version = reqwest::Url::parse(stripped).is_ok_and(|url| {
+        url.path().split('/').any(|segment| {
+            let mut chars = segment.chars();
+            matches!(chars.next(), Some('v')) && chars.next().is_some_and(|c| c.is_ascii_digit())
+        })
+    });
+    if has_version {
+        stripped.to_string()
+    } else {
+        format!("{stripped}/v1beta")
+    }
+}
+
+/// One Google embedding payload: `{"values": [...]}` (native REST) or
+/// `{"embedding": [...]}` / `{"embedding": {"values": [...]}}` (SDK field
+/// names accepted upstream by `GeminiEmbed._parse_embedding_vector`).
+fn gemini_embedding_values(item: &Value) -> Option<Vec<f32>> {
+    let direct = item.get("values").or_else(|| item.get("embedding"))?;
+    if direct.is_array() {
+        return flatten_embedding(direct);
+    }
+    let nested = direct.get("values").or_else(|| direct.get("embedding"))?;
+    flatten_embedding(nested)
+}
+
+/// Native Gemini embeddings response: `{"embeddings": [{"values": [...]}]}`,
+/// plus the single-embedding object shape accepted upstream.
+fn parse_gemini_embeddings(body: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
+    use anyhow::{Context, bail};
+    let items: Vec<&Value> = match body.get("embeddings") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(Value::Object(_)) => vec![body.get("embeddings").unwrap()],
+        _ if body.get("values").is_some() || body.get("embedding").is_some() => vec![body],
+        _ => bail!("Gemini embedding response is missing the embeddings array"),
+    };
+    if items.len() != count {
+        bail!(
+            "Gemini embedding API returned {} items for {count} texts",
+            items.len()
+        );
+    }
+    let mut dimension = None;
+    let mut ordered = Vec::with_capacity(count);
+    for (position, item) in items.iter().enumerate() {
+        let vector = gemini_embedding_values(item).with_context(|| {
+            format!("Gemini embedding item {position} has an invalid or empty vector")
+        })?;
+        if vector.len() != *dimension.get_or_insert(vector.len()) {
+            bail!("Gemini embedding API returned inconsistent vector dimensions at item {position}");
+        }
+        ordered.push(vector);
+    }
+    Ok(ordered)
 }
 
 fn is_dashscope_embed_base(api_base: &str) -> bool {
@@ -2084,6 +2189,14 @@ fn parse_bedrock_embed_key(object: &serde_json::Map<String, Value>) -> Result<Be
 
 #[async_trait::async_trait]
 impl Embedder for OpenAIEmbedder {
+    fn batch_size(&self) -> usize {
+        if self.uses_mistral_embed() || self.uses_gemini_native_embed() {
+            super::embedding_batch_size_for(16)
+        } else {
+            super::embedding_batch_size()
+        }
+    }
+
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -2132,6 +2245,12 @@ impl Embedder for OpenAIEmbedder {
         }
         if is_jina_embed_base(&self.api_base) {
             return self.embed_jina(texts).await;
+        }
+        if self.uses_mistral_embed() {
+            return self.embed_mistral_with(texts, None).await;
+        }
+        if self.uses_gemini_native_embed() {
+            return self.embed_gemini(texts).await;
         }
         self.embed_openai_with(
             texts,
@@ -2185,6 +2304,129 @@ impl Embedder for OpenAIEmbedder {
 }
 
 impl OpenAIEmbedder {
+    /// First retry delay for a failed Mistral attempt: exponential from the
+    /// configured base, capped at four seconds.
+    fn mistral_retry_delay(&self, failed_attempt: usize) -> std::time::Duration {
+        let exponent = failed_attempt.saturating_sub(1).min(8) as u32;
+        self.mistral_retry_base_delay
+            .saturating_mul(1u32 << exponent)
+            .min(MISTRAL_RETRY_MAX_DELAY)
+    }
+
+    /// Mistral embeddings (upstream `MistralEmbed`): inputs are truncated to
+    /// 8192 tokens, sent in batches of 16, and each batch is retried up to five
+    /// times on transient failures (transport errors, 408/429/5xx).
+    async fn embed_mistral_with(
+        &self,
+        texts: &[&str],
+        input_type: Option<&'static str>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let batches = texts.len().div_ceil(MISTRAL_EMBED_BATCH_SIZE);
+        let mut ordered = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(MISTRAL_EMBED_BATCH_SIZE).enumerate() {
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                match self.embed_openai_once(batch, input_type).await {
+                    Ok(vectors) => {
+                        ordered.extend(vectors);
+                        break;
+                    }
+                    Err(failure) => {
+                        if !failure.retryable || attempt >= MISTRAL_EMBED_MAX_ATTEMPTS {
+                            anyhow::bail!(
+                                "MistralEmbed embedding request failed after {attempt} attempt(s) (batch {}/{batches}): {}",
+                                index + 1,
+                                failure.error
+                            );
+                        }
+                        let delay = self.mistral_retry_delay(attempt);
+                        tracing::warn!(
+                            attempt,
+                            max_attempts = MISTRAL_EMBED_MAX_ATTEMPTS,
+                            delay_ms = delay.as_millis() as u64,
+                            batch = index + 1,
+                            batches,
+                            "Mistral embedding request failed; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+        Ok(ordered)
+    }
+
+    /// Native Gemini embeddings (upstream `GeminiEmbed`): POST
+    /// `{root}/models/{model}:batchEmbedContents` with `x-goog-api-key`, up to
+    /// 16 inputs per request, 2048-token input truncation, and upstream's
+    /// `EmbedContentConfig`: `taskType: RETRIEVAL_DOCUMENT` plus the fixed
+    /// `title: "Embedding of single string"` for both documents and queries.
+    async fn embed_gemini(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let root = gemini_native_api_root(&self.api_base);
+        let model = self
+            .model
+            .strip_prefix("models/")
+            .unwrap_or(&self.model)
+            .to_string();
+        let url = format!("{root}/models/{model}:batchEmbedContents");
+        let request_model = format!("models/{model}");
+        let batches = texts.len().div_ceil(GEMINI_EMBED_BATCH_SIZE);
+        let mut ordered = Vec::with_capacity(texts.len());
+        for (index, batch) in texts.chunks(GEMINI_EMBED_BATCH_SIZE).enumerate() {
+            let requests: Vec<Value> = batch
+                .iter()
+                .map(|text| {
+                    serde_json::json!({
+                        "model": request_model.as_str(),
+                        "content": {"parts": [{"text": truncate_embedding_tokens(text, 2048)}]},
+                        "taskType": "RETRIEVAL_DOCUMENT",
+                        "title": "Embedding of single string",
+                    })
+                })
+                .collect();
+            let mut request = self
+                .client
+                .post(&url)
+                .json(&serde_json::json!({"requests": requests}));
+            if !self.api_key.trim().is_empty() {
+                request = request.header("x-goog-api-key", self.api_key.trim());
+            }
+            let response = request.send().await.map_err(|error| {
+                anyhow::anyhow!(
+                    "Gemini embedding request for batch {}/{batches} failed: {}. {GUIDANCE}",
+                    index + 1,
+                    error.without_url()
+                )
+            })?;
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Gemini embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Gemini embedding API response could not be read as JSON (HTTP {status}): {error}. {GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                let message = body
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("message").and_then(Value::as_str))
+                    .unwrap_or("Unknown error");
+                anyhow::bail!("Gemini embedding API error ({status}): {message}. {GUIDANCE}");
+            }
+            ordered.extend(
+                parse_gemini_embeddings(&body, batch.len())
+                    .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?,
+            );
+        }
+        Ok(ordered)
+    }
+
     /// Shared OpenAI-compatible `/embeddings` request (MWS gateway, Voyage
     /// `input_type`, bounded response read and shape validation).
     async fn embed_openai_with(
@@ -2192,11 +2434,25 @@ impl OpenAIEmbedder {
         texts: &[&str],
         input_type: Option<&'static str>,
     ) -> Result<Vec<Vec<f32>>> {
+        self.embed_openai_once(texts, input_type)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// One OpenAI-compatible `/embeddings` request. Failures carry whether a
+    /// provider retry loop (Mistral) may repeat them: transport errors,
+    /// 408/429 and 5xx are transient; configuration and payload errors are not.
+    async fn embed_openai_once(
+        &self,
+        texts: &[&str],
+        input_type: Option<&'static str>,
+    ) -> std::result::Result<Vec<Vec<f32>>, EmbedAttemptError> {
+        let fail = |error: anyhow::Error, retryable: bool| EmbedAttemptError { error, retryable };
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
             .unwrap_or_else(|| embeddings_endpoint_for(self.provider.as_deref(), &self.api_base));
         if crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1").is_some() {
-            crate::mws::require_mws_token(Some(&self.api_key))?;
+            crate::mws::require_mws_token(Some(&self.api_key)).map_err(|error| fail(error, false))?;
         }
         let openrouter = is_openrouter_embed_base(&self.api_base, self.provider.as_deref());
         let (bearer, provider_order) = openrouter_embed_credentials(
@@ -2237,14 +2493,24 @@ impl OpenAIEmbedder {
             .send()
             .await
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "Embedding API request failed: {}. {GUIDANCE}",
-                    error.without_url()
+                fail(
+                    anyhow::anyhow!(
+                        "Embedding API request failed: {}. {GUIDANCE}",
+                        error.without_url()
+                    ),
+                    true,
                 )
             })?;
 
         if !resp.status().is_success() {
-            anyhow::bail!("Embedding API returned HTTP {}. {GUIDANCE}", resp.status());
+            let status = resp.status();
+            let retryable = status.as_u16() == 408
+                || status.as_u16() == 429
+                || status.is_server_error();
+            return Err(fail(
+                anyhow::anyhow!("Embedding API returned HTTP {status}. {GUIDANCE}"),
+                retryable,
+            ));
         }
 
         // Bounded read: the endpoint decides how much it sends, the limit decides how
@@ -2256,10 +2522,22 @@ impl OpenAIEmbedder {
         )
         .await
         .map_err(|error| {
-            anyhow::anyhow!("Embedding API response could not be read as JSON: {error}. {GUIDANCE}")
+            fail(
+                anyhow::anyhow!(
+                    "Embedding API response could not be read as JSON: {error}. {GUIDANCE}"
+                ),
+                false,
+            )
         })?;
-        parse_embeddings(&body, texts.len()).map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))
+        parse_embeddings(&body, texts.len())
+            .map_err(|error| fail(anyhow::anyhow!("{error}. {GUIDANCE}"), false))
     }
+}
+
+/// One failed embedding request plus whether retrying it can help.
+struct EmbedAttemptError {
+    error: anyhow::Error,
+    retryable: bool,
 }
 
 /// Parse RAGFlow's `OLLAMA_KEEP_ALIVE` (default -1 = keep models loaded,

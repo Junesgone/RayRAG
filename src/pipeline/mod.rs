@@ -577,7 +577,9 @@ impl Pipeline {
             if let Some(vision) = &self.vision
                 && !output.images.is_empty()
             {
-                let prompt = crate::parser::figure::figure_describe_prompt();
+                let prompt = crate::parser::figure::figure_describe_prompt_for_language(
+                    &self.config.ocr_lang,
+                );
                 let mut descriptions = Vec::new();
                 for image in &output.images {
                     let image_mime = mineru_image_mime(&image.bytes);
@@ -609,7 +611,12 @@ impl Pipeline {
                     output.content = append_image_descriptions(&output.content, &descriptions);
                 }
             }
-            return Ok(parser::new_document(name, output.content, mime, data.len()));
+            let mut document = parser::new_document(name, output.content, mime, data.len());
+            document.metadata.insert(
+                crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+                "true".to_string(),
+            );
+            return Ok(document);
         }
 
         if is_opendataloader_layout(&self.config.layout_recognize) && mime == "application/pdf" {
@@ -638,7 +645,12 @@ impl Pipeline {
                 .map_err(|error| {
                     anyhow::anyhow!("OpenDataLoader parsing failed for {name}: {error}. {guidance}")
                 })?;
-            return Ok(parser::new_document(name, output.content, mime, data.len()));
+            let mut document = parser::new_document(name, output.content, mime, data.len());
+            document.metadata.insert(
+                crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+                "true".to_string(),
+            );
+            return Ok(document);
         }
 
         if is_docling_layout(&self.config.layout_recognize)
@@ -821,7 +833,9 @@ impl Pipeline {
             }
             let mut vision_text: Option<String> = None;
             if let Some(vision) = &self.vision {
-                let prompt = crate::parser::figure::figure_describe_prompt();
+                let prompt = crate::parser::figure::figure_describe_prompt_for_language(
+                    &self.config.ocr_lang,
+                );
                 match crate::parser::figure::describe_image_bytes(vision, data, mime, Some(&prompt))
                     .await
                 {

@@ -414,7 +414,8 @@ impl MinerUClient {
         }
 
         if content_type.starts_with("application/zip") {
-            return output_from_zip(&body, &upload_name, options.table_enable);
+            let page_sizes = super::pdf_text::pdf_page_sizes(data);
+            return output_from_zip(&body, &upload_name, options.table_enable, &page_sizes);
         }
 
         let payload: Value = serde_json::from_slice(&body)
@@ -516,7 +517,12 @@ fn mineru_task_result_url(base_url: &str, task_id: &str) -> Result<reqwest::Url>
     Ok(url)
 }
 
-fn output_from_zip(body: &[u8], upload_name: &str, table_enable: bool) -> Result<MinerUOutput> {
+fn output_from_zip(
+    body: &[u8],
+    upload_name: &str,
+    table_enable: bool,
+    page_sizes: &[Option<(f64, f64)>],
+) -> Result<MinerUOutput> {
     let mut archive = zip::ZipArchive::new(Cursor::new(body))
         .map_err(|error| anyhow::anyhow!("MinerU ZIP decode: {error}"))?;
     let stem = std::path::Path::new(upload_name)
@@ -609,7 +615,7 @@ fn output_from_zip(body: &[u8], upload_name: &str, table_enable: bool) -> Result
             images.insert(base_name.to_owned(), bytes);
         }
     }
-    convert_content_list_with_images(outputs, table_enable, &images)
+    convert_content_list_with_images_sized(outputs, table_enable, &images, page_sizes)
 }
 
 fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUOutput> {
@@ -620,6 +626,15 @@ fn convert_content_list_with_images(
     outputs: &[Value],
     table_enable: bool,
     image_bytes: &HashMap<String, Vec<u8>>,
+) -> Result<MinerUOutput> {
+    convert_content_list_with_images_sized(outputs, table_enable, image_bytes, &[])
+}
+
+fn convert_content_list_with_images_sized(
+    outputs: &[Value],
+    table_enable: bool,
+    image_bytes: &HashMap<String, Vec<u8>>,
+    page_sizes: &[Option<(f64, f64)>],
 ) -> Result<MinerUOutput> {
     let mut blocks = Vec::new();
     let mut images = Vec::new();
@@ -705,9 +720,16 @@ fn convert_content_list_with_images(
         if section.is_empty() && existing_image.is_none() {
             continue;
         }
+        // Upstream `_transfer_to_sections` appends `_line_tag(output)` to every
+        // emitted section. MinerU content-list boxes are normalized to 0..1000,
+        // rescaled into the 72-DPI PDF page box when the page was rendered (or
+        // its PDF page box is known), and left raw otherwise.
+        let tag = mineru_line_tag(output, page_sizes).unwrap_or_default();
         match marker {
             Some("table") => {
-                blocks.push(format!("<!--TABLE_START-->\n{section}\n<!--TABLE_END-->"))
+                blocks.push(format!(
+                    "<!--TABLE_START-->\n{section}{tag}\n<!--TABLE_END-->"
+                ))
             }
             Some("image") => {
                 let marker_index = image_markers;
@@ -718,9 +740,14 @@ fn convert_content_list_with_images(
                         bytes: bytes.clone(),
                     });
                 }
-                blocks.push(format!("<!--IMAGE_START-->\n{section}\n<!--IMAGE_END-->"));
+                let content = if section.is_empty() {
+                    tag
+                } else {
+                    format!("{section}{tag}")
+                };
+                blocks.push(format!("<!--IMAGE_START-->\n{content}\n<!--IMAGE_END-->"));
             }
-            _ => blocks.push(section),
+            _ => blocks.push(format!("{section}{tag}")),
         }
     }
     if blocks.is_empty() {
@@ -741,6 +768,62 @@ fn normalize_image_key(path: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Upstream `_line_tag`: `@@page\tx0\tx1\ttop\tbott##` (1-based page).
+/// Content-list `bbox` is normalized to 0..1000 and rescaled to the rendered
+/// 72-DPI page image size when available (`_content_bbox_to_page_space`), which
+/// matches the PDF page box used by the other layout providers.
+fn mineru_line_tag(output: &Value, page_sizes: &[Option<(f64, f64)>]) -> Option<String> {
+    let page_idx = match output.get("page_idx") {
+        None | Some(Value::Null) => return None,
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .map(|value| value as i64)
+            })?,
+    };
+    let mut coordinates = [0.0_f64; 4];
+    if let Some(bbox) = output.get("bbox").and_then(Value::as_array)
+        && bbox.len() >= 4
+    {
+        for (target, value) in coordinates.iter_mut().zip(bbox.iter().take(4)) {
+            *target = value
+                .as_f64()
+                .or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<f64>().ok())
+                })
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0);
+        }
+    }
+    let [mut x0, mut top, mut x1, mut bott] = coordinates;
+    if x0 > x1 {
+        std::mem::swap(&mut x0, &mut x1);
+    }
+    if top > bott {
+        std::mem::swap(&mut top, &mut bott);
+    }
+    if page_idx >= 0
+        && let Some(Some((page_width, page_height))) = page_sizes.get(page_idx as usize)
+        && *page_width > 0.0
+        && *page_height > 0.0
+    {
+        x0 = x0 / 1000.0 * page_width;
+        x1 = x1 / 1000.0 * page_width;
+        top = top / 1000.0 * page_height;
+        bott = bott / 1000.0 * page_height;
+    }
+    Some(format!(
+        "@@{}\t{x0:.1}\t{x1:.1}\t{top:.1}\t{bott:.1}##",
+        page_idx + 1
+    ))
 }
 
 fn mineru_string_list(value: Option<&Value>) -> Vec<&str> {
