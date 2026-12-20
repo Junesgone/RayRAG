@@ -2,6 +2,22 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.121] - 2026-12-20
+
+Dataset and legacy KB pages no longer raise runtime script errors.
+
+### Page script fixes
+
+- **Compiled skills buttons**: the dataset page's `@VIEW@`, `@DELETE@` and
+  `@DOWNLOAD@` placeholders now substitute JavaScript string literals, fixing
+  `ReferenceError: View is not defined` / `删除 is not defined` on dataset
+  detail, files, configuration and legacy KB routes.
+- **Legacy KB document table**: the `/kbs/{id}` document-table and action SVG
+  markup escapes were corrected so the inline script parses (`Unexpected
+  identifier 'doc'`/`'inline'` removed) and the documents tab loads.
+- **Tests**: full library suite 2,798 passed; responsive page audit re-run
+  after deployment.
+
 ## [0.130.120] - 2026-12-20
 
 Moonshot and Zhipu GLM reasoning requests enable provider thinking.
