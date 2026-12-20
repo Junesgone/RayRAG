@@ -905,6 +905,9 @@ pub(crate) fn parse_bedrock_converse(json: &serde_json::Value) -> Result<ChatCom
             "(empty response)".to_string()
         };
     }
+    if json.get("stopReason").and_then(serde_json::Value::as_str) == Some("max_tokens") {
+        append_truncation_notice(&mut content);
+    }
     let usage = json.get("usage").and_then(bedrock_token_usage);
     Ok(ChatCompletion { content, usage })
 }
@@ -943,6 +946,11 @@ fn parse_bedrock_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCh
                 });
             }
         }
+    }
+    if tool_calls.is_empty()
+        && json.get("stopReason").and_then(serde_json::Value::as_str) == Some("max_tokens")
+    {
+        append_truncation_notice(&mut content);
     }
     Ok(ToolChatCompletion {
         content,
@@ -1543,6 +1551,10 @@ pub(crate) fn parse_responses_chat_completion(json: &serde_json::Value) -> Resul
     let content = if content.is_empty() {
         "(empty response)".to_string()
     } else {
+        let mut content = content;
+        if responses_is_incomplete(json) {
+            append_truncation_notice(&mut content);
+        }
         content
     };
     let usage = json.get("usage").and_then(|usage| {
@@ -1984,6 +1996,9 @@ fn parse_responses_tool_chat_completion(json: &serde_json::Value) -> Result<Tool
         && let Some(text) = json.get("output_text").and_then(serde_json::Value::as_str)
     {
         content = text.to_string();
+    }
+    if tool_calls.is_empty() && responses_is_incomplete(json) {
+        append_truncation_notice(&mut content);
     }
     let usage = json.get("usage").and_then(|usage| {
         TokenUsage {
@@ -2790,12 +2805,25 @@ impl LlmClient {
                     full.push_str(delta);
                     on_chunk(delta);
                 }
-                if value.get("type").and_then(serde_json::Value::as_str)
-                    == Some("response.completed")
-                {
+                if matches!(
+                    value.get("type").and_then(serde_json::Value::as_str),
+                    Some("response.completed" | "response.incomplete")
+                ) {
                     completed = value.get("response").cloned();
                 }
             }
+        }
+        if let Some(completed) = &completed
+            && responses_is_incomplete(completed)
+            && !full.is_empty()
+        {
+            let notice = if is_chinese_ratio(&full) {
+                LENGTH_NOTIFICATION_CN
+            } else {
+                LENGTH_NOTIFICATION_EN
+            };
+            full.push_str(notice);
+            on_chunk(notice);
         }
         if full.is_empty()
             && let Some(completed) = completed
@@ -3675,6 +3703,25 @@ fn message_refusal(json: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn append_truncation_notice(content: &mut String) {
+    if content.is_empty() || content == "(empty response)" {
+        return;
+    }
+    content.push_str(if is_chinese_ratio(content) {
+        LENGTH_NOTIFICATION_CN
+    } else {
+        LENGTH_NOTIFICATION_EN
+    });
+}
+
+fn responses_is_incomplete(json: &serde_json::Value) -> bool {
+    json.get("status").and_then(serde_json::Value::as_str) == Some("incomplete")
+        && json
+            .pointer("/incomplete_details/reason")
+            .and_then(serde_json::Value::as_str)
+            == Some("max_output_tokens")
+}
+
 fn append_length_notice_if_needed(content: &mut String, json: &serde_json::Value) {
     if json
         .pointer("/choices/0/finish_reason")
@@ -3683,11 +3730,7 @@ fn append_length_notice_if_needed(content: &mut String, json: &serde_json::Value
         && !content.is_empty()
         && content != "(empty response)"
     {
-        content.push_str(if is_chinese_ratio(content) {
-            LENGTH_NOTIFICATION_CN
-        } else {
-            LENGTH_NOTIFICATION_EN
-        });
+        append_truncation_notice(content);
     }
 }
 

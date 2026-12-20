@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.127] - 2026-12-20
+
+Bedrock and Responses truncation also show the RAGFlow notice.
+
+### Bedrock / Responses truncation
+
+- **Bedrock Converse**: responses with `stopReason=max_tokens` now append the
+  Chinese/English truncation notice (chat and non-tool tool responses).
+- **Responses API**: non-streaming responses with `status=incomplete` +
+  `incomplete_details.reason=max_output_tokens` append the notice; streaming
+  captures `response.incomplete`/`response.completed` and emits the final
+  notice chunk when truncated.
+- **Tests**: added a Bedrock/Responses truncation test plus existing OpenAI
+  cases; full library suite 2,803 passed.
+
 ## [0.130.126] - 2026-12-20
 
 OpenAI-compatible non-streaming truncation includes the RAGFlow notice.
