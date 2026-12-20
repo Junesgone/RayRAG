@@ -262,11 +262,15 @@ impl ResolvedTenantModel {
             &self.provider_name,
             &self.api_base,
         );
-        Arc::new(openai_compatible_embedder(
-            &api_base,
-            &api_key,
-            &self.model_name,
-        ))
+        let provider_label = if self.provider_name.trim().is_empty() {
+            self.provider_id.as_str()
+        } else {
+            self.provider_name.as_str()
+        };
+        Arc::new(
+            openai_compatible_embedder(&api_base, &api_key, &self.model_name)
+                .with_provider(provider_label),
+        )
     }
 
     /// Decode the stored API key and normalize the provider key/base URL,

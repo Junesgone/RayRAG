@@ -609,7 +609,7 @@ message input. */
 .agent-explore-ref{margin-top:4px;padding:4px 6px;border:1px solid var(--bd);border-radius:4px}
 .agent-explore-input{padding:16px}
 .agent-explore-input-row{display:flex;align-items:flex-end;gap:8px;padding:8px;border:1px solid var(--bd);border-radius:var(--rs);background:var(--bgc)}
-.agent-explore-textarea{flex:1;min-height:38px;max-height:160px;padding:8px;border:0;background:transparent;color:var(--t);font:inherit;font-size:14px;resize:vertical;outline:0}
+.agent-explore-textarea{flex:1;min-width:0;min-height:38px;max-height:160px;padding:8px;border:0;background:transparent;color:var(--t);font:inherit;font-size:14px;resize:vertical;outline:0}
 .agent-explore-send,.agent-explore-stop{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border:0;border-radius:999px;background:var(--p);color:#fff;cursor:pointer}
 .agent-explore-send:disabled{opacity:.5;cursor:not-allowed}
 /* The `hidden` attribute must beat the flex display of both round buttons (the
@@ -1325,3 +1325,7 @@ select:disabled option{color:#8a8f98}
 .ds-layout>*{min-width:0;max-width:100%}
 @media(max-width:767px){.ds-layout{grid-template-columns:minmax(0,1fr)}.agent-log-toolbar>*{min-width:0;max-width:100%}.agent-log-range{flex-wrap:wrap;max-width:100%}.agent-log-range input{min-width:0;max-width:100%}}
 @media(max-width:1023px){.chunk-panels{flex-direction:column}.chunk-panel{width:100%;min-width:0;border-left:0}.chunk-toolbar{padding:0 16px;flex-wrap:wrap;gap:8px}.chunk-toolbar-actions{flex-wrap:wrap;min-width:0;max-width:100%}.chunk-panel-body{padding:0 16px}}
+.api-docs-table-wrap{max-width:100%;overflow-x:auto}
+.chunk-segment[aria-disabled='true']{opacity:.5;pointer-events:none}
+@media(max-width:479px){.list-bar-actions{flex-wrap:wrap;min-width:0;max-width:100%}.list-bar-actions .list-search{flex:1 1 140px;min-width:0}}
+@media(max-width:767px){.agent-canvas-layout{flex-wrap:wrap}.agent-canvas-layout>.card{width:100%!important;min-width:0;flex:1 1 100%!important}.agent-detail-grid{grid-template-columns:minmax(0,1fr)!important}.agent-explore-body{flex-wrap:wrap;overflow-x:hidden}.agent-explore-sessions{width:100%;border-right:0;border-bottom:1px solid var(--bd);max-height:40vh;overflow:auto}.agent-explore-chat{flex:1 1 100%;min-height:50vh}}

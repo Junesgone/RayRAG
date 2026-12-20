@@ -404,6 +404,7 @@ enum ChatProtocol {
     Responses,
     Bedrock,
     Replicate,
+    BaiduYiyan,
 }
 
 pub(crate) fn is_anthropic_endpoint(api_base: &str) -> bool {
@@ -586,6 +587,133 @@ fn provider_bearer_token(provider: Option<&str>, api_base: &str, api_key: &str) 
         }
     }
     api_key.to_string()
+}
+
+const BAIDU_CHAT_GUIDANCE: &str =
+    "Check the BaiduYiyan API key (yiyan_ak/yiyan_sk or access token), model name and network access, then retry.";
+
+/// True for AIMLAPI hosts or provider name (upstream `AIMLAPIChat` attaches
+/// attribution headers to every request).
+fn is_aimlapi_chat(provider: Option<&str>, api_base: &str) -> bool {
+    provider.is_some_and(|name| name.eq_ignore_ascii_case("aimlapi.com"))
+        || api_base.to_ascii_lowercase().contains("aimlapi.com")
+}
+
+fn has_yiyan_ak_sk(api_key: &str) -> bool {
+    provider_key_object(api_key)
+        .is_some_and(|object| object.contains_key("yiyan_ak") || object.contains_key("yiyan_sk"))
+}
+
+/// True for BaiduYiyan's native WenxinWorkshop chat protocol (upstream
+/// `BaiduYiyanChat`). Qianfan's OpenAI-compatible V2 base stays on the OpenAI
+/// path unless the credential carries yiyan_ak/yiyan_sk.
+fn is_baiduyiyan_chat(provider: Option<&str>, api_base: &str, api_key: &str) -> bool {
+    let provider = provider.unwrap_or_default().to_ascii_lowercase();
+    let base = api_base.to_ascii_lowercase();
+    if base.contains("aip.baidubce.com") || base.contains("wenxinworkshop") {
+        return true;
+    }
+    let named = provider.contains("baiduyiyan")
+        || provider.contains("yiyan")
+        || provider.contains("wenxin");
+    named && !(base.contains("qianfan.baidubce.com") && !has_yiyan_ak_sk(api_key))
+}
+
+/// WenxinWorkshop API root: known Qianfan/aip hosts use the default
+/// aip.baidubce.com root; a custom base (proxy or test endpoint) is kept.
+fn baidu_chat_root(api_base: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty()
+        || base.contains("aip.baidubce.com")
+        || base.contains("qianfan.baidubce.com")
+    {
+        "https://aip.baidubce.com".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Map model names to the WenxinWorkshop chat path suffix like qianfan's
+/// `ChatCompletion._supported_models`; newer models use `/chat/{model}`.
+fn baidu_chat_endpoint_suffix(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ernie-bot" => "completions".to_string(),
+        "ernie-bot-turbo" => "eb-instant".to_string(),
+        "ernie-bot-4" => "completions_pro".to_string(),
+        "ernie-bot-8k" => "ernie_bot_8k".to_string(),
+        "ernie-speed" => "ernie_speed".to_string(),
+        _ => lower,
+    }
+}
+
+fn baidu_chat_url(root: &str, model: &str) -> String {
+    format!(
+        "{root}/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/{}",
+        baidu_chat_endpoint_suffix(model)
+    )
+}
+
+/// Resolve provider-fixed/default chat bases that upstream adapter classes
+/// ignore or transform: Hubris/Synthorai fixed endpoints, LeptonAI's
+/// per-model subdomain, and GPUStack's `urljoin(base, "v1")`.
+fn normalize_chat_api_base(provider: Option<&str>, model: &str, api_base: &str) -> String {
+    let provider = provider.unwrap_or_default().trim().to_ascii_lowercase();
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if provider == "hubris" {
+        return "https://api.hubris.pw/v1".to_string();
+    }
+    if provider == "synthorai" {
+        return "https://synthorai.io/v1".to_string();
+    }
+    if provider.contains("lepton")
+        && (trimmed.is_empty() || trimmed.contains("<model>") || trimmed.contains("{model}"))
+    {
+        return format!("https://{}.lepton.run/api/v1", model.trim());
+    }
+    if provider.contains("gpustack") && !trimmed.is_empty() {
+        if let Ok(url) = reqwest::Url::parse(trimmed) {
+            if let Ok(joined) = url.join("v1") {
+                return joined.to_string().trim_end_matches('/').to_string();
+            }
+        }
+    }
+    api_base.to_string()
+}
+
+/// Add AIMLAPI's attribution headers (`attribution_headers`) to a chat request.
+fn apply_aimlapi_attribution(
+    mut request: reqwest::RequestBuilder,
+    provider: Option<&str>,
+    api_base: &str,
+) -> reqwest::RequestBuilder {
+    if is_aimlapi_chat(provider, api_base) {
+        for (name, value) in crate::aimlapi::attribution_headers() {
+            request = request.header(name, value);
+        }
+    }
+    request
+}
+
+/// `MWSChat._request_body`: only system/user/assistant messages with string
+/// content are accepted, and at least one message is required.
+fn validate_mws_chat_messages(messages: &[serde_json::Value]) -> Result<()> {
+    if messages.is_empty() {
+        anyhow::bail!("MWS chat messages are required");
+    }
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let content = message.get("content").and_then(serde_json::Value::as_str);
+        if !matches!(role, "system" | "user" | "assistant") || content.is_none() {
+            anyhow::bail!(
+                "MWS chat messages must contain only a system, user, or assistant role and string content"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// OpenRouter routing order from the credential JSON (`provider_order` as a
@@ -1280,6 +1408,10 @@ pub(crate) fn chat_completions_url(api_base: &str) -> String {
     if base.ends_with("/chat/completions") {
         return base.to_string();
     }
+    // Upstream `Base.__init__` runs `ensure_v1` on every OpenAI-compatible
+    // base before appending the completion route.
+    let base = crate::url_utils::ensure_v1(base);
+    let base = base.trim_end_matches('/');
     format!("{base}/chat/completions")
 }
 
@@ -2301,12 +2433,23 @@ impl LlmClient {
             &config.api_base,
             &config.model,
         );
+        config.api_base = normalize_chat_api_base(
+            config.provider.as_deref(),
+            &config.model,
+            &config.api_base,
+        );
         let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
         Self { config, client }
     }
 
     fn chat_protocol(&self) -> ChatProtocol {
-        if is_replicate_endpoint(&self.config.api_base, self.config.provider.as_deref()) {
+        if is_baiduyiyan_chat(
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+            &self.config.api_key,
+        ) {
+            ChatProtocol::BaiduYiyan
+        } else if is_replicate_endpoint(&self.config.api_base, self.config.provider.as_deref()) {
             ChatProtocol::Replicate
         } else if is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
             ChatProtocol::Bedrock
@@ -2625,6 +2768,291 @@ impl LlmClient {
             anyhow::anyhow!("Bedrock API response failed: {error}. {BEDROCK_GUIDANCE}")
         })?;
         parse_bedrock_tool_chat_completion(&json)
+    }
+
+    fn baidu_chat_request_body(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        stream: bool,
+    ) -> Result<serde_json::Value> {
+        let mut system = String::new();
+        let mut chat_messages = Vec::new();
+        for message in messages {
+            let role = message.role.trim().to_ascii_lowercase();
+            if role == "system" {
+                if system.is_empty() {
+                    system = message.content.clone();
+                }
+                continue;
+            }
+            chat_messages.push(serde_json::json!({
+                "role": role,
+                "content": message.content,
+            }));
+        }
+        let mut body = serde_json::json!({
+            "messages": chat_messages,
+            "temperature": generation.temperature,
+            "top_p": generation.top_p,
+            "penalty_score": ((generation.presence_penalty + generation.frequency_penalty) / 2.0) + 1.0,
+        });
+        if !system.is_empty() {
+            body["system"] = serde_json::Value::String(system);
+        }
+        if stream {
+            body["stream"] = serde_json::Value::Bool(true);
+        }
+        Ok(body)
+    }
+
+    fn baidu_chat_credentials(api_key: &str) -> Result<(Option<(String, String)>, Option<String>)> {
+        let trimmed = api_key.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("BaiduYiyan chat requires a key. {BAIDU_CHAT_GUIDANCE}");
+        }
+        if let Ok(serde_json::Value::Object(object)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            let ak = object
+                .get("yiyan_ak")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let sk = object
+                .get("yiyan_sk")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if ak.is_empty() || sk.is_empty() {
+                anyhow::bail!(
+                    "BaiduYiyan chat key JSON must contain non-empty yiyan_ak and yiyan_sk. {BAIDU_CHAT_GUIDANCE}"
+                );
+            }
+            return Ok((Some((ak, sk)), None));
+        }
+        if let Ok(serde_json::Value::String(token)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            if !token.trim().is_empty() {
+                return Ok((None, Some(token)));
+            }
+            anyhow::bail!("BaiduYiyan chat requires a non-empty key. {BAIDU_CHAT_GUIDANCE}");
+        }
+        Ok((None, Some(trimmed.to_string())))
+    }
+
+    async fn baidu_chat_access_token(&self, root: &str) -> Result<String> {
+        let (pairs, plain) = Self::baidu_chat_credentials(&self.config.api_key)?;
+        if let Some(token) = plain {
+            return Ok(token);
+        }
+        let Some((ak, sk)) = pairs else {
+            anyhow::bail!("BaiduYiyan chat requires credentials. {BAIDU_CHAT_GUIDANCE}");
+        };
+        let response = self
+            .client
+            .get(format!("{root}/oauth/2.0/token"))
+            .query(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", ak.as_str()),
+                ("client_secret", sk.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat OAuth token request failed: {}. {BAIDU_CHAT_GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let body: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "BaiduYiyan chat OAuth token",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "BaiduYiyan chat OAuth response could not be read as JSON: {error}. {BAIDU_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "BaiduYiyan chat OAuth token request returned HTTP {status}. {BAIDU_CHAT_GUIDANCE}"
+            );
+        }
+        if let Some(error) = body.get("error").and_then(serde_json::Value::as_str) {
+            let description = body
+                .get("error_description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            anyhow::bail!(
+                "BaiduYiyan chat OAuth token request failed: {error} {description}. {BAIDU_CHAT_GUIDANCE}"
+            );
+        }
+        body.get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat OAuth response is missing access_token. {BAIDU_CHAT_GUIDANCE}"
+                )
+            })
+    }
+
+    fn baidu_chat_api_error(status: reqwest::StatusCode, body: &serde_json::Value) -> Option<String> {
+        let api_error = body
+            .get("error_code")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|code| *code != 0);
+        if api_error.is_none() && status.is_success() {
+            return None;
+        }
+        let message = body
+            .get("error_msg")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
+            .unwrap_or("unknown error");
+        let code = api_error
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "none".into());
+        Some(format!(
+            "BaiduYiyan chat API error (HTTP {status}, error_code {code}): {message}. {BAIDU_CHAT_GUIDANCE}"
+        ))
+    }
+
+    /// BaiduYiyan native chat completion via WenxinWorkshop (upstream
+    /// `BaiduYiyanChat` using the qianfan SDK): AK/SK OAuth token or plain
+    /// access token, POST `/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/{model}`.
+    async fn baidu_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        let root = baidu_chat_root(&self.config.api_base);
+        let token = self.baidu_chat_access_token(&root).await?;
+        let url = baidu_chat_url(&root, &self.config.model);
+        let body = self.baidu_chat_request_body(messages, generation, false)?;
+        let response = self
+            .client
+            .post(&url)
+            .query(&[("access_token", token.as_str())])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat request failed: {}. {BAIDU_CHAT_GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "BaiduYiyan chat API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "BaiduYiyan chat response could not be read as JSON (HTTP {status}): {error}. {BAIDU_CHAT_GUIDANCE}"
+            )
+        })?;
+        if let Some(error) = Self::baidu_chat_api_error(status, &json) {
+            anyhow::bail!("{error}");
+        }
+        let content = json
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat response does not contain result. {BAIDU_CHAT_GUIDANCE}"
+                )
+            })?
+            .to_string();
+        Ok(ChatCompletion {
+            content,
+            usage: parse_token_usage(&json),
+        })
+    }
+
+    async fn baidu_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
+        let root = baidu_chat_root(&self.config.api_base);
+        let token = self.baidu_chat_access_token(&root).await?;
+        let url = baidu_chat_url(&root, &self.config.model);
+        let body = self.baidu_chat_request_body(messages, generation, true)?;
+        let response = self
+            .client
+            .post(&url)
+            .query(&[("access_token", token.as_str())])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat stream request failed: {}. {BAIDU_CHAT_GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "BaiduYiyan chat stream error (HTTP {status}): {text}. {BAIDU_CHAT_GUIDANCE}"
+            );
+        }
+        let mut full = String::new();
+        let mut buffer = String::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(newline) = buffer.find('\n') {
+                let line: String = buffer.drain(..=newline).collect();
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let value = match serde_json::from_str::<serde_json::Value>(data) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            frame = %data.chars().take(200).collect::<String>(),
+                            "Skipping an unparsable BaiduYiyan stream frame"
+                        );
+                        continue;
+                    }
+                };
+                if let Some(error) =
+                    Self::baidu_chat_api_error(reqwest::StatusCode::OK, &value)
+                {
+                    anyhow::bail!("{error}");
+                }
+                if let Some(result) = value.get("result").and_then(serde_json::Value::as_str)
+                    && !result.is_empty()
+                {
+                    full.push_str(result);
+                    on_chunk(result);
+                }
+            }
+        }
+        Ok(full)
     }
 
     fn anthropic_request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
@@ -2976,7 +3404,33 @@ impl LlmClient {
             ChatProtocol::Responses => {
                 return self.responses_chat_completion(messages, generation).await;
             }
+            ChatProtocol::BaiduYiyan => {
+                return self.baidu_chat_completion(messages, generation).await;
+            }
             ChatProtocol::OpenAi => {}
+        }
+        // Upstream `Base._async_chat` routes QwQ models through the streaming
+        // path with reasoning hidden, because their non-streaming responses
+        // omit the answer.
+        if self.config.model.to_ascii_lowercase().contains("qwq") {
+            let mut final_ans = String::new();
+            self.openai_chat_stream(messages, generation, false, &mut |delta| {
+                if delta.starts_with("<think>") || delta.ends_with("</think>") {
+                    return;
+                }
+                final_ans.push_str(delta);
+            })
+            .await?;
+            let final_ans = final_ans.trim().to_string();
+            let content = if final_ans.is_empty() {
+                "**ERROR**: Empty response from reasoning model".to_string()
+            } else {
+                final_ans
+            };
+            return Ok(ChatCompletion {
+                content,
+                usage: None,
+            });
         }
         let public_messages: Vec<_> = messages
             .iter()
@@ -2987,6 +3441,9 @@ impl LlmClient {
                 })
             })
             .collect();
+        if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
+            validate_mws_chat_messages(&public_messages)?;
+        }
         let body = build_chat_request_body(&self.config, public_messages, generation);
 
         let json = self.send_chat_request(&body).await?;
@@ -3047,12 +3504,36 @@ impl LlmClient {
                     .responses_chat_stream(messages, generation, on_chunk)
                     .await;
             }
-            ChatProtocol::OpenAi => {}
+            ChatProtocol::BaiduYiyan => {
+                return self
+                    .baidu_chat_stream(messages, generation, on_chunk)
+                    .await;
+            }
+            ChatProtocol::OpenAi => {
+                return self
+                    .openai_chat_stream(messages, generation, true, on_chunk)
+                    .await;
+            }
         }
+    }
+
+    /// OpenAI-compatible SSE loop. `include_reasoning=false` hides
+    /// reasoning_content/reasoning deltas (upstream `with_reasoning=False`,
+    /// used by the QwQ non-streaming fallback).
+    async fn openai_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        include_reasoning: bool,
+        on_chunk: &mut F,
+    ) -> Result<String> {
         let public_messages = messages
             .iter()
             .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
             .collect::<Vec<_>>();
+        if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
+            validate_mws_chat_messages(&public_messages)?;
+        }
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         body["stream"] = serde_json::json!(true);
         if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
@@ -3079,6 +3560,11 @@ impl LlmClient {
                 request = request.bearer_auth(token);
             }
         }
+        request = apply_aimlapi_attribution(
+            request,
+            self.config.provider.as_deref(),
+            &self.config.api_base,
+        );
         let response = request.send().await?;
         if !response.status().is_success() {
             let status = response.status();
@@ -3148,20 +3634,22 @@ impl LlmClient {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default();
                             if let Some(reasoning) = reasoning {
-                                if !reasoning_start {
-                                    reasoning_start = true;
-                                    full.push_str("<think>");
-                                    on_chunk("<think>");
+                                if include_reasoning {
+                                    if !reasoning_start {
+                                        reasoning_start = true;
+                                        full.push_str("<think>");
+                                        on_chunk("<think>");
+                                    }
+                                    full.push_str(reasoning);
+                                    on_chunk(reasoning);
+                                    generated_text.push_str(reasoning);
+                                    if !content.is_empty() {
+                                        reasoning_start = false;
+                                        full.push_str("</think>");
+                                        on_chunk("</think>");
+                                    }
                                 }
-                                full.push_str(reasoning);
-                                on_chunk(reasoning);
-                                generated_text.push_str(reasoning);
-                                if !content.is_empty() {
-                                    reasoning_start = false;
-                                    full.push_str("</think>");
-                                    on_chunk("</think>");
-                                }
-                            } else if reasoning_start && !content.is_empty() {
+                            } else if include_reasoning && reasoning_start && !content.is_empty() {
                                 reasoning_start = false;
                                 full.push_str("</think>");
                                 on_chunk("</think>");
@@ -3179,7 +3667,7 @@ impl LlmClient {
                                 }
                             }
                             if finish_reason == "length" && !length_notified {
-                                if reasoning_start {
+                                if include_reasoning && reasoning_start {
                                     reasoning_start = false;
                                     full.push_str("</think>");
                                     on_chunk("</think>");
@@ -3209,7 +3697,7 @@ impl LlmClient {
                 }
             }
         }
-        if reasoning_start {
+        if include_reasoning && reasoning_start {
             full.push_str("</think>");
             on_chunk("</think>");
         }
@@ -3266,12 +3754,20 @@ impl LlmClient {
                     .responses_tool_completion(messages, tools, generation)
                     .await;
             }
+            ChatProtocol::BaiduYiyan => {
+                anyhow::bail!(
+                    "BaiduYiyan chat models do not support native tool calling. Use an OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {BAIDU_CHAT_GUIDANCE}"
+                );
+            }
             ChatProtocol::OpenAi => {}
         }
         let public_messages = messages
             .iter()
             .map(openai_tool_history_message)
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
+            validate_mws_chat_messages(&public_messages)?;
+        }
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
         if !tools.is_empty() {
             let object = body
@@ -3333,6 +3829,11 @@ impl LlmClient {
                     &self.config.api_key,
                 ));
             }
+            request = apply_aimlapi_attribution(
+                request,
+                self.config.provider.as_deref(),
+                &self.config.api_base,
+            );
             let resp = request.send().await?;
             let status = resp.status();
             if status.is_success() {
@@ -5390,7 +5891,7 @@ pub fn rerank_model_for(
     // `model` used to be discarded (`let _ = model;`): the instance's rerank model
     // reached the endpoint only as a name the endpoint had to guess.
     let base = resolve_base_url(provider, api_base, "http://127.0.0.1:8899");
-    let mut reranker = crate::rerank::RemoteReranker::new(&base);
+    let mut reranker = crate::rerank::RemoteReranker::new(&base).with_provider(provider);
     if !api_key.is_empty() {
         reranker = reranker.with_api_key(api_key);
     }

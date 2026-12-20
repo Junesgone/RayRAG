@@ -251,6 +251,33 @@ pub(crate) fn page_box_sizes(doc: &Document) -> Vec<(u32, f64, f64)> {
     sizes
 }
 
+/// PDF page boxes keyed by 0-based page index, or an empty list when the
+/// payload is not a loadable PDF. Shared by remote OCR parsers whose position
+/// tags use the 72-DPI rendered page space.
+pub(crate) fn pdf_page_sizes(data: &[u8]) -> Vec<Option<(f64, f64)>> {
+    let document = match super::pdf_stream::load_document(data) {
+        Ok(document) => document,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Could not load PDF page boxes; OCR positions will use provider coordinates"
+            );
+            return Vec::new();
+        }
+    };
+    let sizes = page_box_sizes(&document);
+    let Some(max_page) = sizes.iter().map(|(number, _, _)| *number).max() else {
+        return Vec::new();
+    };
+    let mut output = vec![None; max_page as usize];
+    for (number, width, height) in sizes {
+        if number > 0 {
+            output[(number - 1) as usize] = Some((width, height));
+        }
+    }
+    output
+}
+
 /// Extract every text line, rejecting unreadable page streams before indexing.
 pub fn try_extract_positioned_lines(doc: &Document) -> crate::Result<Vec<PositionedLine>> {
     let mut lines = Vec::new();

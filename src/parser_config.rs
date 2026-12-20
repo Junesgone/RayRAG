@@ -4,85 +4,33 @@
 /// Normalize a layout_recognize value (parser_config_utils.py:20-36).
 ///
 /// Strings ending with `@mineru` / `@paddleocr` / `@opendataloader` /
-/// `@monkeyocrv2` / `@mistral ocr` are split: the part before `@` becomes
-/// the parser model name and the recognizer is set to "MinerU" /
-/// "PaddleOCR" / "OpenDataLoader" / "MonkeyOCRv2" / "Mistral OCR".
-/// Anything else passes through unchanged with a None model name.
+/// `@monkeyocrv2` / `@mistral ocr` / `@somark` select the canonical
+/// recognizer while the full original raw string stays as the parser model
+/// name. Upstream keeps all provider-instance segments because downstream
+/// `split_model_name` resolves the full composite name (see upstream
+/// `test_parser_config_utils_mistral.py`). Anything else passes through
+/// unchanged with a None model name.
 pub fn normalize_layout_recognizer(raw: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(layout_recognizer_raw) = raw else {
         return (None, None);
     };
     let lowered = layout_recognizer_raw.to_lowercase();
-    let (parser_model_name, layout_recognizer) = if lowered.ends_with("@mineru") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "MinerU",
-        )
-    } else if lowered.ends_with("@paddleocr") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "PaddleOCR",
-        )
-    } else if lowered.ends_with("@mistral ocr") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "Mistral OCR",
-        )
-    } else if lowered.ends_with("@monkeyocrv2") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "MonkeyOCRv2",
-        )
-    } else if lowered.ends_with("@opendataloader") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "OpenDataLoader",
-        )
-    } else if lowered.ends_with("@somark") {
-        (
-            Some(
-                layout_recognizer_raw
-                    .rsplit_once('@')
-                    .unwrap()
-                    .0
-                    .to_string(),
-            ),
-            "SoMark",
-        )
-    } else {
-        (None, layout_recognizer_raw)
-    };
-    (Some(layout_recognizer.to_string()), parser_model_name)
+    for (suffix, canonical) in [
+        ("@monkeyocrv2", "MonkeyOCRv2"),
+        ("@mineru", "MinerU"),
+        ("@paddleocr", "PaddleOCR"),
+        ("@opendataloader", "OpenDataLoader"),
+        ("@somark", "SoMark"),
+        ("@mistral ocr", "Mistral OCR"),
+    ] {
+        if lowered.ends_with(suffix) {
+            return (
+                Some(canonical.to_string()),
+                Some(layout_recognizer_raw.to_string()),
+            );
+        }
+    }
+    (Some(layout_recognizer_raw.to_string()), None)
 }
 
 /// Resolve a boolean layout_recognize to the canonical name

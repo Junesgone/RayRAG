@@ -258,7 +258,7 @@ impl MistralOcrClient {
         Ok(())
     }
 
-    async fn upload_document(&self, file_name: &str, data: &[u8]) -> Result<String> {
+    async fn upload_document(&self, file_name: &str, data: &[u8]) -> Result<(String, String)> {
         let part = reqwest::multipart::Part::bytes(data.to_vec())
             .file_name(file_name.to_owned())
             .mime_str("application/pdf")
@@ -317,7 +317,21 @@ impl MistralOcrClient {
         }
         .await;
 
-        // Best-effort cleanup, exactly like upstream's `finally` branch.
+        match signed {
+            Ok(url) => Ok((file_id, url)),
+            Err(error) => {
+                // Upstream `finally` still cleans up the uploaded file when
+                // fetching the signed URL fails; the original error wins.
+                self.delete_uploaded_file(&file_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Best-effort cleanup, exactly like upstream's `finally` branch. The
+    /// caller invokes this only after OCR has finished (success or failure),
+    /// so the signed URL stays valid while the OCR service downloads it.
+    async fn delete_uploaded_file(&self, file_id: &str) {
         match self
             .client
             .delete(format!("{}/files/{file_id}", self.config.base_url))
@@ -338,7 +352,6 @@ impl MistralOcrClient {
             }
             _ => {}
         }
-        signed
     }
 
     fn ocr_payload(&self, document: &Value, pages: Option<&[u32]>) -> Value {
@@ -403,20 +416,33 @@ impl MistralOcrClient {
             None
         };
 
-        let document = if data.len() <= self.config.inline_max_bytes {
+        let (document, uploaded_file) = if data.len() <= self.config.inline_max_bytes {
             let encoded = BASE64_STANDARD.encode(data);
-            json!({
-                "type": "document_url",
-                "document_url": format!("data:application/pdf;base64,{encoded}"),
-            })
+            (
+                json!({
+                    "type": "document_url",
+                    "document_url": format!("data:application/pdf;base64,{encoded}"),
+                }),
+                None,
+            )
         } else {
-            let signed = self.upload_document(file_name, data).await?;
-            json!({"type": "document_url", "document_url": signed})
+            let (file_id, signed) = self.upload_document(file_name, data).await?;
+            (
+                json!({"type": "document_url", "document_url": signed}),
+                Some(file_id),
+            )
         };
-        let payload = self.ocr_payload(&document, pages.as_deref());
-        let response = self.post_ocr(&payload).await?;
-        let page_sizes = pdf_page_sizes(data);
-        convert_response_with_sizes(&response, self.config.keep_header_footer, &page_sizes)
+        let result = async {
+            let payload = self.ocr_payload(&document, pages.as_deref());
+            let response = self.post_ocr(&payload).await?;
+            let page_sizes = pdf_page_sizes(data);
+            convert_response_with_sizes(&response, self.config.keep_header_footer, &page_sizes)
+        }
+        .await;
+        if let Some(file_id) = uploaded_file {
+            self.delete_uploaded_file(&file_id).await;
+        }
+        result
     }
 }
 
@@ -556,27 +582,7 @@ fn page_dimensions(page: &Value) -> Option<(f64, f64)> {
 /// loadable PDF (the OCR text is still useful; only positions stay in the
 /// provider coordinate space).
 fn pdf_page_sizes(data: &[u8]) -> Vec<Option<(f64, f64)>> {
-    let document = match crate::parser::pdf_stream::load_document(data) {
-        Ok(document) => document,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "Mistral OCR could not load the PDF page boxes; OCR positions will use provider coordinates"
-            );
-            return Vec::new();
-        }
-    };
-    let sizes = crate::parser::pdf_text::page_box_sizes(&document);
-    let Some(max_page) = sizes.iter().map(|(number, _, _)| *number).max() else {
-        return Vec::new();
-    };
-    let mut output = vec![None; max_page as usize];
-    for (number, width, height) in sizes {
-        if number > 0 {
-            output[(number - 1) as usize] = Some((width, height));
-        }
-    }
-    output
+    crate::parser::pdf_text::pdf_page_sizes(data)
 }
 
 fn block_bbox(block: &Value) -> Option<[f64; 4]> {

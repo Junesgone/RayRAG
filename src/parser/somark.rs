@@ -560,7 +560,8 @@ impl SoMarkClient {
             .get("keep_header_footer")
             .copied()
             .unwrap_or(false);
-        convert_somark_pages(pages, keep_header_footer)
+        let page_sizes = crate::parser::pdf_text::pdf_page_sizes(data);
+        convert_somark_pages_with_sizes(pages, keep_header_footer, &page_sizes)
     }
 
     fn effective_options(&self, options: Option<&SoMarkRequestOptions>) -> EffectiveOptions {
@@ -758,6 +759,14 @@ fn somark_upload_name(file_name: &str) -> String {
 }
 
 fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoMarkOutput> {
+    convert_somark_pages_with_sizes(pages, keep_header_footer, &[])
+}
+
+fn convert_somark_pages_with_sizes(
+    pages: &[Value],
+    keep_header_footer: bool,
+    page_sizes: &[Option<(f64, f64)>],
+) -> Result<SoMarkOutput> {
     let mut sections = Vec::new();
     let mut image_sequence = 0_usize;
     for page in pages {
@@ -767,6 +776,11 @@ fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoM
                 .as_i64()
                 .ok_or_else(|| anyhow::anyhow!("SoMark page_num must be an integer"))?,
         };
+        let target_size = page_sizes
+            .get(page_index.max(0) as usize)
+            .copied()
+            .flatten();
+        let page_size = somark_page_size(page);
         let Some(blocks) = page.get("blocks").and_then(Value::as_array) else {
             continue;
         };
@@ -789,7 +803,8 @@ fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoM
                 if bbox.is_none_or(|bbox| bbox.len() != 4) {
                     continue;
                 }
-                let line_tag = somark_line_tag(page_index, block.get("bbox"))?;
+                let line_tag =
+                    somark_line_tag(page_index, block.get("bbox"), page_size, target_size)?;
                 image_sequence += 1;
                 let caption = block
                     .get("content")
@@ -822,7 +837,8 @@ fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoM
             if content.is_empty() {
                 continue;
             }
-            let line_tag = somark_line_tag(page_index, block.get("bbox"))?;
+            let line_tag =
+                somark_line_tag(page_index, block.get("bbox"), page_size, target_size)?;
             sections.push(if internal_type == "table" {
                 format!("<!--TABLE_START-->\n{content}{line_tag}\n<!--TABLE_END-->")
             } else {
@@ -841,7 +857,28 @@ fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoM
     })
 }
 
-fn somark_line_tag(page_index: i64, bbox: Option<&Value>) -> Result<String> {
+fn somark_page_size(page: &Value) -> Option<(f64, f64)> {
+    let size = page.get("page_size")?;
+    let width = size.get("w").and_then(value_f64)?;
+    let height = size.get("h").and_then(value_f64)?;
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some((width, height))
+}
+
+fn value_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn somark_line_tag(
+    page_index: i64,
+    bbox: Option<&Value>,
+    page_size: Option<(f64, f64)>,
+    target_size: Option<(f64, f64)>,
+) -> Result<String> {
     let mut coordinates = [0.0_f64; 4];
     if let Some(value) = bbox
         && !value.is_null()
@@ -863,6 +900,17 @@ fn somark_line_tag(page_index: i64, bbox: Option<&Value>) -> Result<String> {
     }
     if top > bottom {
         std::mem::swap(&mut top, &mut bottom);
+    }
+    if let (Some((src_w, src_h)), Some((page_w, page_h))) = (page_size, target_size)
+        && src_w > 0.0
+        && src_h > 0.0
+        && page_w > 0.0
+        && page_h > 0.0
+    {
+        left = (left / src_w) * page_w;
+        right = (right / src_w) * page_w;
+        top = (top / src_h) * page_h;
+        bottom = (bottom / src_h) * page_h;
     }
     Ok(format!(
         "@@{}\t{left:.1}\t{right:.1}\t{top:.1}\t{bottom:.1}##",

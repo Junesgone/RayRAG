@@ -345,6 +345,21 @@ fn base_has_version_segment(base_url: &str) -> bool {
     })
 }
 
+/// Upstream LocalAIRerank keeps a full /rerank endpoint, otherwise
+/// urljoin(base_url, "/rerank") replaces the base path with /rerank.
+fn localai_rerank_endpoint(base_url: &str) -> String {
+    if base_url.to_ascii_lowercase().contains("/rerank") {
+        return base_url.to_string();
+    }
+    match base_url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}/rerank")
+        }
+        None => format!("{}/rerank", base_url.trim_end_matches('/')),
+    }
+}
+
 /// Sends POST to the provider endpoint, asking it to score **every** document
 /// with `top_n = documents.len()`; the caller sorts and truncates to top-k.
 /// Out-of-range scores (NVIDIA logits, raw cosine similarities) are min-max
@@ -470,6 +485,10 @@ impl RemoteReranker {
             || base.contains("/retrieval/nvidia")
             || model.starts_with("nvidia/")
             || model.starts_with("nv-")
+            || self
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("NVIDIA"))
         {
             RerankProtocol::Nvidia
         } else {
@@ -528,6 +547,29 @@ impl RemoteReranker {
         if self.base_url.ends_with("/rerank") {
             return self.base_url.clone();
         }
+        let provider = self
+            .provider
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let lower_base = self.base_url.to_ascii_lowercase();
+        // Upstream GiteeRerank defaults to the Moark endpoint while the
+        // shared GiteeAI provider preset base still points at ai.gitee.com.
+        if provider == "giteeai" && (lower_base.is_empty() || lower_base.contains("ai.gitee.com")) {
+            return "https://api.moark.com/v1/rerank".to_string();
+        }
+        // Upstream LocalAIRerank uses urljoin(base_url, "/rerank"), which
+        // resolves to the origin's /rerank path unless a full endpoint is given.
+        if provider == "localai" {
+            return localai_rerank_endpoint(&self.base_url);
+        }
+        // Upstream GreenPTRerank appends /rerank to the configured base.
+        if (provider == "greenpt" || lower_base.contains("greenpt.ai"))
+            && !lower_base.ends_with("/rerank")
+        {
+            return format!("{}/rerank", self.base_url.trim_end_matches('/'));
+        }
         if self.protocol() == RerankProtocol::HuggingFace {
             // Upstream HuggingfaceRerank appends "/rerank" directly to the base.
             return format!("{}/rerank", self.base_url);
@@ -545,16 +587,21 @@ impl RemoteReranker {
         if self.base_url.ends_with("/reranking") || self.base_url.ends_with("/rerank") {
             return self.base_url.clone();
         }
-        let base = if self.base_url.is_empty() {
-            "https://ai.api.nvidia.com/v1/retrieval/nvidia/".to_string()
+        // Upstream NvidiaRerank defaults to NVIDIA's retrieval host; the shared
+        // NVIDIA provider preset base points at integrate.api.nvidia.com (chat/embed).
+        let configured = self.base_url.trim().trim_end_matches('/');
+        let base = if configured.is_empty()
+            || configured.to_ascii_lowercase().contains("integrate.api.nvidia.com")
+        {
+            "https://ai.api.nvidia.com/v1/retrieval/nvidia".to_string()
         } else {
-            format!("{}/", self.base_url.trim_end_matches('/'))
+            configured.to_string()
         };
         match self.model.as_deref() {
             Some("nvidia/nv-rerankqa-mistral-4b-v3") => {
-                format!("{base}nv-rerankqa-mistral-4b-v3/reranking")
+                format!("{base}/nv-rerankqa-mistral-4b-v3/reranking")
             }
-            _ => format!("{base}reranking"),
+            _ => format!("{base}/reranking"),
         }
     }
 

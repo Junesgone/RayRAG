@@ -32,6 +32,8 @@ struct EmbedRequest {
     model: String,
     input: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    encoding_format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     input_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drop_params: Option<bool>,
@@ -348,7 +350,11 @@ impl OpenAIEmbedder {
             crate::azure_openai::embeddings_endpoint(&self.api_base, &self.model, &self.api_key);
         let req = EmbedRequest {
             model: self.model.clone(),
-            input: texts.iter().map(|t| t.to_string()).collect(),
+            input: texts
+                .iter()
+                .map(|text| truncate_embedding_tokens(text, 8191))
+                .collect(),
+            encoding_format: Some("float"),
             input_type: None,
             drop_params: None,
             provider: None,
@@ -486,6 +492,9 @@ impl OpenAIEmbedder {
         let mut ordered = Vec::with_capacity(texts.len());
         let mut dimension = None;
         for text in texts {
+            // Upstream BedrockEmbed truncates every input to DEFAULT_MAX_TOKENS
+            // (8192) before invoking the model.
+            let text = truncate_embedding_tokens(text, 8192);
             let body = if is_amazon {
                 serde_json::json!({"inputText": text})
             } else {
@@ -703,8 +712,18 @@ impl OpenAIEmbedder {
     }
 
     fn is_siliconflow_provider(provider: Option<&str>, api_base: &str) -> bool {
-        provider.is_some_and(|name| name.eq_ignore_ascii_case("SILICONFLOW"))
-            || api_base.to_ascii_lowercase().contains("api.siliconflow.cn")
+        // Upstream NovitaEmbed/GiteeEmbed inherit SILICONFLOWEmbed's request
+        // shape (blank-input whitelist, encoding_format float, bge truncation);
+        // siliconflow_intl is the international host variant.
+        let provider_match = provider.is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("siliconflow") || lower == "giteeai" || lower == "novitaai"
+        });
+        let base = api_base.to_ascii_lowercase();
+        provider_match
+            || base.contains("siliconflow")
+            || base.contains("ai.gitee.com")
+            || base.contains("api.novita.ai")
     }
 
     fn uses_dashscope_embed(&self) -> bool {
@@ -724,8 +743,101 @@ impl OpenAIEmbedder {
         is_perplexity_embed_base(&self.api_base, self.provider.as_deref())
     }
 
+    fn uses_volcengine_embed(&self) -> bool {
+        self.provider
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("VolcEngine"))
+            || is_volcengine_embed_base(&self.api_base)
+    }
+
     fn uses_nvidia_embed(&self) -> bool {
         is_nvidia_embed_base(&self.api_base, self.provider.as_deref())
+    }
+
+    /// Token budget applied to each input before an OpenAI-compatible
+    /// embeddings request, mirroring upstream per-provider truncation.
+    /// Local servers (LocalAI/LM-Studio/Xinference, and local bases without a
+    /// provider hint) are left untouched because upstream local classes do
+    /// not truncate client-side.
+    fn embed_truncate_limit(&self) -> Option<usize> {
+        let provider = self
+            .provider
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if provider == "zhipu-ai" || is_zhipu_embed_base(&self.api_base) {
+            return Some(match self.model.trim().to_ascii_lowercase().as_str() {
+                "embedding-2" => 512,
+                "embedding-3" => 3072,
+                _ => 8192,
+            });
+        }
+        if provider == "gemini" || is_gemini_embed_base(&self.api_base) {
+            return Some(2048);
+        }
+        if provider == "mistral" || is_mistral_embed_base(&self.api_base) {
+            return Some(8192);
+        }
+        // Upstream VoyageEmbed never truncates client-side (32k models).
+        if provider.contains("voyage") || is_voyage_embed_base(&self.api_base) {
+            return None;
+        }
+        if matches!(
+            provider.as_str(),
+            "localai" | "lm-studio" | "xinference" | "llmman"
+        )
+            || (self.provider.is_none()
+                && crate::common::cmd_timeout::is_local_model_endpoint(&self.api_base))
+        {
+            return None;
+        }
+        Some(8191)
+    }
+
+    /// Whether the configured provider accepts upstream's explicit
+    /// encoding_format float field. Local engines and Zhipu/Mistral use SDK
+    /// shapes that omit the field upstream.
+    fn sends_encoding_format(&self) -> bool {
+        let provider = self
+            .provider
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "zhipu-ai" | "mistral" | "gemini" | "localai" | "lm-studio" | "xinference" | "llmman"
+        ) || is_zhipu_embed_base(&self.api_base)
+            || is_mistral_embed_base(&self.api_base)
+            || is_gemini_embed_base(&self.api_base)
+            || provider.contains("voyage")
+            || is_voyage_embed_base(&self.api_base)
+            || provider == "mws"
+            || crate::mws::normalize_mws_project_url(Some(&self.api_base)).is_ok()
+        {
+            return false;
+        }
+        if self.provider.is_none()
+            && crate::common::cmd_timeout::is_local_model_endpoint(&self.api_base)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Model id sent on the wire: Gemini native SDK receives embedding model
+    /// ids without the models/ prefix (upstream GeminiEmbed).
+    fn embed_request_model(&self) -> String {
+        let provider = self.provider.as_deref().unwrap_or_default();
+        if provider.eq_ignore_ascii_case("Gemini") || is_gemini_embed_base(&self.api_base) {
+            return self
+                .model
+                .strip_prefix("models/")
+                .unwrap_or(&self.model)
+                .to_string();
+        }
+        self.model.clone()
     }
 
     /// Resolve the DashScope native text-embedding endpoint from the configured
@@ -783,9 +895,18 @@ impl OpenAIEmbedder {
                     texts: batch
                         .iter()
                         .map(|text| {
-                            let cleaned = Self::truncate_embedding_text(text, 8192);
-                            let truncated: String = cleaned.chars().take(2048).collect();
-                            truncated
+                            let cleaned = if text.trim().is_empty() {
+                                " ".to_string()
+                            } else {
+                                (*text).to_string()
+                            };
+                            if text_type == "query" {
+                                // Upstream encode_queries slices the query text to
+                                // 2048 characters, while encode() token-truncates.
+                                Self::truncate_embedding_text(&cleaned, 2048)
+                            } else {
+                                truncate_embedding_tokens(&cleaned, 2048)
+                            }
                         })
                         .collect(),
                 },
@@ -871,16 +992,16 @@ impl OpenAIEmbedder {
 
     /// SiliconFlow embeddings (upstream SILICONFLOWEmbed): normalize the base
     /// to /embeddings, whitelist blank inputs to a single space, truncate
-    /// BAAI bge-large (256 tokens) / bge-m3 (4096 tokens) with an approximate
-    /// four-characters-per-token budget and send encoding_format float.
+    /// BAAI bge-large (256 tokens) / bge-m3 (4096 tokens) by token count and
+    /// send encoding_format float.
     async fn embed_siliconflow(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let url = Self::siliconflow_embed_url(&self.api_base);
-        let max_chars = if self.model.ends_with("bge-large-zh-v1.5")
+        let max_tokens = if self.model.ends_with("bge-large-zh-v1.5")
             || self.model.ends_with("bge-large-en-v1.5")
         {
-            1024
+            256
         } else if self.model == "BAAI/bge-m3" || self.model == "Pro/BAAI/bge-m3" {
-            16384
+            4096
         } else {
             usize::MAX
         };
@@ -888,7 +1009,18 @@ impl OpenAIEmbedder {
             model: self.model.clone(),
             input: texts
                 .iter()
-                .map(|text| Self::truncate_embedding_text(text, max_chars))
+                .map(|text| {
+                    let cleaned = if text.trim().is_empty() {
+                        " ".to_string()
+                    } else {
+                        (*text).to_string()
+                    };
+                    if max_tokens == usize::MAX {
+                        cleaned
+                    } else {
+                        truncate_embedding_tokens(&cleaned, max_tokens)
+                    }
+                })
                 .collect(),
             encoding_format: "float",
         };
@@ -1103,6 +1235,67 @@ impl OpenAIEmbedder {
             );
         }
         Ok(vectors)
+    }
+
+    /// VolcEngine/Doubao embeddings (upstream VolcEngineEmbed): the Ark
+    /// multimodal endpoint accepts one text item per request at
+    /// {base}/embeddings/multimodal; the key is either a JSON object with
+    /// ark_api_key or a plain API key.
+    async fn embed_volcengine(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = volcengine_embed_url(&self.api_base);
+        let key = volcengine_api_key(&self.api_key);
+        let mut ordered = Vec::with_capacity(texts.len());
+        let mut dimension = None;
+        for (index, text) in texts.iter().enumerate() {
+            let request = serde_json::json!({
+                "model": self.model.as_str(),
+                "input": [{"type": "text", "text": text}],
+            });
+            let response = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "VolcEngine embedding request for input {index} failed: {}. {GUIDANCE}",
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            let body: Value = crate::common::cmd_timeout::read_json_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "VolcEngine embedding API",
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "VolcEngine embedding API response could not be read as JSON (HTTP {status}): {error}. {GUIDANCE}"
+                )
+            })?;
+            if !status.is_success() {
+                let message = body
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("error").and_then(Value::as_str))
+                    .or_else(|| body.get("message").and_then(Value::as_str))
+                    .unwrap_or("Unknown error");
+                anyhow::bail!("VolcEngine embedding API error ({status}): {message}. {GUIDANCE}");
+            }
+            let vector = parse_volcengine_embedding(&body)
+                .map_err(|error| anyhow::anyhow!("{error}. {GUIDANCE}"))?;
+            if vector.len() != *dimension.get_or_insert(vector.len()) {
+                anyhow::bail!(
+                    "VolcEngine embedding API returned inconsistent vector dimensions at input {index}. {GUIDANCE}"
+                );
+            }
+            ordered.push(vector);
+        }
+        Ok(ordered)
     }
 
     pub fn new(api_base: &str, api_key: &str, model: &str) -> Self {
@@ -1369,6 +1562,46 @@ fn host_matches(api_base: &str, domain: &str) -> bool {
         host == domain.to_ascii_lowercase()
             || host.ends_with(&format!(".{}", domain.to_ascii_lowercase()))
     })
+}
+
+fn is_volcengine_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "volces.com")
+}
+
+/// Approximate tiktoken truncation for embedding inputs (upstream
+/// `common.token_utils.truncate`): binary-search the longest character prefix
+/// whose token count fits the budget.
+pub(crate) fn truncate_embedding_tokens(input: &str, max_tokens: usize) -> String {
+    if crate::chunk::tokenizer::token_count(input) <= max_tokens {
+        return input.to_string();
+    }
+    if max_tokens == 0 {
+        return String::new();
+    }
+    let mut low = 0usize;
+    let mut high = input.chars().count();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let prefix: String = input.chars().take(mid).collect();
+        if crate::chunk::tokenizer::token_count(&prefix) <= max_tokens {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    input.chars().take(low).collect()
+}
+
+fn is_zhipu_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "bigmodel.cn")
+}
+
+fn is_gemini_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "generativelanguage.googleapis.com")
+}
+
+fn is_mistral_embed_base(api_base: &str) -> bool {
+    host_matches(api_base, "mistral.ai")
 }
 
 fn is_dashscope_embed_base(api_base: &str) -> bool {
@@ -1680,11 +1913,30 @@ fn parse_replicate_embedding_output(output: &Value) -> Result<Vec<Vec<f32>>> {
 /// Append `/embeddings` unless the configured base URL already points at the
 /// embeddings endpoint (upstream provider bases often include it).
 fn embeddings_endpoint(api_base: &str) -> String {
-    let api_base = crate::url_utils::normalize_gemini_openai_base(api_base);
-    if api_base.ends_with("/embeddings") {
-        api_base
+    embeddings_endpoint_for(None, api_base)
+}
+
+/// Build the embeddings URL like upstream's OpenAI-compatible classes:
+/// Gemini bases move onto `/v1beta/openai`, a base already ending in
+/// `/embeddings` is kept as-is, and `ensure_v1` applies to known providers or
+/// remote bases (local bases without a provider hint keep the bare
+/// `/embeddings` path used by llama.cpp and existing local deployments).
+fn embeddings_endpoint_for(provider: Option<&str>, api_base: &str) -> String {
+    let normalized = crate::url_utils::normalize_gemini_openai_base(api_base.trim().trim_end_matches('/'));
+    if normalized.ends_with("/embeddings") {
+        return normalized;
+    }
+    let ensure_version = provider.is_some()
+        || !crate::common::cmd_timeout::is_local_model_endpoint(&normalized);
+    let base = if ensure_version {
+        crate::url_utils::ensure_v1(&normalized)
     } else {
-        format!("{api_base}/embeddings")
+        normalized
+    };
+    if base.ends_with("/embeddings") {
+        base
+    } else {
+        format!("{base}/embeddings")
     }
 }
 
@@ -1848,6 +2100,9 @@ impl Embedder for OpenAIEmbedder {
                 return self.embed_tei_at(&url, texts).await;
             }
         }
+        if self.uses_volcengine_embed() {
+            return self.embed_volcengine(texts).await;
+        }
         if self.uses_dashscope_embed() {
             return self.embed_dashscope(texts, "document").await;
         }
@@ -1939,7 +2194,7 @@ impl OpenAIEmbedder {
     ) -> Result<Vec<Vec<f32>>> {
         // An MWS project root routes through the provider's `/openai/v1` gateway.
         let url = crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1/embeddings")
-            .unwrap_or_else(|| embeddings_endpoint(&self.api_base));
+            .unwrap_or_else(|| embeddings_endpoint_for(self.provider.as_deref(), &self.api_base));
         if crate::mws::mws_endpoint_if_project(&self.api_base, "openai/v1").is_some() {
             crate::mws::require_mws_token(Some(&self.api_key))?;
         }
@@ -1949,9 +2204,18 @@ impl OpenAIEmbedder {
             self.provider.as_deref(),
             &self.api_key,
         );
+        let truncate_limit = self.embed_truncate_limit();
+        let input: Vec<String> = texts
+            .iter()
+            .map(|text| match truncate_limit {
+                Some(max_tokens) => truncate_embedding_tokens(text, max_tokens),
+                None => (*text).to_string(),
+            })
+            .collect();
         let req = EmbedRequest {
-            model: self.model.clone(),
-            input: texts.iter().map(|t| t.to_string()).collect(),
+            model: self.embed_request_model(),
+            input,
+            encoding_format: self.sends_encoding_format().then_some("float"),
             input_type,
             drop_params: openrouter.then_some(true),
             provider: provider_order.map(|order| {
@@ -2038,6 +2302,53 @@ struct SiliconFlowEmbedRequest {
     model: String,
     input: Vec<String>,
     encoding_format: &'static str,
+}
+
+/// Ark multimodal embeddings endpoint: configured base is `.../api/v3`, so the
+/// path is appended once (a full endpoint is preserved).
+fn volcengine_embed_url(api_base: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return "https://ark.cn-beijing.volces.com/api/v3/embeddings/multimodal".to_string();
+    }
+    if base.ends_with("/embeddings/multimodal") {
+        return base.to_string();
+    }
+    format!("{base}/embeddings/multimodal")
+}
+
+/// VolcEngine credentials: JSON object with `ark_api_key` or a plain key.
+fn volcengine_api_key(api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(object)) => object
+            .get("ark_api_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Parse VolcEngine `data` (list or object) into its single embedding vector.
+fn parse_volcengine_embedding(body: &Value) -> Result<Vec<f32>> {
+    use anyhow::{Context, bail};
+    let data = body
+        .get("data")
+        .context("VolcEngine embedding response is missing data")?;
+    let item = match data {
+        Value::Array(items) => items
+            .first()
+            .context("VolcEngine embedding response has empty data")?,
+        Value::Object(_) => data,
+        _ => bail!("VolcEngine embedding response data has an unexpected type"),
+    };
+    let embedding = item
+        .get("embedding")
+        .context("VolcEngine embedding response item is missing embedding")?;
+    flatten_embedding(embedding)
+        .context("VolcEngine embedding response has an invalid or empty vector")
 }
 
 /// Parse DashScope output.embeddings into vectors ordered by text_index.

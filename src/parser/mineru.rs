@@ -687,10 +687,12 @@ fn convert_content_list_with_images(
             "header" | "footer" | "page_number" | "discarded" => continue,
             _ => continue,
         };
-        let section = if table_enable {
-            section.trim().to_owned()
-        } else {
+        // Upstream only flattens table HTML when table extraction is disabled;
+        // sanitizing text/code/equation blocks would corrupt valid content.
+        let section = if content_type == "table" && !table_enable {
             sanitize_section_text(&section)?
+        } else {
+            section.trim().to_owned()
         };
         let image_key = output
             .get("img_path")

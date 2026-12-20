@@ -1440,19 +1440,23 @@ pub mod misc_utils {
 
 /// `common/parser_config_utils.py` — `normalize_layout_recognizer`.
 pub mod parser_config_utils {
-    /// `normalize_layout_recognizer` — `"<model>@mineru"` (and friends) split
-    /// into `(canonical recognizer, model name)`; anything else passes through
-    /// unchanged with `None`.
+    /// `normalize_layout_recognizer` — `"<model>@<provider>"` (and friends)
+    /// resolve to `(canonical recognizer, full raw model name)`. The full raw
+    /// string (including every provider-instance segment) is preserved because
+    /// downstream `split_model_name` resolves the complete composite name;
+    /// anything else passes through unchanged with `None`.
     pub fn normalize_layout_recognizer(raw: &str) -> (String, Option<String>) {
         let lowered = raw.to_ascii_lowercase();
         for (suffix, canonical) in [
+            ("@monkeyocrv2", "MonkeyOCRv2"),
             ("@mineru", "MinerU"),
             ("@paddleocr", "PaddleOCR"),
             ("@opendataloader", "OpenDataLoader"),
+            ("@somark", "SoMark"),
+            ("@mistral ocr", "Mistral OCR"),
         ] {
             if lowered.ends_with(suffix) {
-                let model = raw.rsplit_once('@').map(|(model, _)| model.to_string());
-                return (canonical.to_string(), model);
+                return (canonical.to_string(), Some(raw.to_string()));
             }
         }
         (raw.to_string(), None)

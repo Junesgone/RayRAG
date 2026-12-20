@@ -2,6 +2,50 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.131] - 2026-12-20
+
+Second multi-agent batch: parser model-name parity, BaiduYiyan protocol, embedding truncation and UI dead-link fixes.
+
+### Parser
+
+- **Layout model names**: parser_config/common helpers keep the full raw
+  `model@provider` string for all supported suffixes (monkeyocrv2/mineru/
+  paddleocr/opendataloader/somark/mistral), matching v0.27.2.
+- **Document extraction**: Docling concatenates all `documents[]` and only
+  falls back to `json_content.md_content` when globally empty; Mistral OCR
+  deletes uploads after OCR; SoMark rescales bboxes to PDF page boxes; MinerU
+  only cleans table blocks when `table_enable=false`.
+
+### LLM / providers
+
+- **BaiduYiyan native chat**: OAuth/access-token auth, WenxinWorkshop chat
+  paths, system/penalty/stream handling and explicit tool-unsupported errors.
+- **Provider parity**: AIMLAPI attribution headers, Hubris/Synthorai fixed
+  bases, LeptonAI per-model bases, GPUStack `urljoin(v1)`, `ensure_v1` for
+  OpenAI-compatible chat URLs, QwQ streaming fallback, MWS strict messages.
+- **Wiring**: `rerank_model_for` forwards the provider; tenant embedders
+  forward provider labels; OpenRouter JSON keys retain `provider_order`.
+
+### Embedding / rerank
+
+- **Embedding**: `encoding_format`, `ensure_v1`, provider token truncation
+  limits, VolcEngine native multimodal embeddings, Azure/Gemini/Zhipu/Mistral/
+  SiliconFlow/GiteeAI/Novita details.
+- **Rerank**: NVIDIA native protocol from provider/base, GiteeAI Moark endpoint,
+  LocalAI/GreenPT endpoint rules.
+
+### UI
+
+- **Dead links**: `/chats/share` without id, `/chunk` segment links without
+  document, `/memories` and home memory cards now route to
+  `/memory/memory-message/{id}`; `/api-docs` tables scroll inside cards.
+- **Mobile**: 360px overflow fixed for datasets/searches/memories toolbars,
+  agent canvas/explore panes.
+
+### Verification
+
+- **Tests**: full library suite **2,850 passed / 0 failed** (34 ignored).
+
 ## [0.130.130] - 2026-12-20
 
 Multi-agent compatibility batch: parser, LLM, embedding/rerank and UI parity.

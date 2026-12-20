@@ -146,9 +146,10 @@ pub fn normalize_provider_api_key(
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let field = match dialect {
         ProviderDialect::VolcEngine => "ark_api_key",
-        ProviderDialect::OpenRouter | ProviderDialect::NewApi | ProviderDialect::Replicate => {
-            "api_key"
-        }
+        // OpenRouter JSON keys also carry optional provider_order routing; keep
+        // the object intact so LlmClient can extract both values.
+        ProviderDialect::OpenRouter => return Some(key),
+        ProviderDialect::NewApi | ProviderDialect::Replicate => "api_key",
         _ => return Some(key),
     };
     normalize_json_secret(&key, field)

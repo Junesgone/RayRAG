@@ -6804,6 +6804,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/kbs", get(crate::web::kbs_page))
         .route("/kbs/{id}", get(crate::web::kb_detail_page))
         .route("/datasets", get(crate::web::datasets_alias))
+        .route("/dataset", get(|| async { axum::response::Redirect::permanent("/datasets") }))
         .route("/dataset/{tab}/{id}", get(crate::web::dataset_tab_page))
         .route("/search", get(crate::web::search_page))
         .route("/search/{search_id}", get(crate::web::search_page_with_id))

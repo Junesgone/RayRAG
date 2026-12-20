@@ -393,29 +393,35 @@ impl DoclingResponse {
                 docs.push(document);
             }
         }
+        let mut parts = Vec::new();
         for document in docs {
             if let Some(markdown) = document.md_content.as_deref() {
                 if !markdown.trim().is_empty() {
-                    return markdown.to_owned();
+                    parts.push(markdown.to_owned());
+                    continue;
                 }
             }
             if let Some(text) = document.text_content.as_deref() {
                 if !text.trim().is_empty() {
-                    return text.to_owned();
+                    parts.push(text.to_owned());
+                    continue;
                 }
             }
-            if let Some(markdown) = document
+            // Upstream only consults `json_content.md_content` while no
+            // sections have been collected yet (global `not sections`).
+            if parts.is_empty()
+                && let Some(markdown) = document
                 .json_content
                 .as_ref()
                 .and_then(|value| value.get("md_content"))
                 .and_then(Value::as_str)
             {
                 if !markdown.trim().is_empty() {
-                    return markdown.to_owned();
+                    parts.push(markdown.to_owned());
                 }
             }
         }
-        String::new()
+        parts.join("\n\n")
     }
 }
 
