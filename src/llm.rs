@@ -1278,6 +1278,24 @@ fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_js
 /// and top_p together (upstream drops top_p), while Opus 4.7+/Sonnet 5/
 /// Fable/Mythos reject every sampling parameter. Mirrors
 /// `_apply_claude_sampling_policy` for Anthropic Messages and Bedrock Converse.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.contains("gpt-5")
+        || leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+}
+
+fn apply_responses_sampling_policy(model: &str, body: &mut serde_json::Value) {
+    if is_openai_reasoning_model(model)
+        && let Some(object) = body.as_object_mut()
+    {
+        object.remove("temperature");
+        object.remove("top_p");
+    }
+}
+
 fn parse_claude_version(lower: &str) -> Option<(i64, i64)> {
     fn leading_digits(text: &str) -> (usize, Option<i64>) {
         let count = text
@@ -1473,12 +1491,7 @@ fn build_responses_request_body(
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
-    if config.model.to_ascii_lowercase().contains("gpt-5") {
-        if let Some(object) = body.as_object_mut() {
-            object.remove("temperature");
-            object.remove("top_p");
-        }
-    }
+    apply_responses_sampling_policy(&config.model, &mut body);
     if let Some(instructions) = instructions {
         body["instructions"] = serde_json::Value::String(instructions);
     }
@@ -1874,6 +1887,7 @@ fn build_responses_tool_request_body(
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    apply_responses_sampling_policy(&config.model, &mut body);
     if let Some(instructions) = instructions {
         body["instructions"] = serde_json::Value::String(instructions);
     }

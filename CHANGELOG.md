@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.124] - 2026-12-20
+
+Responses API tool requests follow the same reasoning-model sampling policy.
+
+### Responses tool sampling
+
+- **GPT-5 / o-series**: `build_responses_tool_request_body` now applies the
+  same `temperature`/`top_p` removal as the non-tool Responses and chat
+  builders for GPT-5 and o1/o3/o4 models, via a shared helper.
+- **Tests**: extended the policy test with a Responses tool body assertion
+  (no sampling fields, `max_output_tokens` and mapped tool name kept); full
+  library suite 2,800 passed.
+
 ## [0.130.123] - 2026-12-20
 
 OpenAI o-series requests drop unsupported sampling fields.
