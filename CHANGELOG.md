@@ -2,6 +2,40 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.135] - 2026-12-20
+
+Fifth multi-agent batch: LocalLLM Jina gRPC, PDF mixed-width CMap/usecmap, hover polish and coverage notes.
+
+### LocalLLM Jina gRPC
+
+- **LocalLLM**: plaintext h2c gRPC client (`/jina.JinaSingleDocumentRequestRPC/stream_doc`)
+  with hand-encoded docarray v2 protobuf, `/chat` and `/stream` modes,
+  cumulative-to-incremental streaming, trailers/status errors, 32MiB frame
+  limit and flow-control release. Detects provider `LocalLLM` or `grpc://` base;
+  TLS bases report a clear error; tool calls report unsupported.
+
+### PDF text extraction
+
+- **Mixed-width CMap**: 1–4 byte codespaces with rectangular matching and
+  shortest-width segmentation; embedded Type0 `/Encoding` CMap codespace/
+  `cidchar`/`cidrange` support; `/Name usecmap` and `/UseCMap` (Name or
+  embedded Stream) recursion with cycle/depth guards; common predefined
+  encodings; unknown external Adobe CMap names tolerated.
+- **Diagnostics**: codespace failures include the font resource name and page
+  context.
+
+### UI and docs
+
+- **UI polish**: `.btn` focus-visible/disabled/hover feedback, ghost buttons,
+  explore More hover hit-area; removed duplicate chat settings toggles and a
+  stray `>` button label.
+- **Coverage notes**: refreshed all 10 partial row descriptions with current
+  implementations and remaining gaps; PDF CMap note updated.
+
+### Verification
+
+- **Tests**: full library suite **2,899 passed / 0 failed** (34 ignored).
+
 ## [0.130.134] - 2026-12-20
 
 Chat-to-model streaming avoids blocking sends inside the async runtime.

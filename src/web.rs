@@ -4567,7 +4567,7 @@ function toggleChunkOptions(){var m=document.getElementById('chunkMethod').value
 <header style='display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap'>
 <h2 style='margin:0'>@TITLE@</h2>
 <div style='display:flex;gap:8px;flex-wrap:wrap'>
-<button type='button' class='btn' id='dsSkillCompile' data-testid='dataset-skill-compile'>@COMPILE@</button>
+<button type='button' class='btn btn-p' id='dsSkillCompile' data-testid='dataset-skill-compile'>@COMPILE@</button>
 <button type='button' class='btn ghost' id='dsSkillReload' data-testid='dataset-skill-reload'>@RELOAD@</button>
 <button type='button' class='btn ghost' id='dsSkillDeleteAll' data-testid='dataset-skill-delete-all'>@DELETE_ALL@</button>
 </div>
@@ -5605,7 +5605,7 @@ pub async fn search_page(
 <p style='color:var(--t2);font-size:13px;margin:0 0 12px'>@HINT@</p>
 <label for='askQuestion' style='display:block;font-size:13px;margin-bottom:4px'>@QUESTION_LABEL@</label>
 <input id='askQuestion' data-testid='ask-question' placeholder='@QUESTION_PLACEHOLDER@' style='width:100%;margin-bottom:10px'>
-<button type='button' id='askSend' data-testid='ask-send' class='btn' style='width:100%'>@SEND@</button>
+<button type='button' id='askSend' data-testid='ask-send' class='btn btn-p' style='width:100%'>@SEND@</button>
 <div id='askStatus' data-testid='ask-status' role='status' aria-live='polite' style='font-size:13px;margin-top:10px;color:var(--t2)'></div>
 <div id='askAnswer' data-testid='ask-answer' style='white-space:pre-wrap;margin-top:8px'></div>
 <ul id='askRefs' data-testid='ask-refs' style='font-size:12px;color:var(--t2);margin:10px 0 0;padding-left:18px'></ul>
@@ -10122,13 +10122,13 @@ function loadAuthChannels(){fetch('/api/v1/auth/login/channels').then(function(r
 </div>
 <label for='resetCaptcha' style='display:block;font-size:13px;margin-bottom:4px'>@CAPTCHA_LABEL@</label>
 <input id='resetCaptcha' data-testid='reset-captcha' autocomplete='off' maxlength='8' style='width:100%;margin-bottom:10px;text-transform:uppercase'>
-<button type='button' id='resetSend' data-testid='reset-send' class='btn' style='width:100%'>@SEND@</button>
+<button type='button' id='resetSend' data-testid='reset-send' class='btn btn-p' style='width:100%'>@SEND@</button>
 <div id='resetStep2' style='display:none;margin-top:14px'>
 <label for='resetCode' style='display:block;font-size:13px;margin-bottom:4px'>@CODE_LABEL@</label>
 <input id='resetCode' data-testid='reset-code' autocomplete='one-time-code' style='width:100%;margin-bottom:10px'>
 <label for='resetNewPassword' style='display:block;font-size:13px;margin-bottom:4px'>@NEW_PASSWORD_LABEL@</label>
 <input id='resetNewPassword' data-testid='reset-new-password' type='password' autocomplete='new-password' style='width:100%;margin-bottom:10px'>
-<button type='button' id='resetSubmit' data-testid='reset-submit' class='btn' style='width:100%'>@SUBMIT@</button>
+<button type='button' id='resetSubmit' data-testid='reset-submit' class='btn btn-p' style='width:100%'>@SUBMIT@</button>
 </div>
 <div id='resetStatus' data-testid='reset-status' role='status' aria-live='polite' style='font-size:13px;margin-top:10px;color:var(--t2)'></div>
 </div>
@@ -13246,8 +13246,9 @@ pub async fn chat_app_detail_page(
     let mut b = String::new();
     // Header row: back + app identity + Settings button (RAGFlow chat-settings parity).
     b.push_str(&format!(
-        "<div style='display:flex;align-items:center;gap:12px;margin-bottom:20px;flex-wrap:wrap'><a class='btn btn-o btn-sm' href='/chats' style='text-decoration:none'>←</a><div class='av' style='width:44px;height:44px;font-size:20px'>{}</div><div style='min-width:0;flex:1 1 120px'><h1 style='margin:0;font-size:18px;overflow-wrap:anywhere'>{}</h1><p style='color:var(--tm);font-size:12px;margin:2px 0 0'>{}</p></div><button class='btn btn-p' style='margin-left:auto' onclick='newConv(\"{}\")'>+ {}</button><button class='btn btn-o' style='margin-left:8px' data-testid='chat-settings' onclick='toggleSettings()'>><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.4.47.73.88.88H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z'/></svg></button></div>",
-        icon, html_esc(&name, 40), html_esc(&desc, 60), app_id, t("New conversation", zh)
+        "<div style='display:flex;align-items:center;gap:12px;margin-bottom:20px;flex-wrap:wrap'><a class='btn btn-o btn-sm' href='/chats' style='text-decoration:none'>←</a><div class='av' style='width:44px;height:44px;font-size:20px'>{}</div><div style='min-width:0;flex:1 1 120px'><h1 style='margin:0;font-size:18px;overflow-wrap:anywhere'>{}</h1><p style='color:var(--tm);font-size:12px;margin:2px 0 0'>{}</p></div><button class='btn btn-p' style='margin-left:auto' onclick='newConv(\"{}\")'>+ {}</button><button class='btn btn-o' style='margin-left:8px' data-testid='chat-settings' aria-label='{settings_label}' onclick='toggleSettings()'><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.4.47.73.88.88H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z'/></svg></button></div>",
+        icon, html_esc(&name, 40), html_esc(&desc, 60), app_id, t("New conversation", zh),
+        settings_label = t("Chat Setting", zh)
     ));
     b.push_str("<div class='chat-list'>");
     b.push_str(&cards);
@@ -13309,22 +13310,6 @@ pub async fn chat_app_detail_page(
         "<div class='set-group'><b class='set-title'>{}</b><label class='set-label'>{}</label><textarea id='f_system' rows='4' style='width:100%'>{}</textarea><label class='set-label'>{}</label><div id='langChips' style='display:flex;flex-wrap:wrap;gap:6px;margin-top:6px'>{}</div>",
         t("Prompt Engine", zh), t("System Prompt", zh), html_esc(&system, 4000), t("Cross Languages", zh), chips
     ));
-    for (k, label) in [
-        ("quote", "Quote"),
-        ("keyword", "Keyword"),
-        ("tts", "TTS"),
-        ("use_kg", "Use KG"),
-        ("toc_enhance", "TOC Enhance"),
-    ] {
-        let on = match k {
-            "quote" => quote,
-            "keyword" => keyword,
-            "tts" => tts,
-            "use_kg" => use_kg,
-            _ => toc_enhance,
-        };
-        b.push_str(&format!("<label class='set-switch'>{}</label><span class='set-sw-label' style='margin-left:-6px'>{}</span>", sw(k, on), label));
-    }
     for (k, label) in [
         ("quote", "Quote"),
         ("keyword", "Keyword"),

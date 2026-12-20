@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.134"
+version = "0.130.135"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4354,6 +4354,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "h2",
  "hex",
  "hf-hub",
  "hmac 0.12.1",

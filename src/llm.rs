@@ -498,6 +498,7 @@ enum ChatProtocol {
     Vertex,
     Replicate,
     BaiduYiyan,
+    LocalLlm,
 }
 
 pub(crate) fn is_anthropic_endpoint(api_base: &str) -> bool {
@@ -1742,6 +1743,500 @@ fn next_bedrock_event(buffer: &mut Vec<u8>) -> Result<Option<serde_json::Value>>
 
 const REPLICATE_GUIDANCE: &str =
     "Check the Replicate API token, model name, model input schema and network access, then retry.";
+
+// ---------------------------------------------------------------------------
+// LocalLLM (upstream `rag/llm/chat_model.py::LocalLLM`): RAGFlow talks to a
+// locally deployed Jina gRPC server (default port 12345) running
+// `rag/svr/jina_server.py`. The wire protocol is Jina's unary→server-streaming
+// `JinaSingleDocumentRequestRPC/stream_doc` RPC carrying docarray v2 docs:
+//   Prompt     { message: list[dict], gen_conf: dict }
+//   Generation { text: str }
+// ---------------------------------------------------------------------------
+
+const LOCAL_LLM_GRPC_PATH: &str = "/jina.JinaSingleDocumentRequestRPC/stream_doc";
+const LOCAL_LLM_DEFAULT_PORT: u16 = 12345;
+const LOCAL_LLM_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const LOCAL_LLM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// True for the upstream `LocalLLM` provider (Jina gRPC). An explicit `grpc://`
+/// base URL also selects this protocol.
+pub(crate) fn is_local_llm_endpoint(provider: Option<&str>, api_base: &str) -> bool {
+    let provider: String = provider
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    provider.starts_with("localllm")
+        || api_base.trim().to_ascii_lowercase().starts_with("grpc://")
+}
+
+/// Resolve the `host:port` authority for the Jina gRPC server. Upstream always
+/// connects to the local port 12345 and ignores `base_url`; RayRAG keeps that
+/// default for an empty base and otherwise honours an explicit host/port
+/// (`grpc://host:port`, `http://host:port` or bare `host:port`).
+fn local_llm_grpc_authority(api_base: &str) -> Result<String> {
+    let base = api_base.trim();
+    if base.is_empty() {
+        return Ok(format!("127.0.0.1:{LOCAL_LLM_DEFAULT_PORT}"));
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("grpcs://") || lower.starts_with("https://") {
+        anyhow::bail!(
+            "LocalLLM Jina gRPC only supports plaintext h2c endpoints (grpc://host:port); TLS base {base:?} is not supported"
+        );
+    }
+    let rest = if lower.starts_with("grpc://") || lower.starts_with("http://") {
+        &base[7..]
+    } else {
+        base
+    };
+    let url = reqwest::Url::parse(&format!("http://{rest}"))
+        .map_err(|error| anyhow::anyhow!("invalid LocalLLM gRPC endpoint {base:?}: {error}"))?;
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("LocalLLM gRPC endpoint {base:?} is missing a host"))?;
+    let port = url.port().unwrap_or(LOCAL_LLM_DEFAULT_PORT);
+    Ok(if host.starts_with('[') || !host.contains(':') {
+        format!("{host}:{port}")
+    } else {
+        format!("[{host}]:{port}")
+    })
+}
+
+fn pb_key(out: &mut Vec<u8>, field: u32, wire_type: u8) {
+    pb_varint(out, u64::from((field << 3) | u32::from(wire_type)));
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn pb_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    pb_key(out, field, 2);
+    pb_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn pb_string_field(out: &mut Vec<u8>, field: u32, value: &str) {
+    pb_bytes_field(out, field, value.as_bytes());
+}
+
+fn pb_message_field(out: &mut Vec<u8>, field: u32, message: &[u8]) {
+    pb_bytes_field(out, field, message);
+}
+
+fn pb_int32_field(out: &mut Vec<u8>, field: u32, value: i32) {
+    pb_key(out, field, 0);
+    // int32 negative values are sign-extended to 64 bits on the wire.
+    pb_varint(out, value as i64 as u64);
+}
+
+fn pb_double_field(out: &mut Vec<u8>, field: u32, value: f64) {
+    pb_key(out, field, 1);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn pb_bool_field(out: &mut Vec<u8>, field: u32, value: bool) {
+    pb_key(out, field, 0);
+    pb_varint(out, u64::from(value));
+}
+
+/// docarray v2 `NodeProto` (docarray/proto/docarray.proto) oneof content:
+/// text=1, integer=2, float=3, boolean=4, list=9, dict=12. This mirrors
+/// docarray's `_type_to_protobuf` for the JSON-shaped Prompt fields.
+fn local_llm_node_proto(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    match value {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(value) => pb_bool_field(&mut out, 4, *value),
+        serde_json::Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                match i32::try_from(value) {
+                    Ok(value) => pb_int32_field(&mut out, 2, value),
+                    Err(_) => pb_double_field(&mut out, 3, value as f64),
+                }
+            } else if let Some(value) = number.as_u64() {
+                match i32::try_from(value) {
+                    Ok(value) => pb_int32_field(&mut out, 2, value),
+                    Err(_) => pb_double_field(&mut out, 3, value as f64),
+                }
+            } else if let Some(value) = number.as_f64() {
+                pb_double_field(&mut out, 3, value);
+            }
+        }
+        serde_json::Value::String(value) => pb_string_field(&mut out, 1, value),
+        serde_json::Value::Array(items) => {
+            let mut list = Vec::new();
+            for item in items {
+                let node = local_llm_node_proto(item);
+                pb_message_field(&mut list, 1, &node);
+            }
+            pb_message_field(&mut out, 9, &list);
+        }
+        serde_json::Value::Object(map) => {
+            let mut dict = Vec::new();
+            for (key, value) in map {
+                let node = local_llm_node_proto(value);
+                let mut entry = Vec::new();
+                pb_string_field(&mut entry, 1, key);
+                pb_message_field(&mut entry, 2, &node);
+                pb_message_field(&mut dict, 1, &entry);
+            }
+            pb_message_field(&mut out, 12, &dict);
+        }
+    }
+    out
+}
+
+fn local_llm_doc_proto(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut doc = Vec::new();
+    for (key, node) in entries {
+        let mut entry = Vec::new();
+        pb_string_field(&mut entry, 1, key);
+        pb_message_field(&mut entry, 2, node);
+        pb_message_field(&mut doc, 1, &entry);
+    }
+    doc
+}
+
+/// Encode `Prompt(message=history, gen_conf=...)` as a docarray v2 `DocProto`.
+fn local_llm_prompt_document(messages: &[ChatMessage], generation: GenerationParams) -> Vec<u8> {
+    let history: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| {
+            serde_json::json!({
+                "role": message.role,
+                "content": message.content,
+            })
+        })
+        .collect();
+    // Upstream `LocalLLM.chat` deletes `max_tokens` before sending `gen_conf`;
+    // the Jina server's `/stream` endpoint instead reads `max_new_tokens`.
+    let gen_conf = serde_json::json!({
+        "temperature": generation.temperature,
+        "top_p": generation.top_p,
+        "presence_penalty": generation.presence_penalty,
+        "frequency_penalty": generation.frequency_penalty,
+    });
+    local_llm_doc_proto(&[
+        (
+            "message",
+            local_llm_node_proto(&serde_json::Value::Array(history)),
+        ),
+        ("gen_conf", local_llm_node_proto(&gen_conf)),
+    ])
+}
+
+/// `SingleDocumentRequestProto { header: { exec_endpoint }, document }`.
+fn local_llm_request_message(endpoint: &str, document: &[u8]) -> Vec<u8> {
+    let mut header = Vec::new();
+    pb_string_field(&mut header, 3, endpoint);
+    let mut request = Vec::new();
+    pb_message_field(&mut request, 1, &header);
+    pb_message_field(&mut request, 4, document);
+    request
+}
+
+fn local_llm_grpc_frame(message: &[u8]) -> Result<Vec<u8>> {
+    let length = u32::try_from(message.len())
+        .map_err(|_| anyhow::anyhow!("LocalLLM gRPC request exceeds the 4 GiB frame limit"))?;
+    let mut frame = Vec::with_capacity(5 + message.len());
+    frame.push(0); // compression flag: uncompressed
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(message);
+    Ok(frame)
+}
+
+/// Minimal protobuf reader for the Jina response messages.
+struct PbReader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> PbReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.position >= self.data.len()
+    }
+
+    fn read_varint(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self
+                .data
+                .get(self.position)
+                .ok_or_else(|| anyhow::anyhow!("truncated protobuf varint"))?;
+            self.position += 1;
+            if shift == 63 && byte > 1 {
+                anyhow::bail!("protobuf varint overflows 64 bits");
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("protobuf varint is too long")
+    }
+
+    fn read_key(&mut self) -> Result<(u32, u8)> {
+        let key = self.read_varint()?;
+        let field = u32::try_from(key >> 3)
+            .map_err(|_| anyhow::anyhow!("protobuf field number is too large"))?;
+        let wire_type = (key & 0x7) as u8;
+        if field == 0 {
+            anyhow::bail!("protobuf field number 0 is invalid");
+        }
+        Ok((field, wire_type))
+    }
+
+    fn read_bytes(&mut self) -> Result<&'a [u8]> {
+        let length = usize::try_from(self.read_varint()?)
+            .map_err(|_| anyhow::anyhow!("protobuf length exceeds address space"))?;
+        let end = self
+            .position
+            .checked_add(length)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| anyhow::anyhow!("truncated protobuf length-delimited field"))?;
+        let bytes = &self.data[self.position..end];
+        self.position = end;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, wire_type: u8) -> Result<()> {
+        match wire_type {
+            0 => {
+                self.read_varint()?;
+            }
+            1 => {
+                self.position = self
+                    .position
+                    .checked_add(8)
+                    .filter(|end| *end <= self.data.len())
+                    .ok_or_else(|| anyhow::anyhow!("truncated protobuf fixed64 field"))?;
+            }
+            2 => {
+                self.read_bytes()?;
+            }
+            5 => {
+                self.position = self
+                    .position
+                    .checked_add(4)
+                    .filter(|end| *end <= self.data.len())
+                    .ok_or_else(|| anyhow::anyhow!("truncated protobuf fixed32 field"))?;
+            }
+            other => anyhow::bail!("unsupported protobuf wire type {other}"),
+        }
+        Ok(())
+    }
+}
+
+/// Check `HeaderProto.status`; Jina reports executor failures as an in-band
+/// `StatusProto { code: ERROR, description, exception }`.
+fn local_llm_check_response_header(header: &[u8]) -> Result<()> {
+    let mut reader = PbReader::new(header);
+    let mut status: Option<&[u8]> = None;
+    while !reader.is_empty() {
+        let (field, wire_type) = reader.read_key()?;
+        if field == 2 && wire_type == 2 {
+            status = Some(reader.read_bytes()?);
+        } else {
+            reader.skip(wire_type)?;
+        }
+    }
+    let Some(status) = status else {
+        return Ok(());
+    };
+    let mut reader = PbReader::new(status);
+    let mut code = 0u64;
+    let mut description = String::new();
+    let mut exception_name = String::new();
+    let mut exception_args: Vec<String> = Vec::new();
+    while !reader.is_empty() {
+        let (field, wire_type) = reader.read_key()?;
+        match (field, wire_type) {
+            (1, 0) => code = reader.read_varint()?,
+            (2, 2) => {
+                description = String::from_utf8_lossy(reader.read_bytes()?).into_owned();
+            }
+            (3, 2) => {
+                let mut ex_reader = PbReader::new(reader.read_bytes()?);
+                while !ex_reader.is_empty() {
+                    let (ex_field, ex_wire) = ex_reader.read_key()?;
+                    match (ex_field, ex_wire) {
+                        (1, 2) => {
+                            exception_name =
+                                String::from_utf8_lossy(ex_reader.read_bytes()?).into_owned();
+                        }
+                        (2, 2) => exception_args.push(
+                            String::from_utf8_lossy(ex_reader.read_bytes()?).into_owned(),
+                        ),
+                        _ => ex_reader.skip(ex_wire)?,
+                    }
+                }
+            }
+            _ => reader.skip(wire_type)?,
+        }
+    }
+    if code == 0 {
+        return Ok(());
+    }
+    let mut detail = description.trim().to_string();
+    let mut context = exception_name;
+    if !exception_args.is_empty() {
+        if !context.is_empty() {
+            context.push_str(": ");
+        }
+        context.push_str(&exception_args.join(", "));
+    }
+    if !context.is_empty() {
+        if detail.is_empty() {
+            detail = context;
+        } else {
+            detail = format!("{detail} ({context})");
+        }
+    }
+    if detail.is_empty() {
+        detail = format!("Jina status code {code}");
+    }
+    anyhow::bail!("LocalLLM gRPC error: {detail}")
+}
+
+/// Extract the `Generation.text` string from a response `DocProto`.
+fn local_llm_doc_text(document: &[u8]) -> Result<String> {
+    let mut reader = PbReader::new(document);
+    let mut text = String::new();
+    while !reader.is_empty() {
+        let (field, wire_type) = reader.read_key()?;
+        if field != 1 || wire_type != 2 {
+            reader.skip(wire_type)?;
+            continue;
+        }
+        let entry = reader.read_bytes()?;
+        let mut entry_reader = PbReader::new(entry);
+        let mut key = String::new();
+        let mut value: Option<&[u8]> = None;
+        while !entry_reader.is_empty() {
+            let (entry_field, entry_wire) = entry_reader.read_key()?;
+            match (entry_field, entry_wire) {
+                (1, 2) => {
+                    key = String::from_utf8_lossy(entry_reader.read_bytes()?).into_owned();
+                }
+                (2, 2) => value = Some(entry_reader.read_bytes()?),
+                _ => entry_reader.skip(entry_wire)?,
+            }
+        }
+        if key == "text" {
+            let mut node_reader = PbReader::new(value.unwrap_or(&[]));
+            let mut node_text = String::new();
+            while !node_reader.is_empty() {
+                let (node_field, node_wire) = node_reader.read_key()?;
+                match (node_field, node_wire) {
+                    (1, 2) => {
+                        node_text =
+                            String::from_utf8_lossy(node_reader.read_bytes()?).into_owned();
+                    }
+                    _ => node_reader.skip(node_wire)?,
+                }
+            }
+            text = node_text;
+        }
+    }
+    Ok(text)
+}
+
+/// Decode one `SingleDocumentRequestProto` response: validate the in-band
+/// Jina status and return `Generation.text`.
+fn local_llm_parse_response(message: &[u8]) -> Result<String> {
+    let mut reader = PbReader::new(message);
+    let mut header: Option<&[u8]> = None;
+    let mut document: Option<&[u8]> = None;
+    while !reader.is_empty() {
+        let (field, wire_type) = reader.read_key()?;
+        match (field, wire_type) {
+            (1, 2) => header = Some(reader.read_bytes()?),
+            (4, 2) => document = Some(reader.read_bytes()?),
+            _ => reader.skip(wire_type)?,
+        }
+    }
+    if let Some(header) = header {
+        local_llm_check_response_header(header)?;
+    }
+    match document {
+        Some(document) => local_llm_doc_text(document),
+        None => Ok(String::new()),
+    }
+}
+
+/// Take one length-prefixed gRPC message off the front of `buffer` when a full
+/// frame is available; DATA frames may split gRPC messages arbitrarily.
+fn local_llm_take_grpc_message(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    if buffer.len() < 5 {
+        return Ok(None);
+    }
+    if buffer[0] != 0 {
+        anyhow::bail!("LocalLLM gRPC response uses an unsupported compressed frame");
+    }
+    let length = u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
+    if length > LOCAL_LLM_MAX_MESSAGE_BYTES {
+        anyhow::bail!(
+            "LocalLLM gRPC response message of {length} bytes exceeds the {LOCAL_LLM_MAX_MESSAGE_BYTES}-byte limit"
+        );
+    }
+    let total = 5usize
+        .checked_add(length)
+        .ok_or_else(|| anyhow::anyhow!("LocalLLM gRPC frame length overflow"))?;
+    if buffer.len() < total {
+        return Ok(None);
+    }
+    let message = buffer[5..total].to_vec();
+    buffer.drain(..total);
+    Ok(Some(message))
+}
+
+fn local_llm_percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push(((high << 4) | low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn local_llm_grpc_status_error(status: &str, message: Option<&str>) -> anyhow::Error {
+    let detail = message
+        .map(local_llm_percent_decode)
+        .filter(|message| !message.trim().is_empty());
+    match detail {
+        Some(detail) => {
+            anyhow::anyhow!("LocalLLM gRPC error (status {status}): {}", detail.trim())
+        }
+        None => anyhow::anyhow!("LocalLLM gRPC error (status {status})"),
+    }
+}
 
 /// True for Replicate's Predictions API (provider name or default base).
 pub(crate) fn is_replicate_endpoint(api_base: &str, provider: Option<&str>) -> bool {
@@ -3112,7 +3607,9 @@ impl LlmClient {
     }
 
     fn chat_protocol(&self) -> ChatProtocol {
-        if is_baiduyiyan_chat(
+        if is_local_llm_endpoint(self.config.provider.as_deref(), &self.config.api_base) {
+            ChatProtocol::LocalLlm
+        } else if is_baiduyiyan_chat(
             self.config.provider.as_deref(),
             &self.config.api_base,
             &self.config.api_key,
@@ -3135,6 +3632,177 @@ impl LlmClient {
         } else {
             ChatProtocol::OpenAi
         }
+    }
+
+    /// LocalLLM (Jina gRPC) transport: one unary-request/server-streaming
+    /// `stream_doc` RPC. `on_text` receives each `Generation.text` document;
+    /// the RPC is only considered successful after a clean `grpc-status: 0`
+    /// and a clean Jina status in every response header.
+    async fn local_llm_stream_doc<G: FnMut(&str) + ?Sized>(
+        &self,
+        endpoint: &str,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_text: &mut G,
+    ) -> Result<()> {
+        use axum::body::Bytes;
+        use axum::http::Request;
+
+        let authority = local_llm_grpc_authority(&self.config.api_base)?;
+        let document = local_llm_prompt_document(messages, generation);
+        let message = local_llm_request_message(endpoint, &document);
+        let frame = local_llm_grpc_frame(&message)?;
+        let uri = format!("http://{authority}{LOCAL_LLM_GRPC_PATH}");
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri.as_str())
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("user-agent", "rayrag-local-llm-grpc/1.0")
+            .body(())
+            .map_err(|error| anyhow::anyhow!("LocalLLM gRPC request failed: {error}"))?;
+        let tcp = tokio::time::timeout(
+            LOCAL_LLM_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect(authority.as_str()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("LocalLLM gRPC connect to {authority} timed out"))?
+        .map_err(|error| {
+            anyhow::anyhow!("LocalLLM gRPC connect to {authority} failed: {error}")
+        })?;
+        let _ = tcp.set_nodelay(true);
+        let (mut send_request, connection) = h2::client::handshake(tcp)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("LocalLLM gRPC handshake with {authority} failed: {error}")
+            })?;
+        let connection_authority = authority.clone();
+        let connection_task = tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!(
+                    "LocalLLM gRPC connection to {connection_authority} closed: {error}"
+                );
+            }
+        });
+        let outcome = async {
+            let (response_future, mut send_stream) = send_request
+                .send_request(request, false)
+                .map_err(|error| anyhow::anyhow!("LocalLLM gRPC request failed: {error}"))?;
+            send_stream.reserve_capacity(frame.len());
+            send_stream
+                .send_data(Bytes::from(frame), true)
+                .map_err(|error| anyhow::anyhow!("LocalLLM gRPC request send failed: {error}"))?;
+            let response = response_future
+                .await
+                .map_err(|error| anyhow::anyhow!("LocalLLM gRPC request failed: {error}"))?;
+            let status = response.status();
+            if status != axum::http::StatusCode::OK {
+                anyhow::bail!("LocalLLM gRPC request returned HTTP status {status}");
+            }
+            let mut grpc_status = response
+                .headers()
+                .get("grpc-status")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let mut grpc_message = response
+                .headers()
+                .get("grpc-message")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let mut body = response.into_body();
+            let mut buffer: Vec<u8> = Vec::new();
+            loop {
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.map_err(|error| {
+                        anyhow::anyhow!("LocalLLM gRPC stream failed: {error}")
+                    })?;
+                    let chunk_len = chunk.len();
+                    if let Err(error) = body.flow_control().release_capacity(chunk_len) {
+                        tracing::debug!("LocalLLM gRPC flow-control release failed: {error}");
+                    }
+                    buffer.extend_from_slice(&chunk);
+                    while let Some(message) = local_llm_take_grpc_message(&mut buffer)? {
+                        let text = local_llm_parse_response(&message)?;
+                        on_text(&text);
+                    }
+                }
+                if let Some(trailers) = body.trailers().await.map_err(|error| {
+                    anyhow::anyhow!("LocalLLM gRPC trailers failed: {error}")
+                })? {
+                    if let Some(value) = trailers.get("grpc-status") {
+                        grpc_status = Some(value.to_str().unwrap_or_default().to_string());
+                    }
+                    if let Some(value) = trailers.get("grpc-message") {
+                        grpc_message = Some(value.to_str().unwrap_or_default().to_string());
+                    }
+                }
+                break;
+            }
+            if !buffer.is_empty() {
+                anyhow::bail!("LocalLLM gRPC stream ended with a truncated message frame");
+            }
+            match grpc_status.as_deref() {
+                Some("0") => Ok(()),
+                Some(status) => Err(local_llm_grpc_status_error(status, grpc_message.as_deref())),
+                None => anyhow::bail!(
+                    "LocalLLM gRPC stream ended without a grpc-status trailer"
+                ),
+            }
+        }
+        .await;
+        connection_task.abort();
+        outcome
+    }
+
+    async fn local_llm_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        let mut answer: Option<String> = None;
+        self.local_llm_stream_doc("/chat", messages, generation, &mut |text: &str| {
+            if answer.is_none() {
+                answer = Some(text.to_string());
+            }
+        })
+        .await?;
+        let content = answer.ok_or_else(|| {
+            anyhow::anyhow!("LocalLLM /chat returned no Generation response")
+        })?;
+        // Upstream `LocalLLM.chat` reports a locally counted token total, not
+        // provider usage; RayRAG leaves usage unset instead of guessing.
+        Ok(ChatCompletion {
+            content,
+            usage: None,
+        })
+    }
+
+    async fn local_llm_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        let mut full = String::new();
+        self.local_llm_stream_doc("/stream", messages, generation, &mut |text: &str| {
+            if text.is_empty() {
+                return;
+            }
+            // `jina_server.py` decodes the generated prefix on every token, so
+            // each Generation is cumulative. Emit only the new suffix; a server
+            // that sends true deltas is also accepted by appending the chunk.
+            let delta = match text.strip_prefix(full.as_str()) {
+                Some(rest) => rest,
+                None => text,
+            };
+            if delta.is_empty() {
+                return;
+            }
+            full.push_str(delta);
+            on_chunk(delta);
+        })
+        .await?;
+        Ok(full)
     }
 
     async fn bedrock_post(
@@ -4317,6 +4985,9 @@ impl LlmClient {
             ChatProtocol::Vertex => {
                 return self.vertex_chat_completion(messages, generation).await;
             }
+            ChatProtocol::LocalLlm => {
+                return self.local_llm_chat_completion(messages, generation).await;
+            }
             ChatProtocol::OpenAi => {}
         }
         // Upstream `Base._async_chat` routes QwQ models through the streaming
@@ -4422,6 +5093,11 @@ impl LlmClient {
             ChatProtocol::Vertex => {
                 return self
                     .vertex_chat_stream(messages, generation, on_chunk)
+                    .await;
+            }
+            ChatProtocol::LocalLlm => {
+                return self
+                    .local_llm_chat_stream(messages, generation, on_chunk)
                     .await;
             }
             ChatProtocol::OpenAi => {
@@ -4747,6 +5423,11 @@ impl LlmClient {
             ChatProtocol::Vertex => {
                 anyhow::bail!(
                     "Google Cloud Vertex AI chat models do not support native tool calling. Use the OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {VERTEX_CHAT_GUIDANCE}"
+                );
+            }
+            ChatProtocol::LocalLlm => {
+                anyhow::bail!(
+                    "LocalLLM (Jina gRPC) chat models do not support native tool calling. Use an OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools."
                 );
             }
             ChatProtocol::OpenAi => {}

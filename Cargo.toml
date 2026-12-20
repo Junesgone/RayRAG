@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.134"
+version = "0.130.135"
 edition = "2024"
 rust-version = "1.100"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"
@@ -103,6 +103,9 @@ tokenizers = { version = "0.21", default-features = false, features = ["fancy-re
 
 # HTTP client (for rare fallback cases)
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "cookies", "gzip"] }
+# LocalLLM's Jina gRPC chat: HTTP/2 (h2c) + gRPC framing. h2 is already in
+# Cargo.lock via reqwest/hyper and present in the local cargo cache.
+h2 = "0.4"
 futures-util = "0.3"
 tokio-stream = "0.1"
 encoding_rs = "0.8" # GBK decoding for Tencent Finance quotes

@@ -600,6 +600,7 @@ impl PageGeometry {
 #[derive(Debug, Clone, Default)]
 struct TextState {
     font: Option<std::sync::Arc<FontMetrics>>,
+    font_name: Option<String>,
     size: f64,
     char_spacing: f64,
     word_spacing: f64,
@@ -886,6 +887,7 @@ fn apply_operation(
                     )
                 })?;
             state.text.font = Some(font);
+            state.text.font_name = Some(String::from_utf8_lossy(name).into_owned());
             state.text.size = size;
         }
         "Tc" => {
@@ -999,7 +1001,12 @@ fn show_text(
         anyhow::anyhow!("PDF text operation has no selected font (Tf or ExtGState Font)")
     })?;
     let size = state.text.size;
-    let codes = font.codes(bytes)?;
+    let codes = font.codes(bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "PDF font {}: {error}",
+            state.text.font_name.as_deref().unwrap_or("(unknown)")
+        )
+    })?;
     if codes.is_empty() {
         return Ok(());
     }
@@ -1073,65 +1080,150 @@ struct FontMetrics {
     widths: HashMap<u16, f64>,
     default_width: f64,
     two_byte: bool,
-    to_unicode: HashMap<u16, String>,
+    to_unicode: HashMap<CMapCode, String>,
+    /// Character-code segmentation for composite fonts; empty falls back to
+    /// the historical two-byte Identity split.
+    codespaces: Vec<CodeSpaceRange>,
+    /// Code-to-CID overrides from an embedded Type0 `/Encoding` CMap.
+    encoding_cids: HashMap<CMapCode, u16>,
     explicit_simple_encoding: bool,
-    fallback_encoding: HashMap<u16, String>,
+    fallback_encoding: HashMap<CMapCode, String>,
     fallback_encoding_error: Option<String>,
     ascent: f64,
     descent: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedCode {
+    code: CMapCode,
+    /// Resolved CID for composite fonts; widths and `/W` are keyed by CID.
+    cid: Option<u16>,
+}
+
 impl FontMetrics {
+    fn decoded_code(&self, code: CMapCode) -> DecodedCode {
+        let cid = if self.two_byte {
+            self.encoding_cids
+                .get(&code)
+                .copied()
+                .or_else(|| u16::try_from(code.value).ok())
+        } else {
+            None
+        };
+        DecodedCode { code, cid }
+    }
+
     /// Split a PDF string into character codes: two bytes per code for CID
-    /// fonts (`Type0`), one otherwise.
-    fn codes(&self, bytes: &[u8]) -> crate::Result<Vec<u16>> {
-        if self.two_byte {
+    /// fonts (`Type0`), one otherwise. Mixed-width fonts split the string
+    /// through the CMap's codespace ranges (shortest matching width first,
+    /// rectangular per-byte bounds).
+    fn codes(&self, bytes: &[u8]) -> crate::Result<Vec<DecodedCode>> {
+        if !self.two_byte {
+            return Ok(bytes
+                .iter()
+                .map(|byte| self.decoded_code(CMapCode::single(u16::from(*byte))))
+                .collect());
+        }
+        if self.codespaces.is_empty() {
             anyhow::ensure!(
                 bytes.len().is_multiple_of(2),
                 "PDF text contains an incomplete two-byte font code"
             );
-            Ok(bytes
+            return Ok(bytes
                 .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                .collect())
-        } else {
-            Ok(bytes.iter().map(|byte| u16::from(*byte)).collect())
+                .map(|pair| {
+                    self.decoded_code(CMapCode {
+                        width: 2,
+                        value: u32::from(u16::from_be_bytes([pair[0], pair[1]])),
+                    })
+                })
+                .collect());
         }
+        let mut codes = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            let mut matched = None;
+            for width in 1..=CMAP_CODE_MAX_BYTES {
+                if remaining.len() < width {
+                    break;
+                }
+                if self
+                    .codespaces
+                    .iter()
+                    .any(|range| usize::from(range.width) == width && range.matches(remaining))
+                {
+                    matched = Some(CMapCode {
+                        width: width as u8,
+                        value: remaining[..width]
+                            .iter()
+                            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte)),
+                    });
+                    break;
+                }
+            }
+            let Some(code) = matched else {
+                anyhow::bail!(
+                    "PDF text bytes at offset {offset} do not match any font codespace range"
+                );
+            };
+            codes.push(self.decoded_code(code));
+            offset += usize::from(code.width);
+        }
+        Ok(codes)
     }
 
-    fn decode(&self, codes: &[u16], remaining: &mut u64) -> crate::Result<String> {
+    fn decode(&self, codes: &[DecodedCode], remaining: &mut u64) -> crate::Result<String> {
         let mut text = String::new();
-        if self.to_unicode.is_empty() && self.two_byte {
-            for character in char::decode_utf16(codes.iter().copied()) {
+        if self.to_unicode.is_empty()
+            && self.two_byte
+            && codes.iter().all(|code| code.code.width == 2)
+        {
+            for character in char::decode_utf16(codes.iter().map(|code| code.code.value as u16)) {
                 let mut buffer = [0; 4];
                 let character = character.unwrap_or('\u{fffd}');
                 append_pdf_text(&mut text, character.encode_utf8(&mut buffer), remaining)?;
             }
         } else {
-            for code in codes {
+            for decoded in codes {
+                let code = decoded.code;
                 if let Some(mapped) = self
                     .to_unicode
-                    .get(code)
-                    .or_else(|| self.fallback_encoding.get(code))
+                    .get(&code)
+                    .or_else(|| self.fallback_encoding.get(&code))
                 {
                     append_pdf_text(&mut text, mapped, remaining)?;
                 } else if let Some(error) = &self.fallback_encoding_error {
                     anyhow::bail!(
-                        "PDF font fallback Encoding is required for character code {code}: {error}"
+                        "PDF font fallback Encoding is required for character code {}: {error}",
+                        code.value
                     );
                 } else if self.explicit_simple_encoding {
                     anyhow::bail!(
-                        "PDF font Encoding has no Unicode mapping for character code {code}"
+                        "PDF font Encoding has no Unicode mapping for character code {}",
+                        code.value
                     );
                 } else if self.to_unicode.is_empty() {
-                    let mut buffer = [0; 4];
+                    if self.two_byte {
+                        append_pdf_text(
+                            &mut text,
+                            &fallback_char(code.value, true),
+                            remaining,
+                        )?;
+                    } else {
+                        let mut buffer = [0; 4];
+                        append_pdf_text(
+                            &mut text,
+                            win_ansi_char(code.value as u8).encode_utf8(&mut buffer),
+                            remaining,
+                        )?;
+                    }
+                } else {
                     append_pdf_text(
                         &mut text,
-                        win_ansi_char(*code as u8).encode_utf8(&mut buffer),
+                        &fallback_char(code.value, self.two_byte),
                         remaining,
                     )?;
-                } else {
-                    append_pdf_text(&mut text, &fallback_char(*code, self.two_byte), remaining)?;
                 }
             }
         }
@@ -1139,14 +1231,24 @@ impl FontMetrics {
     }
 
     /// Advance in text space (the units the text matrix moves in).
-    fn advance(&self, code: u16, size: f64, state: &TextState) -> f64 {
-        let width = self
-            .widths
-            .get(&code)
-            .copied()
-            .unwrap_or(self.default_width)
-            / 1000.0;
-        let word_spacing = if code == 32 { state.word_spacing } else { 0.0 };
+    fn advance(&self, decoded: DecodedCode, size: f64, state: &TextState) -> f64 {
+        let width = if self.two_byte {
+            decoded
+                .cid
+                .and_then(|cid| self.widths.get(&cid))
+                .copied()
+                .unwrap_or(self.default_width)
+        } else {
+            self.widths
+                .get(&(decoded.code.value as u16))
+                .copied()
+                .unwrap_or(self.default_width)
+        } / 1000.0;
+        let word_spacing = if decoded.code.width == 1 && decoded.code.value == 32 {
+            state.word_spacing
+        } else {
+            0.0
+        };
         (width * size + state.char_spacing + word_spacing) * state.horizontal_scale / 100.0
     }
 }
@@ -1161,9 +1263,9 @@ fn append_pdf_text(text: &mut String, value: &str, remaining: &mut u64) -> crate
     Ok(())
 }
 
-fn fallback_char(code: u16, two_byte: bool) -> String {
+fn fallback_char(code: u32, two_byte: bool) -> String {
     if two_byte {
-        char::from_u32(u32::from(code))
+        char::from_u32(code)
             .filter(|value| !value.is_control())
             .map(String::from)
             .unwrap_or_default()
@@ -1255,6 +1357,17 @@ fn deref<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
     }
 }
 
+/// Resolve a reference while keeping its object id for CMap cycle checks.
+fn deref_with_id<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<(Option<lopdf::ObjectId>, &'a Object)> {
+    match object {
+        Object::Reference(id) => doc.get_object(*id).ok().map(|value| (Some(*id), value)),
+        other => Some((None, other)),
+    }
+}
+
 fn font_metrics(
     doc: &Document,
     font: &Dictionary,
@@ -1270,29 +1383,66 @@ fn font_metrics(
         default_width: 500.0,
         two_byte,
         to_unicode: HashMap::new(),
+        codespaces: Vec::new(),
+        encoding_cids: HashMap::new(),
         explicit_simple_encoding: false,
         fallback_encoding: HashMap::new(),
         fallback_encoding_error: None,
         ascent: 0.75,
         descent: -0.25,
     };
+    let mut to_unicode_codespaces = Vec::new();
     if let Ok(object) = font.get(b"ToUnicode") {
-        let object = deref(doc, object)
+        let (object_id, object) = deref_with_id(doc, object)
             .ok_or_else(|| anyhow::anyhow!("PDF /ToUnicode CMap reference cannot be resolved"))?;
         if !matches!(object, Object::Null) {
             let stream = object
                 .as_stream()
                 .map_err(|error| anyhow::anyhow!("PDF /ToUnicode CMap is not a stream: {error}"))?;
-            let limit = budget.limit;
-            let content = super::pdf_stream::plain_content_limited_in(
-                doc,
+            let mut loader = CMapLoader::new(doc, CMapKind::Unicode, budget.limit);
+            let cmap = loader.parse_stream(
                 stream,
-                limit,
-                "PDF /ToUnicode CMap",
+                object_id,
+                "PDF /ToUnicode",
+                &mut budget.font_mapping_bytes,
             )?;
-            metrics.to_unicode =
-                parse_to_unicode_with_budget(&content, &mut budget.font_mapping_bytes)?;
+            metrics.to_unicode = cmap.unicode;
+            to_unicode_codespaces = cmap.codespaces;
         }
+    }
+
+    let mut encoding_codespaces = Vec::new();
+    let mut encoding_cids = HashMap::new();
+    if two_byte {
+        if let Ok(object) = font.get(b"Encoding") {
+            let (object_id, object) = deref_with_id(doc, object)
+                .ok_or_else(|| anyhow::anyhow!("PDF font Encoding reference cannot be resolved"))?;
+            match object {
+                Object::Null => {}
+                Object::Name(name) => {
+                    encoding_codespaces = predefined_cmap_codespaces(name, CMapKind::Encoding)
+                        .unwrap_or_default();
+                }
+                Object::Stream(stream) => {
+                    let mut loader = CMapLoader::new(doc, CMapKind::Encoding, budget.limit);
+                    let cmap = loader.parse_stream(
+                        stream,
+                        object_id,
+                        "PDF font Encoding CMap",
+                        &mut budget.font_mapping_bytes,
+                    )?;
+                    encoding_codespaces = cmap.codespaces;
+                    encoding_cids = cmap.cids;
+                }
+                _ => anyhow::bail!("PDF Type0 font Encoding must be a CMap name or stream"),
+            }
+        }
+        metrics.codespaces = if encoding_codespaces.is_empty() {
+            to_unicode_codespaces
+        } else {
+            encoding_codespaces
+        };
+        metrics.encoding_cids = encoding_cids;
     }
 
     if !two_byte {
@@ -1476,7 +1626,7 @@ fn glyph_name_unicode(name: &[u8]) -> crate::Result<String> {
 fn parse_simple_font_encoding(
     doc: &Document,
     font: &Dictionary,
-    map: &mut HashMap<u16, String>,
+    map: &mut HashMap<CMapCode, String>,
     budget: &mut PdfTextBudget<'_>,
 ) -> crate::Result<bool> {
     let Some(value) = optional_font_value(doc, font, b"Encoding")? else {
@@ -1513,7 +1663,7 @@ fn parse_simple_font_encoding(
             })?;
             insert_cmap_mapping(
                 map,
-                code as u16,
+                CMapCode::single(code as u16),
                 character.to_string(),
                 &mut budget.font_mapping_bytes,
             )?;
@@ -1542,7 +1692,7 @@ fn parse_simple_font_encoding(
                     })?;
                     insert_cmap_mapping(
                         map,
-                        current,
+                        CMapCode::single(current),
                         glyph_name_unicode(name)?,
                         &mut budget.font_mapping_bytes,
                     )?;
@@ -1679,18 +1829,116 @@ enum CMapToken<'a> {
     ArrayEnd,
 }
 
+const CMAP_CODE_MAX_BYTES: usize = 4;
+const CMAP_USE_DEPTH_LIMIT: usize = 32;
+
 fn cmap_whitespace(byte: u8) -> bool {
     byte == 0 || byte.is_ascii_whitespace()
 }
 
-struct CMapReader<'a> {
+/// A CMap character code. The byte width is part of the key so that `<00>`
+/// and `<0000>` never alias each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct CMapCode {
+    width: u8,
+    value: u32,
+}
+
+impl CMapCode {
+    fn single(value: u16) -> Self {
+        debug_assert!(value <= u16::from(u8::MAX));
+        Self {
+            width: 1,
+            value: u32::from(value),
+        }
+    }
+
+    
+}
+
+/// One rectangular codespace range: every byte position is bounded
+/// independently, as required by Adobe TN #5014 (not a numeric interval).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodeSpaceRange {
+    width: u8,
+    start: [u8; CMAP_CODE_MAX_BYTES],
+    end: [u8; CMAP_CODE_MAX_BYTES],
+}
+
+impl CodeSpaceRange {
+    fn new(start: &[u8], end: &[u8], what: &str) -> crate::Result<Self> {
+        anyhow::ensure!(
+            (1..=CMAP_CODE_MAX_BYTES).contains(&start.len()),
+            "{what} codespace range must contain one through four bytes"
+        );
+        anyhow::ensure!(
+            start.len() == end.len(),
+            "{what} codespace range lengths do not match"
+        );
+        anyhow::ensure!(
+            start.iter().zip(end).all(|(low, high)| low <= high),
+            "{what} codespace range is invalid"
+        );
+        let mut low = [0u8; CMAP_CODE_MAX_BYTES];
+        low[..start.len()].copy_from_slice(start);
+        let mut high = [0u8; CMAP_CODE_MAX_BYTES];
+        high[..end.len()].copy_from_slice(end);
+        Ok(Self {
+            width: start.len() as u8,
+            start: low,
+            end: high,
+        })
+    }
+
+    fn constant(start: &[u8], end: &[u8]) -> Self {
+        Self::new(start, end, "predefined CMap").expect("static CMap codespace range")
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let width = usize::from(self.width);
+        bytes.len() >= width
+            && (0..width)
+                .all(|index| self.start[index] <= bytes[index] && bytes[index] <= self.end[index])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CMapKind {
+    Unicode,
+    Encoding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CMapSection {
+    Codespace,
+    BfChar,
+    BfRange,
+    CidChar,
+    CidRange,
+}
+
+#[derive(Debug, Default)]
+struct ParsedCMap {
+    codespaces: Vec<CodeSpaceRange>,
+    unicode: HashMap<CMapCode, String>,
+    cids: HashMap<CMapCode, u16>,
+    /// `/Name usecmap` operands, resolved by [`CMapLoader`].
+    base_names: Vec<Vec<u8>>,
+}
+
+struct CMapReader<'a, 'w> {
     bytes: &'a [u8],
+    what: &'w str,
     offset: usize,
 }
 
-impl<'a> CMapReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+impl<'a, 'w> CMapReader<'a, 'w> {
+    fn new(bytes: &'a [u8], what: &'w str) -> Self {
+        Self {
+            bytes,
+            what,
+            offset: 0,
+        }
     }
 
     fn next(&mut self) -> crate::Result<Option<CMapToken<'a>>> {
@@ -1720,7 +1968,8 @@ impl<'a> CMapReader<'a> {
                     }
                     anyhow::ensure!(
                         depth == 0,
-                        "PDF /ToUnicode has an unterminated literal string"
+                        "{} has an unterminated literal string",
+                        self.what
                     );
                     return Ok(Some(CMapToken::Literal(
                         &self.bytes[start + 1..self.offset - 1],
@@ -1736,7 +1985,7 @@ impl<'a> CMapReader<'a> {
                         .position(|byte| *byte == b'>')
                         .map(|length| self.offset + length)
                         .ok_or_else(|| {
-                            anyhow::anyhow!("PDF /ToUnicode has an unterminated hex string")
+                            anyhow::anyhow!("{} has an unterminated hex string", self.what)
                         })?;
                     let value = &self.bytes[self.offset..end];
                     self.offset = end + 1;
@@ -1744,13 +1993,22 @@ impl<'a> CMapReader<'a> {
                 }
                 b'[' => return Ok(Some(CMapToken::ArrayStart)),
                 b']' => return Ok(Some(CMapToken::ArrayEnd)),
+                b'/' => {
+                    while self.offset < self.bytes.len()
+                        && !cmap_whitespace(self.bytes[self.offset])
+                        && !b"<>[]()%/".contains(&self.bytes[self.offset])
+                    {
+                        self.offset += 1;
+                    }
+                    return Ok(Some(CMapToken::Word(&self.bytes[start..self.offset])));
+                }
                 b'>' => {
                     if self.bytes.get(self.offset) == Some(&b'>') {
                         self.offset += 1;
                     }
                     return Ok(Some(CMapToken::Word(&self.bytes[start..self.offset])));
                 }
-                b')' => anyhow::bail!("PDF /ToUnicode has an unmatched literal string delimiter"),
+                b')' => anyhow::bail!("{} has an unmatched literal string delimiter", self.what),
                 _ => {
                     while self.offset < self.bytes.len()
                         && !cmap_whitespace(self.bytes[self.offset])
@@ -1767,20 +2025,20 @@ impl<'a> CMapReader<'a> {
 
     fn string_bytes(&mut self) -> crate::Result<Vec<u8>> {
         match self.next()? {
-            Some(token) => cmap_string_bytes(token),
-            None => anyhow::bail!("PDF /ToUnicode mapping requires a byte string"),
+            Some(token) => cmap_string_bytes(token, self.what),
+            None => anyhow::bail!("{} mapping requires a byte string", self.what),
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("PDF font Unicode mapping expansion exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES page budget")]
+#[error("PDF font mapping expansion exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES page budget")]
 struct FontMappingLimitExceeded;
 
 /// Bound expanded mapping text and per-entry work, including overwritten entries.
 fn insert_cmap_mapping(
-    map: &mut HashMap<u16, String>,
-    code: u16,
+    map: &mut HashMap<CMapCode, String>,
+    code: CMapCode,
     text: String,
     remaining: &mut u64,
 ) -> crate::Result<()> {
@@ -1792,132 +2050,487 @@ fn insert_cmap_mapping(
     Ok(())
 }
 
-
-
-fn parse_to_unicode_with_budget(
-    content: &[u8],
+fn insert_cid_mapping(
+    map: &mut HashMap<CMapCode, u16>,
+    code: CMapCode,
+    cid: u16,
     remaining: &mut u64,
-) -> crate::Result<HashMap<u16, String>> {
-    let mut reader = CMapReader::new(content);
-    let mut map = HashMap::new();
-    let mut section: Option<&[u8]> = None;
-    let mut code_space_width = None;
+) -> crate::Result<()> {
+    *remaining = remaining.checked_sub(64).ok_or(FontMappingLimitExceeded)?;
+    map.insert(code, cid);
+    Ok(())
+}
+
+/// Every mapping entry costs at least 64 bytes, so fail before expanding a
+/// huge (up to 32-bit code) range one entry at a time.
+fn check_cmap_range_budget(count: u64, remaining: u64) -> crate::Result<()> {
+    if count.saturating_mul(64) > remaining {
+        return Err(FontMappingLimitExceeded.into());
+    }
+    Ok(())
+}
+
+fn cmap_cid(word: &[u8], what: &str) -> crate::Result<u16> {
+    let text = std::str::from_utf8(word)
+        .map_err(|_| anyhow::anyhow!("{what} CID is not an integer"))?;
+    let value: u32 = text
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{what} CID is not an integer"))?;
+    u16::try_from(value).map_err(|_| anyhow::anyhow!("{what} CID must be from 0 through 65535"))
+}
+
+fn cmap_source_code(bytes: &[u8], what: &str) -> crate::Result<(u32, usize)> {
+    anyhow::ensure!(
+        (1..=CMAP_CODE_MAX_BYTES).contains(&bytes.len()),
+        "{what} source codes must contain one through four bytes"
+    );
+    let value = bytes
+        .iter()
+        .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+    Ok((value, bytes.len()))
+}
+
+fn merge_cmap(target: &mut ParsedCMap, source: ParsedCMap) {
+    target.codespaces.extend(source.codespaces);
+    target.unicode.extend(source.unicode);
+    target.cids.extend(source.cids);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PredefinedCMapShape {
+    TwoByte,
+    OneByte,
+    Utf8,
+    Utf32,
+    ShiftJis,
+    Euc,
+    Gbk,
+    Big5,
+    Ksc,
+}
+
+/// Codespace geometry for mainstream predefined CMap names. Full Adobe
+/// CID/Unicode tables are not embedded: identity and Uni*/RKSJ/EUC/GBK/Big5/
+/// UHC encodings only need correct byte segmentation here, while explicit
+/// mappings in the stream still override everything.
+fn predefined_cmap_codespaces(name: &[u8], kind: CMapKind) -> Option<Vec<CodeSpaceRange>> {
+    let shape = match name {
+        b"Identity-H" | b"Identity-V" | b"Identity" | b"Adobe-Identity-UCS" => {
+            PredefinedCMapShape::TwoByte
+        }
+        b"OneByteIdentityH" | b"OneByteIdentityV" => PredefinedCMapShape::OneByte,
+        b"Adobe-Japan1-UCS2" | b"Adobe-GB1-UCS2" | b"Adobe-CNS1-UCS2" | b"Adobe-Korea1-UCS2"
+            if kind == CMapKind::Unicode =>
+        {
+            PredefinedCMapShape::TwoByte
+        }
+        _ if kind != CMapKind::Encoding => return None,
+        _ if name.starts_with(b"Uni") => {
+            if name.windows(6).any(|window| window == b"-UCS2-")
+                || name.windows(7).any(|window| window == b"-UTF16-")
+            {
+                PredefinedCMapShape::TwoByte
+            } else if name.windows(7).any(|window| window == b"-UTF32-") {
+                PredefinedCMapShape::Utf32
+            } else if name.windows(6).any(|window| window == b"-UTF8-") {
+                PredefinedCMapShape::Utf8
+            } else {
+                return None;
+            }
+        }
+        _ if name.starts_with(b"B5")
+            || name.starts_with(b"ETen")
+            || name.starts_with(b"CNS")
+            || name.starts_with(b"HK")
+            || name.starts_with(b"ETHK") =>
+        {
+            PredefinedCMapShape::Big5
+        }
+        _ if name.starts_with(b"KSC") => PredefinedCMapShape::Ksc,
+        _ if name.starts_with(b"GB") => PredefinedCMapShape::Gbk,
+        _ if name.ends_with(b"-RKSJ-H")
+            || name.ends_with(b"-RKSJ-V")
+            || name == b"RKSJ-H"
+            || name == b"RKSJ-V" =>
+        {
+            PredefinedCMapShape::ShiftJis
+        }
+        _ if name.ends_with(b"-EUC-H")
+            || name.ends_with(b"-EUC-V")
+            || name == b"EUC-H"
+            || name == b"EUC-V" =>
+        {
+            PredefinedCMapShape::Euc
+        }
+        _ => return None,
+    };
+    let ranges = match shape {
+        PredefinedCMapShape::TwoByte => vec![CodeSpaceRange::constant(&[0, 0], &[0xff, 0xff])],
+        PredefinedCMapShape::OneByte => vec![CodeSpaceRange::constant(&[0], &[0xff])],
+        PredefinedCMapShape::Utf32 => {
+            vec![CodeSpaceRange::constant(&[0, 0, 0, 0], &[0xff; 4])]
+        }
+        PredefinedCMapShape::Utf8 => vec![
+            CodeSpaceRange::constant(&[0x00], &[0x7f]),
+            CodeSpaceRange::constant(&[0xc2, 0x80], &[0xdf, 0xbf]),
+            CodeSpaceRange::constant(&[0xe0, 0x80, 0x80], &[0xef, 0xbf, 0xbf]),
+            CodeSpaceRange::constant(
+                &[0xf0, 0x80, 0x80, 0x80],
+                &[0xf4, 0xbf, 0xbf, 0xbf],
+            ),
+        ],
+        PredefinedCMapShape::ShiftJis => vec![
+            CodeSpaceRange::constant(&[0x00], &[0x80]),
+            CodeSpaceRange::constant(&[0xa0], &[0xdf]),
+            CodeSpaceRange::constant(&[0x81, 0x40], &[0x9f, 0xfc]),
+            CodeSpaceRange::constant(&[0xe0, 0x40], &[0xfc, 0xfc]),
+        ],
+        PredefinedCMapShape::Euc => vec![
+            CodeSpaceRange::constant(&[0x00], &[0x7f]),
+            CodeSpaceRange::constant(&[0xa1, 0xa1], &[0xfe, 0xfe]),
+        ],
+        PredefinedCMapShape::Gbk | PredefinedCMapShape::Big5 => vec![
+            CodeSpaceRange::constant(&[0x00], &[0x7f]),
+            CodeSpaceRange::constant(&[0x81, 0x40], &[0xfe, 0xfe]),
+        ],
+        PredefinedCMapShape::Ksc => vec![
+            CodeSpaceRange::constant(&[0x00], &[0x7f]),
+            CodeSpaceRange::constant(&[0x81, 0x41], &[0xfe, 0xfe]),
+        ],
+    };
+    Some(ranges)
+}
+
+fn named_cmap(name: &[u8], kind: CMapKind) -> ParsedCMap {
+    ParsedCMap {
+        codespaces: predefined_cmap_codespaces(name, kind).unwrap_or_default(),
+        ..ParsedCMap::default()
+    }
+}
+
+/// Resolves embedded `/UseCMap` streams and `usecmap` names while parsing a
+/// CMap. Unknown external names are tolerated like pdfminer's CMapNotFound
+/// suppression: local mappings still apply.
+struct CMapLoader<'a> {
+    doc: &'a Document,
+    kind: CMapKind,
+    limit: u64,
+    active: Vec<lopdf::ObjectId>,
+    depth: usize,
+}
+
+impl<'a> CMapLoader<'a> {
+    fn new(doc: &'a Document, kind: CMapKind, limit: u64) -> Self {
+        Self {
+            doc,
+            kind,
+            limit,
+            active: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    fn parse_stream(
+        &mut self,
+        stream: &lopdf::Stream,
+        object_id: Option<lopdf::ObjectId>,
+        what: &str,
+        remaining: &mut u64,
+    ) -> crate::Result<ParsedCMap> {
+        if let Some(id) = object_id {
+            anyhow::ensure!(
+                !self.active.contains(&id),
+                "{what} UseCMap has a cyclic reference"
+            );
+        }
+        anyhow::ensure!(
+            self.depth < CMAP_USE_DEPTH_LIMIT,
+            "{what} UseCMap nesting exceeds {CMAP_USE_DEPTH_LIMIT} levels"
+        );
+        if let Some(id) = object_id {
+            self.active.push(id);
+        }
+        self.depth += 1;
+        let result = self.parse_stream_inner(stream, what, remaining);
+        self.depth -= 1;
+        if object_id.is_some() {
+            self.active.pop();
+        }
+        result
+    }
+
+    fn parse_stream_inner(
+        &mut self,
+        stream: &lopdf::Stream,
+        what: &str,
+        remaining: &mut u64,
+    ) -> crate::Result<ParsedCMap> {
+        let content =
+            super::pdf_stream::plain_content_limited_in(self.doc, stream, self.limit, what)?;
+        let local = parse_cmap_program(&content, self.kind, what, remaining)?;
+        drop(content);
+        let mut merged = ParsedCMap::default();
+        if let Ok(value) = stream.dict.get(b"UseCMap") {
+            let (base_id, base_object) = deref_with_id(self.doc, value).ok_or_else(|| {
+                anyhow::anyhow!("{what} UseCMap reference cannot be resolved")
+            })?;
+            if !matches!(base_object, Object::Null) {
+                match base_object {
+                    Object::Name(name) => merge_cmap(&mut merged, named_cmap(name, self.kind)),
+                    Object::Stream(base_stream) => {
+                        let base = self.parse_stream(base_stream, base_id, what, remaining)?;
+                        merge_cmap(&mut merged, base);
+                    }
+                    _ => anyhow::bail!("{what} UseCMap must be a CMap name or stream"),
+                }
+            }
+        }
+        for name in &local.base_names {
+            merge_cmap(&mut merged, named_cmap(name, self.kind));
+        }
+        merge_cmap(&mut merged, local);
+        Ok(merged)
+    }
+}
+
+fn parse_cmap_program(
+    content: &[u8],
+    kind: CMapKind,
+    what: &str,
+    remaining: &mut u64,
+) -> crate::Result<ParsedCMap> {
+    let mut reader = CMapReader::new(content, what);
+    let mut cmap = ParsedCMap::default();
+    let mut section: Option<CMapSection> = None;
+    let mut previous_word: Option<&[u8]> = None;
     while let Some(token) = reader.next()? {
+        if let CMapToken::Word(word) = &token {
+            let word = *word;
+            if word == b"usecmap" {
+                anyhow::ensure!(section.is_none(), "{what} has an invalid mapping entry");
+                let name = previous_word
+                    .filter(|word| word.starts_with(b"/"))
+                    .map(|word| &word[1..])
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("{what} usecmap requires a /Name operand"))?;
+                let cost = name.len() as u64;
+                *remaining = remaining
+                    .checked_sub(cost)
+                    .ok_or(FontMappingLimitExceeded)?;
+                cmap.base_names.push(name.to_vec());
+                previous_word = None;
+                continue;
+            }
+            previous_word = Some(word);
+        } else {
+            previous_word = None;
+        }
         match token {
             CMapToken::Word(b"begincodespacerange") => {
-                anyhow::ensure!(
-                    section.is_none(),
-                    "PDF /ToUnicode has nested mapping sections"
-                );
-                section = Some(b"codespace");
+                anyhow::ensure!(section.is_none(), "{what} has nested mapping sections");
+                section = Some(CMapSection::Codespace);
             }
             CMapToken::Word(b"endcodespacerange") => {
                 anyhow::ensure!(
-                    section == Some(b"codespace"),
-                    "PDF /ToUnicode has an unexpected endcodespacerange"
+                    section == Some(CMapSection::Codespace),
+                    "{what} has an unexpected endcodespacerange"
                 );
                 section = None;
             }
-            CMapToken::Word(b"usecmap") => anyhow::bail!(
-                "PDF /ToUnicode usecmap requires an external CMap unsupported by the native parser"
-            ),
-            CMapToken::Word(b"beginbfchar") => {
-                anyhow::ensure!(
-                    section.is_none(),
-                    "PDF /ToUnicode has nested mapping sections"
-                );
-                section = Some(b"bfchar");
+            CMapToken::Word(b"beginbfchar") if kind == CMapKind::Unicode => {
+                anyhow::ensure!(section.is_none(), "{what} has nested mapping sections");
+                section = Some(CMapSection::BfChar);
             }
-            CMapToken::Word(b"beginbfrange") => {
+            CMapToken::Word(b"endbfchar") if kind == CMapKind::Unicode => {
                 anyhow::ensure!(
-                    section.is_none(),
-                    "PDF /ToUnicode has nested mapping sections"
-                );
-                section = Some(b"bfrange");
-            }
-            CMapToken::Word(b"endbfchar") => {
-                anyhow::ensure!(
-                    section == Some(b"bfchar"),
-                    "PDF /ToUnicode has an unexpected endbfchar"
+                    section == Some(CMapSection::BfChar),
+                    "{what} has an unexpected endbfchar"
                 );
                 section = None;
             }
-            CMapToken::Word(b"endbfrange") => {
+            CMapToken::Word(b"beginbfrange") if kind == CMapKind::Unicode => {
+                anyhow::ensure!(section.is_none(), "{what} has nested mapping sections");
+                section = Some(CMapSection::BfRange);
+            }
+            CMapToken::Word(b"endbfrange") if kind == CMapKind::Unicode => {
                 anyhow::ensure!(
-                    section == Some(b"bfrange"),
-                    "PDF /ToUnicode has an unexpected endbfrange"
+                    section == Some(CMapSection::BfRange),
+                    "{what} has an unexpected endbfrange"
+                );
+                section = None;
+            }
+            CMapToken::Word(b"begincidchar") if kind == CMapKind::Encoding => {
+                anyhow::ensure!(section.is_none(), "{what} has nested mapping sections");
+                section = Some(CMapSection::CidChar);
+            }
+            CMapToken::Word(b"endcidchar") if kind == CMapKind::Encoding => {
+                anyhow::ensure!(
+                    section == Some(CMapSection::CidChar),
+                    "{what} has an unexpected endcidchar"
+                );
+                section = None;
+            }
+            CMapToken::Word(b"begincidrange") if kind == CMapKind::Encoding => {
+                anyhow::ensure!(section.is_none(), "{what} has nested mapping sections");
+                section = Some(CMapSection::CidRange);
+            }
+            CMapToken::Word(b"endcidrange") if kind == CMapKind::Encoding => {
+                anyhow::ensure!(
+                    section == Some(CMapSection::CidRange),
+                    "{what} has an unexpected endcidrange"
                 );
                 section = None;
             }
             CMapToken::Word(b"endcmap") => break,
             source @ (CMapToken::Hex(_) | CMapToken::Literal(_))
-                if section == Some(b"codespace") =>
+                if section == Some(CMapSection::Codespace) =>
             {
-                let (start, width) = cmap_source_code(&cmap_string_bytes(source)?)?;
-                let (end, end_width) = cmap_source_code(&reader.string_bytes()?)?;
-                anyhow::ensure!(
-                    width == end_width && end >= start,
-                    "PDF /ToUnicode codespace range is invalid"
-                );
-                anyhow::ensure!(
-                    code_space_width.is_none_or(|previous| previous == width),
-                    "PDF /ToUnicode mixed-width codespaces are unsupported by the native parser"
-                );
-                code_space_width = Some(width);
+                let start = cmap_string_bytes(source, what)?;
+                let end = reader.string_bytes()?;
+                cmap.codespaces.push(CodeSpaceRange::new(&start, &end, what)?);
             }
-            source @ (CMapToken::Hex(_) | CMapToken::Literal(_)) if section == Some(b"bfchar") => {
-                let (code, _) = cmap_source_code(&cmap_string_bytes(source)?)?;
+            source @ (CMapToken::Hex(_) | CMapToken::Literal(_))
+                if section == Some(CMapSection::BfChar) =>
+            {
+                let bytes = cmap_string_bytes(source, what)?;
+                let (value, width) = cmap_source_code(&bytes, what)?;
                 let target = reader.string_bytes()?;
-                insert_cmap_mapping(&mut map, code, cmap_unicode(&target)?, remaining)?;
+                insert_cmap_mapping(
+                    &mut cmap.unicode,
+                    CMapCode {
+                        width: width as u8,
+                        value,
+                    },
+                    cmap_unicode(&target, what)?,
+                    remaining,
+                )?;
             }
-            source @ (CMapToken::Hex(_) | CMapToken::Literal(_)) if section == Some(b"bfrange") => {
-                let (start, start_width) = cmap_source_code(&cmap_string_bytes(source)?)?;
-                let (end, end_width) = cmap_source_code(&reader.string_bytes()?)?;
+            source @ (CMapToken::Hex(_) | CMapToken::Literal(_))
+                if section == Some(CMapSection::BfRange) =>
+            {
+                let (start, start_width) =
+                    cmap_source_code(&cmap_string_bytes(source, what)?, what)?;
+                let (end, end_width) = cmap_source_code(&reader.string_bytes()?, what)?;
                 anyhow::ensure!(
                     start_width == end_width,
-                    "PDF /ToUnicode source range lengths do not match"
+                    "{what} source range lengths do not match"
                 );
-                anyhow::ensure!(end >= start, "PDF /ToUnicode has a descending source range");
+                anyhow::ensure!(end >= start, "{what} has a descending source range");
+                let count = u64::from(end) - u64::from(start) + 1;
+                check_cmap_range_budget(count, *remaining)?;
+                let width = start_width as u8;
                 match reader.next()? {
                     Some(target @ (CMapToken::Hex(_) | CMapToken::Literal(_))) => {
-                        let mut target = cmap_string_bytes(target)?;
-                        for code in start..=end {
-                            insert_cmap_mapping(&mut map, code, cmap_unicode(&target)?, remaining)?;
-                            if code != end {
+                        let mut target = cmap_string_bytes(target, what)?;
+                        for offset in 0..count {
+                            let code = CMapCode {
+                                width,
+                                value: start + offset as u32,
+                            };
+                            insert_cmap_mapping(
+                                &mut cmap.unicode,
+                                code,
+                                cmap_unicode(&target, what)?,
+                                remaining,
+                            )?;
+                            if offset + 1 < count {
                                 anyhow::ensure!(
                                     increment_cmap_bytes(&mut target),
-                                    "PDF /ToUnicode destination range overflows"
+                                    "{what} destination range overflows"
                                 );
                             }
                         }
                     }
                     Some(CMapToken::ArrayStart) => {
-                        for code in start..=end {
+                        for offset in 0..count {
                             let target = reader.string_bytes()?;
-                            insert_cmap_mapping(&mut map, code, cmap_unicode(&target)?, remaining)?;
+                            let code = CMapCode {
+                                width,
+                                value: start + offset as u32,
+                            };
+                            insert_cmap_mapping(
+                                &mut cmap.unicode,
+                                code,
+                                cmap_unicode(&target, what)?,
+                                remaining,
+                            )?;
                         }
                         anyhow::ensure!(
                             reader.next()? == Some(CMapToken::ArrayEnd),
-                            "PDF /ToUnicode range array length does not match its source range"
+                            "{what} range array length does not match its source range"
                         );
                     }
-                    _ => anyhow::bail!("PDF /ToUnicode range requires a hex string or array"),
+                    _ => anyhow::bail!("{what} range requires a hex string or array"),
                 }
             }
-            _ if section.is_some() => anyhow::bail!("PDF /ToUnicode has an invalid mapping entry"),
+            source @ (CMapToken::Hex(_) | CMapToken::Literal(_))
+                if section == Some(CMapSection::CidChar) =>
+            {
+                let bytes = cmap_string_bytes(source, what)?;
+                let (value, width) = cmap_source_code(&bytes, what)?;
+                let cid = match reader.next()? {
+                    Some(CMapToken::Word(word)) => cmap_cid(word, what)?,
+                    _ => anyhow::bail!("{what} cidchar requires an integer CID"),
+                };
+                insert_cid_mapping(
+                    &mut cmap.cids,
+                    CMapCode {
+                        width: width as u8,
+                        value,
+                    },
+                    cid,
+                    remaining,
+                )?;
+            }
+            source @ (CMapToken::Hex(_) | CMapToken::Literal(_))
+                if section == Some(CMapSection::CidRange) =>
+            {
+                let (start, start_width) =
+                    cmap_source_code(&cmap_string_bytes(source, what)?, what)?;
+                let (end, end_width) = cmap_source_code(&reader.string_bytes()?, what)?;
+                anyhow::ensure!(
+                    start_width == end_width,
+                    "{what} source range lengths do not match"
+                );
+                anyhow::ensure!(end >= start, "{what} has a descending source range");
+                let cid = match reader.next()? {
+                    Some(CMapToken::Word(word)) => cmap_cid(word, what)?,
+                    _ => anyhow::bail!("{what} cidrange requires an integer starting CID"),
+                };
+                let count = u64::from(end) - u64::from(start) + 1;
+                anyhow::ensure!(
+                    u64::from(cid) + count - 1 <= u64::from(u16::MAX),
+                    "{what} CID range overflows"
+                );
+                check_cmap_range_budget(count, *remaining)?;
+                for offset in 0..count {
+                    let code = CMapCode {
+                        width: start_width as u8,
+                        value: start + offset as u32,
+                    };
+                    insert_cid_mapping(
+                        &mut cmap.cids,
+                        code,
+                        cid + offset as u16,
+                        remaining,
+                    )?;
+                }
+            }
+            _ if section.is_some() => anyhow::bail!("{what} has an invalid mapping entry"),
             _ => {}
         }
     }
-    anyhow::ensure!(
-        section.is_none(),
-        "PDF /ToUnicode has an unterminated mapping section"
-    );
-    Ok(map)
+    anyhow::ensure!(section.is_none(), "{what} has an unterminated mapping section");
+    Ok(cmap)
 }
 
-fn cmap_string_bytes(token: CMapToken<'_>) -> crate::Result<Vec<u8>> {
+
+
+
+
+fn cmap_string_bytes(token: CMapToken<'_>, what: &str) -> crate::Result<Vec<u8>> {
     match token {
-        CMapToken::Hex(value) => decode_cmap_hex(value),
+        CMapToken::Hex(value) => decode_cmap_hex(value, what),
         CMapToken::Literal(value) => {
             let mut bytes = Vec::new();
             let mut offset = 0;
@@ -1926,7 +2539,7 @@ fn cmap_string_bytes(token: CMapToken<'_>) -> crate::Result<Vec<u8>> {
                 offset += 1;
                 if byte == b'\\' {
                     let escaped = *value.get(offset).ok_or_else(|| {
-                        anyhow::anyhow!("PDF /ToUnicode has an incomplete literal escape")
+                        anyhow::anyhow!("{what} has an incomplete literal escape")
                     })?;
                     offset += 1;
                     match escaped {
@@ -1968,11 +2581,11 @@ fn cmap_string_bytes(token: CMapToken<'_>) -> crate::Result<Vec<u8>> {
             }
             Ok(bytes)
         }
-        _ => anyhow::bail!("PDF /ToUnicode mapping requires a byte string"),
+        _ => anyhow::bail!("{what} mapping requires a byte string"),
     }
 }
 
-fn decode_cmap_hex(value: &[u8]) -> crate::Result<Vec<u8>> {
+fn decode_cmap_hex(value: &[u8], what: &str) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut high = None;
     for byte in value.iter().copied().filter(|byte| !cmap_whitespace(*byte)) {
@@ -1980,7 +2593,7 @@ fn decode_cmap_hex(value: &[u8]) -> crate::Result<Vec<u8>> {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'f' => byte - b'a' + 10,
             b'A'..=b'F' => byte - b'A' + 10,
-            _ => anyhow::bail!("PDF /ToUnicode contains an invalid hex digit"),
+            _ => anyhow::bail!("{what} contains an invalid hex digit"),
         };
         if let Some(high) = high.take() {
             bytes.push(high * 16 + digit);
@@ -1994,19 +2607,10 @@ fn decode_cmap_hex(value: &[u8]) -> crate::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn cmap_source_code(bytes: &[u8]) -> crate::Result<(u16, usize)> {
-    let code = match bytes {
-        [low] => u16::from(*low),
-        [high, low] => u16::from_be_bytes([*high, *low]),
-        _ => anyhow::bail!("PDF /ToUnicode source codes must contain one or two bytes"),
-    };
-    Ok((code, bytes.len()))
-}
-
-fn cmap_unicode(bytes: &[u8]) -> crate::Result<String> {
+fn cmap_unicode(bytes: &[u8], what: &str) -> crate::Result<String> {
     anyhow::ensure!(
         bytes.len().is_multiple_of(2),
-        "PDF /ToUnicode destination is not UTF-16BE"
+        "{what} destination is not UTF-16BE"
     );
     char::decode_utf16(
         bytes
@@ -2014,7 +2618,7 @@ fn cmap_unicode(bytes: &[u8]) -> crate::Result<String> {
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]])),
     )
     .collect::<std::result::Result<String, _>>()
-    .map_err(|error| anyhow::anyhow!("PDF /ToUnicode destination contains invalid UTF-16: {error}"))
+    .map_err(|error| anyhow::anyhow!("{what} destination contains invalid UTF-16: {error}"))
 }
 
 fn increment_cmap_bytes(bytes: &mut [u8]) -> bool {
