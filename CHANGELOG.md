@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.123] - 2026-12-20
+
+OpenAI o-series requests drop unsupported sampling fields.
+
+### OpenAI o-series fields
+
+- **Reasoning models**: chat requests for o1/o3/o4 model names now omit
+  `temperature`, `top_p`, `presence_penalty` and `frequency_penalty` while
+  keeping `max_completion_tokens`; GPT-5 keeps its existing policy.
+- **UI sweep**: 40 dynamic routes at desktop and phone widths (80 checks) showed
+  no page errors; dataset detail/files/configuration/retrieval/logs/knowledge-graph
+  and legacy KB routes are included.
+- **Tests**: extended the sampling policy test with o3 assertions and a GPT-5
+  control; full library suite 2,800 passed.
+
 ## [0.130.122] - 2026-12-20
 
 VolcEngine JSON credentials and Mistral request fields are supported.

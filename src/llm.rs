@@ -3400,15 +3400,27 @@ fn build_chat_request_body(
     // Reasoning models (OpenAI o-series and GPT-5) accept
     // `max_completion_tokens` instead of the deprecated `max_tokens`.
     let model_leaf = model_lower.rsplit('/').next().unwrap_or(&model_lower);
-    if model_lower.contains("gpt-5")
-        || model_leaf.starts_with("o1")
+    let openai_reasoning = model_leaf.starts_with("o1")
         || model_leaf.starts_with("o3")
-        || model_leaf.starts_with("o4")
-    {
+        || model_leaf.starts_with("o4");
+    if model_lower.contains("gpt-5") || openai_reasoning {
         if let Some(object) = body.as_object_mut() {
             object.remove("max_tokens");
         }
         body["max_completion_tokens"] = serde_json::json!(generation.max_tokens);
+    }
+    // OpenAI o-series does not accept sampling or penalty fields.
+    if openai_reasoning {
+        if let Some(object) = body.as_object_mut() {
+            for key in [
+                "temperature",
+                "top_p",
+                "presence_penalty",
+                "frequency_penalty",
+            ] {
+                object.remove(key);
+            }
+        }
     }
     if model_lower.contains("qwen3") {
         // -preview variants and the flagship reasoning model qwen3.8-2.4t-a95b
