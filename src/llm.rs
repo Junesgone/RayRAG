@@ -1823,6 +1823,16 @@ fn parse_anthropic_tool_chat_completion(json: &serde_json::Value) -> Result<Tool
             }
         }
     }
+    if tool_calls.is_empty()
+        && json.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens")
+        && !content.is_empty()
+    {
+        content.push_str(if is_chinese_ratio(&content) {
+            "······\n由于长度的原因，回答被截断了，要继续吗？"
+        } else {
+            "...\nFor the content length reason, it stopped, continue?"
+        });
+    }
     let usage = json.get("usage").and_then(|usage| {
         TokenUsage {
             prompt_tokens: usage

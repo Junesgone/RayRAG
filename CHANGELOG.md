@@ -2,6 +2,18 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.129] - 2026-12-20
+
+Anthropic tool responses also show the max_tokens truncation notice.
+
+### Anthropic tool truncation
+
+- **Non-tool tool responses**: `parse_anthropic_tool_chat_completion` now
+  appends the same Anthropic English/Chinese truncation notice when
+  `stop_reason=max_tokens` and no tool calls were returned.
+- **Tests**: extended the Anthropic truncation test with a tool-response case;
+  full library suite 2,803 passed.
+
 ## [0.130.128] - 2026-12-20
 
 Bedrock streaming max_tokens responses include the truncation notice.
