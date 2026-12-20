@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.122] - 2026-12-20
+
+VolcEngine JSON credentials and Mistral request fields are supported.
+
+### VolcEngine and Mistral parity
+
+- **VolcEngine**: when the provider/base points at VolcEngine and `api_key` is
+  a JSON object, `ark_api_key` becomes the bearer token and `ep_id` +
+  `endpoint_id` becomes the wire model name, matching upstream
+  `VolcEngineChat.__init__`.
+- **Mistral**: chat requests for Mistral provider/base/model names drop
+  `presence_penalty`/`frequency_penalty`, matching upstream `MistralChat._clean_conf`.
+- **Tests**: added VolcEngine credential and Mistral field tests; full library
+  suite 2,800 passed.
+
 ## [0.130.121] - 2026-12-20
 
 Dataset and legacy KB pages no longer raise runtime script errors.

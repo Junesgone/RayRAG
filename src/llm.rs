@@ -2133,6 +2133,41 @@ impl LlmClient {
         if is_deepseek_endpoint(&config.api_base) && config.deepseek == DeepSeekOptions::default() {
             config.deepseek = DeepSeekOptions::from_env();
         }
+        // Upstream VolcEngineChat accepts a JSON key carrying ark_api_key plus
+        // ep_id/endpoint_id; the endpoint id becomes the wire model name.
+        let provider_lower = config
+            .provider
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let base_lower = config.api_base.to_ascii_lowercase();
+        if provider_lower.contains("volcengine")
+            || provider_lower.contains("volc")
+            || base_lower.contains("volces.com")
+            || base_lower.contains("volcengine")
+        {
+            if let Ok(serde_json::Value::Object(object)) =
+                serde_json::from_str::<serde_json::Value>(config.api_key.trim())
+            {
+                if let Some(ark) = object
+                    .get("ark_api_key")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    config.api_key = ark.to_string();
+                }
+                let ep = object
+                    .get("ep_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let endpoint = object
+                    .get("endpoint_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !ep.is_empty() || !endpoint.is_empty() {
+                    config.model = format!("{ep}{endpoint}");
+                }
+            }
+        }
         config.model = crate::model_meta::normalize_chat_model_name(
             config.provider.as_deref(),
             &config.api_base,
@@ -3403,6 +3438,17 @@ fn build_chat_request_body(
         if let Some(object) = body.as_object_mut() {
             object.remove("temperature");
             object.remove("top_p");
+        }
+    }
+    // Upstream MistralChat only sends temperature/top_p/max_tokens.
+    if provider_lower.contains("mistral")
+        || base_lower.contains("mistral.ai")
+        || model_lower.starts_with("mistral")
+        || model_lower.starts_with("codestral")
+    {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("presence_penalty");
+            object.remove("frequency_penalty");
         }
     }
     // Upstream HunYuan provider rejects presence_penalty/frequency_penalty.
