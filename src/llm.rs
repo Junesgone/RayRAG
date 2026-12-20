@@ -1609,6 +1609,14 @@ pub(crate) fn parse_anthropic_chat_completion(json: &serde_json::Value) -> Resul
     let content = if content.is_empty() {
         "(empty response)".to_string()
     } else {
+        let mut content = content;
+        if json.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens") {
+            content.push_str(if is_chinese_ratio(&content) {
+                "······\n由于长度的原因，回答被截断了，要继续吗？"
+            } else {
+                "...\nFor the content length reason, it stopped, continue?"
+            });
+        }
         content
     };
     let usage = json.get("usage").and_then(|usage| {
@@ -2563,6 +2571,7 @@ impl LlmClient {
             anyhow::bail!("Anthropic stream error ({status}): {text}");
         }
         let mut full = String::new();
+        let mut stop_reason: Option<String> = None;
         let mut buffer = String::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -2596,7 +2605,23 @@ impl LlmClient {
                     full.push_str(delta);
                     on_chunk(delta);
                 }
+                if value["type"].as_str() == Some("message_delta")
+                    && let Some(reason) = value
+                        .pointer("/delta/stop_reason")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    stop_reason = Some(reason.to_string());
+                }
             }
+        }
+        if stop_reason.as_deref() == Some("max_tokens") && !full.is_empty() {
+            let notice = if is_chinese_ratio(&full) {
+                "······\n由于长度的原因，回答被截断了，要继续吗？"
+            } else {
+                "...\nFor the content length reason, it stopped, continue?"
+            };
+            full.push_str(notice);
+            on_chunk(notice);
         }
         if full.is_empty() {
             anyhow::bail!("Anthropic stream returned no text");

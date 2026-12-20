@@ -2,6 +2,20 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.125] - 2026-12-20
+
+Anthropic max_tokens responses include RAGFlow's truncation notice.
+
+### Anthropic truncation notice
+
+- **Non-streaming and streaming**: Anthropic Messages responses with
+  `stop_reason=max_tokens` now append RAGFlow's Anthropic notice (English
+  `...\nFor the content length reason, it stopped, continue?` or the Chinese
+  equivalent when the answer is mostly CJK); streaming watches
+  `message_delta.delta.stop_reason` and emits the notice as a final chunk.
+- **Tests**: added English and Chinese parser cases; full library suite 2,801
+  passed.
+
 ## [0.130.124] - 2026-12-20
 
 Responses API tool requests follow the same reasoning-model sampling policy.
