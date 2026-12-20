@@ -690,7 +690,12 @@ impl Pipeline {
                 let output = client.parse_file(name, data).await.map_err(|error| {
                     anyhow::anyhow!("Docling parsing failed for {name}: {error}. {guidance}")
                 })?;
-                return Ok(parser::new_document(name, output.content, mime, data.len()));
+                let mut document = parser::new_document(name, output.content, mime, data.len());
+                // Upstream `DoclingParser.parse_pdf` extracts the PDF outline
+                // before dispatching to the remote service as well; keep the
+                // transient `__outline__` metadata identical to the local path.
+                crate::parser::docling::attach_pdf_outline(&mut document, name, data);
+                return Ok(document);
             }
             // No remote service: use the embedded Rust port of Docling. It
             // handles the PDF text layer and every declarative format (DOCX,

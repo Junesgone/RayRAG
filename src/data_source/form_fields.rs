@@ -245,14 +245,47 @@ impl FormFieldSpec {
 pub fn validate_config(source: &str, config: &serde_json::Value) -> Vec<(String, String)> {
     let mut values: HashMap<String, String> = HashMap::new();
     flatten_config("config", config, &mut values);
-    fields_for(source)
-        .into_iter()
-        .flat_map(|field| field.validate)
+    let fields = fields_for(source);
+    let mut failures: Vec<(String, String)> = fields
+        .iter()
+        .flat_map(|field| field.validate.iter())
         .filter_map(|rule| {
             rule.check(&values)
                 .map(|message| (rule.field.clone(), message))
         })
-        .collect()
+        .collect();
+    // The per-field `required` flags are enforced here too. The dialog's
+    // browser-side `required` attribute never runs when an API caller posts the
+    // nested `config` object straight to create/update, so without this check a
+    // WebDAV source with no server URL or password was stored successfully and
+    // could only fail later, at Test/Sync time. A required field that is hidden
+    // by its `show_when` predicates (Jira's cloud/server split), is an
+    // informational panel, or carries a non-empty schema default (REST_API's
+    // method/auth/pagination selects) is not an error. Fields already reported
+    // by a cross-field rule keep that rule's upstream sentence instead of a
+    // duplicate generic message.
+    for field in &fields {
+        if field.field_type == "Custom" || !field.required || !field.visible(&values) {
+            continue;
+        }
+        if field
+            .default_value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            continue;
+        }
+        if failures.iter().any(|(name, _)| name == &field.name) {
+            continue;
+        }
+        let filled = values
+            .get(&field.name)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !filled {
+            failures.push((field.name.clone(), format!("{} is required", field.label)));
+        }
+    }
+    failures
 }
 
 /// Flatten a connector configuration into the dot-paths the rules speak

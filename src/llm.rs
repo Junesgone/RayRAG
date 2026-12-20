@@ -819,9 +819,9 @@ fn parse_vertex_chat_key(api_key: &str) -> Result<VertexChatKey> {
 }
 
 /// Upstream falls back to Google Application Default Credentials when the
-/// service-account field is blank. Only the local
-/// `GOOGLE_APPLICATION_CREDENTIALS` service-account file is handled (no GCE
-/// metadata-server probe).
+/// service-account field is blank. The local
+/// `GOOGLE_APPLICATION_CREDENTIALS` service-account file is read here; the GCE
+/// metadata-server fallback is probed lazily by `vertex_access_token`.
 fn vertex_adc_service_account() -> Result<Option<serde_json::Value>> {
     let Some(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
         .ok()
@@ -1115,6 +1115,400 @@ fn parse_vertex_chat_completion(json: &serde_json::Value) -> Result<ChatCompleti
     };
     Ok(ChatCompletion {
         content,
+        usage: vertex_token_usage(json),
+    })
+}
+
+fn is_vertex_claude_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
+/// Vertex Claude model ids keep their `@version` suffix in the rawPredict
+/// path; strip a publisher prefix, then percent-encode everything except
+/// URL-safe characters and `@`.
+fn vertex_claude_model_segment(model: &str) -> String {
+    let trimmed = model.trim();
+    let trimmed = trimmed
+        .strip_prefix("publishers/anthropic/models/")
+        .or_else(|| trimmed.strip_prefix("models/"))
+        .unwrap_or(trimmed);
+    let mut encoded = String::new();
+    for byte in trimmed.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Anthropic Messages API on Vertex AI (`publishers/anthropic/models`):
+/// `:rawPredict` for one-shot completions and `:streamRawPredict` for SSE.
+fn vertex_claude_url(api_base: &str, key: &VertexChatKey, model: &str, stream: bool) -> String {
+    let region = key.region.trim();
+    let region_lower = region.to_ascii_lowercase();
+    let base = api_base.trim().trim_end_matches('/');
+    let base_lower = base.to_ascii_lowercase();
+    let root = if base.is_empty()
+        || base_lower.contains("aiplatform.googleapis.com")
+        || base_lower.contains("minimaxi.com")
+    {
+        match region_lower.as_str() {
+            "global" => "https://aiplatform.googleapis.com/v1".to_string(),
+            "eu" => "https://aiplatform.eu.rep.googleapis.com/v1".to_string(),
+            "us" => "https://aiplatform.us.rep.googleapis.com/v1".to_string(),
+            _ => format!("https://{region}-aiplatform.googleapis.com/v1"),
+        }
+    } else {
+        base.to_string()
+    };
+    let action = if stream {
+        ":streamRawPredict"
+    } else {
+        ":rawPredict"
+    };
+    format!(
+        "{root}/projects/{}/locations/{}/publishers/anthropic/models/{}{action}",
+        percent_encode_path_segment(&key.project),
+        percent_encode_path_segment(region),
+        vertex_claude_model_segment(model)
+    )
+}
+
+/// Convert an Anthropic Messages request body into the Vertex rawPredict
+/// shape: the model moves to the URL and the body carries `anthropic_version`.
+fn vertex_claude_body(mut body: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("model");
+        object.insert(
+            "anthropic_version".into(),
+            serde_json::Value::String("vertex-2023-10-16".into()),
+        );
+    }
+    body
+}
+
+/// GCE/GKE metadata host (google-auth honours `GCE_METADATA_HOST` and the
+/// legacy `GCE_METADATA_IP` override).
+fn gce_metadata_host() -> String {
+    for name in ["GCE_METADATA_HOST", "GCE_METADATA_IP"] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim().trim_end_matches('/');
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    "metadata.google.internal".to_string()
+}
+
+fn vertex_metadata_token_url(host: &str) -> String {
+    let host = host.trim().trim_end_matches('/');
+    let root = if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_string()
+    } else {
+        format!("http://{host}")
+    };
+    format!("{root}/computeMetadata/v1/instance/service-accounts/default/token")
+}
+
+fn push_vertex_content(
+    output: &mut Vec<(String, Vec<serde_json::Value>)>,
+    role: &str,
+    mut parts: Vec<serde_json::Value>,
+) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some((last_role, last_parts)) = output.last_mut()
+        && last_role == role
+    {
+        last_parts.append(&mut parts);
+        return;
+    }
+    output.push((role.to_string(), parts));
+}
+
+fn vertex_function_response(content: &str) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(serde_json::Value::Object(object)) => serde_json::Value::Object(object),
+        Ok(other) => serde_json::json!({"result": other}),
+        Err(_) => serde_json::json!({"result": content}),
+    }
+}
+
+/// Map the tool-calling conversation onto Gemini `contents`: assistant tool
+/// calls become `functionCall` parts and tool results become `functionResponse`
+/// parts on the user turn. Call ids are matched back to function names because
+/// Gemini correlates responses by name.
+fn vertex_tool_messages(
+    messages: &[ToolChatMessage],
+) -> (Option<String>, Vec<serde_json::Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut output: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        match role.as_str() {
+            "system" | "developer" => {
+                if !content.is_empty() {
+                    system_parts.push(content.to_string());
+                }
+            }
+            "assistant" | "model" => {
+                let mut parts = Vec::new();
+                if !content.is_empty() {
+                    parts.push(serde_json::json!({"text": content}));
+                }
+                for call in &message.tool_calls {
+                    if !call.id.is_empty() {
+                        call_names.insert(call.id.clone(), call.function.name.clone());
+                    }
+                    let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                        .ok()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    parts.push(serde_json::json!({
+                        "functionCall": {
+                            "name": call.function.name,
+                            "args": args,
+                        }
+                    }));
+                }
+                push_vertex_content(&mut output, "model", parts);
+            }
+            "tool" => {
+                let call_id = message.tool_call_id.clone().unwrap_or_default();
+                let name = call_names
+                    .get(&call_id)
+                    .cloned()
+                    .or_else(|| (!call_id.is_empty()).then(|| call_id.clone()))
+                    .unwrap_or_else(|| "function".to_string());
+                let part = serde_json::json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": vertex_function_response(content),
+                    }
+                });
+                push_vertex_content(&mut output, "user", vec![part]);
+            }
+            _ => {
+                if !content.is_empty() {
+                    push_vertex_content(
+                        &mut output,
+                        "user",
+                        vec![serde_json::json!({"text": content})],
+                    );
+                }
+            }
+        }
+    }
+    let messages = output
+        .into_iter()
+        .map(|(role, parts)| serde_json::json!({"role": role, "parts": parts}))
+        .collect();
+    let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+    (system, messages)
+}
+
+/// Gemini's `Schema` rejects a few JSON Schema keywords OpenAI tool builders
+/// emit (`additionalProperties`, `$schema`, `strict`, definitions). Strip those
+/// recursively while preserving the rest of the schema.
+fn vertex_tool_parameter_schema(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut mapped = serde_json::Map::new();
+            for (key, item) in object {
+                if matches!(
+                    key.as_str(),
+                    "additionalProperties"
+                        | "$schema"
+                        | "$id"
+                        | "$defs"
+                        | "definitions"
+                        | "strict"
+                        | "examples"
+                        | "$comment"
+                ) {
+                    continue;
+                }
+                let mapped_item = match key.as_str() {
+                    "properties" => match item.as_object() {
+                        Some(properties) => serde_json::Value::Object(
+                            properties
+                                .iter()
+                                .map(|(name, schema)| {
+                                    (name.clone(), vertex_tool_parameter_schema(schema))
+                                })
+                                .collect(),
+                        ),
+                        None => item.clone(),
+                    },
+                    "items" => match item {
+                        serde_json::Value::Array(items) => serde_json::Value::Array(
+                            items.iter().map(vertex_tool_parameter_schema).collect(),
+                        ),
+                        _ => vertex_tool_parameter_schema(item),
+                    },
+                    "anyOf" | "oneOf" | "allOf" | "prefixItems" => match item.as_array() {
+                        Some(items) => serde_json::Value::Array(
+                            items.iter().map(vertex_tool_parameter_schema).collect(),
+                        ),
+                        None => item.clone(),
+                    },
+                    _ => vertex_tool_parameter_schema(item),
+                };
+                mapped.insert(key.clone(), mapped_item);
+            }
+            serde_json::Value::Object(mapped)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(vertex_tool_parameter_schema).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn vertex_function_declarations(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut declarations = Vec::new();
+    for tool in tools {
+        let function = tool.get("function").unwrap_or(tool);
+        let Some(name) = function.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let mut declaration = serde_json::json!({"name": name});
+        if let Some(description) = function
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            declaration["description"] = serde_json::Value::String(description.to_string());
+        }
+        let parameters = function
+            .get("parameters")
+            .filter(|value| value.is_object())
+            .map(vertex_tool_parameter_schema)
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+        declaration["parameters"] = parameters;
+        declarations.push(declaration);
+    }
+    declarations
+}
+
+fn build_vertex_tool_body(
+    messages: &[ToolChatMessage],
+    tools: &[serde_json::Value],
+    generation: GenerationParams,
+) -> Result<serde_json::Value> {
+    let (system, contents) = vertex_tool_messages(messages);
+    if contents.is_empty() {
+        anyhow::bail!(
+            "Google Cloud Vertex AI chat requires at least one non-system message. {VERTEX_CHAT_GUIDANCE}"
+        );
+    }
+    let mut body = serde_json::json!({
+        "contents": contents,
+        "generationConfig": {
+            "temperature": generation.temperature,
+            "topP": generation.top_p,
+            "maxOutputTokens": generation.max_tokens,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    });
+    if let Some(system) = system {
+        body["systemInstruction"] = serde_json::json!({"parts": [{"text": system}]});
+    }
+    let declarations = vertex_function_declarations(tools);
+    if !declarations.is_empty() {
+        body["tools"] = serde_json::json!([{"functionDeclarations": declarations}]);
+        body["toolConfig"] = serde_json::json!({"functionCallingConfig": {"mode": "AUTO"}});
+    }
+    Ok(body)
+}
+
+fn parse_vertex_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
+    if let Some(reason) = json
+        .pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        anyhow::bail!(
+            "Google Cloud Vertex AI blocked the request: {reason}. {VERTEX_CHAT_GUIDANCE}"
+        );
+    }
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut call_index = 0usize;
+    if let Some(parts) = json
+        .pointer("/candidates/0/content/parts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for part in parts {
+            if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                content.push_str(text);
+            }
+            let Some(call) = part.get("functionCall") else {
+                continue;
+            };
+            let name = call
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = match call.get("args") {
+                Some(serde_json::Value::String(value)) => value.clone(),
+                Some(serde_json::Value::Null) | None => "{}".to_string(),
+                Some(value) => value.to_string(),
+            };
+            let id = call
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("vertex_call_{call_index}"));
+            call_index += 1;
+            tool_calls.push(ToolCall {
+                id,
+                kind: "function".to_string(),
+                function: ToolFunctionCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            });
+        }
+    }
+    if tool_calls.is_empty() {
+        let finish = json
+            .pointer("/candidates/0/finishReason")
+            .and_then(serde_json::Value::as_str);
+        if content.is_empty() {
+            if let Some(finish) = finish.filter(|finish| {
+                matches!(
+                    *finish,
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+                )
+            }) {
+                anyhow::bail!(
+                    "Google Cloud Vertex AI blocked the response: {finish}. {VERTEX_CHAT_GUIDANCE}"
+                );
+            }
+        } else if finish == Some("MAX_TOKENS") {
+            append_truncation_notice(&mut content);
+        }
+    }
+    Ok(ToolChatCompletion {
+        content,
+        tool_calls,
         usage: vertex_token_usage(json),
     })
 }
@@ -4399,11 +4793,18 @@ impl LlmClient {
     }
 
     async fn vertex_access_token(&self, key: &VertexChatKey) -> Result<String> {
-        let Some(service) = key.service_account.as_ref() else {
-            anyhow::bail!(
-                "Google Cloud Application Default Credentials are not available: provide google_service_account_key (base64 service account JSON) or set GOOGLE_APPLICATION_CREDENTIALS to a service account file. {VERTEX_CHAT_GUIDANCE}"
-            );
-        };
+        if let Some(service) = key.service_account.as_ref() {
+            return self.vertex_service_account_access_token(service).await;
+        }
+        // Upstream `google.auth.default()` falls back to the GCE/GKE metadata
+        // server when no service-account JSON is configured.
+        self.vertex_metadata_access_token().await
+    }
+
+    async fn vertex_service_account_access_token(
+        &self,
+        service: &serde_json::Value,
+    ) -> Result<String> {
         let email = service
             .get("client_email")
             .and_then(serde_json::Value::as_str)
@@ -4494,13 +4895,85 @@ impl LlmClient {
         Ok(token)
     }
 
-    fn ensure_vertex_gemini_model(&self) -> Result<()> {
-        if self.config.model.to_ascii_lowercase().contains("claude") {
+    async fn vertex_metadata_access_token(&self) -> Result<String> {
+        let host = gce_metadata_host();
+        self.vertex_metadata_access_token_for_host(&host).await
+    }
+
+    async fn vertex_metadata_access_token_for_host(&self, host: &str) -> Result<String> {
+        let url = vertex_metadata_token_url(host);
+        let cache_key = format!("gce-metadata|{host}");
+        if let Ok(cache) = vertex_token_cache().lock()
+            && let Some(cached) = cache.get(&cache_key)
+            && cached.expires_at > std::time::Instant::now()
+        {
+            return Ok(cached.token.clone());
+        }
+        let response = self
+            .client
+            .get(&url)
+            .header("Metadata-Flavor", "Google")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Application Default Credentials are not available: the GCE metadata server could not be reached ({url}): {}. Provide google_service_account_key (base64 service account JSON), set GOOGLE_APPLICATION_CREDENTIALS to a service account file, or run with GCE/GKE metadata access. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        let status = response.status();
+        let body = crate::common::cmd_timeout::read_body_limited(
+            response,
+            crate::common::cmd_timeout::connector_body_limit_bytes(),
+            "Google Cloud metadata",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud metadata token response failed: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
             anyhow::bail!(
-                "Google Cloud Vertex AI Claude models are not supported by the native chat client yet; select a Gemini model or configure the Anthropic provider directly. {VERTEX_CHAT_GUIDANCE}"
+                "Google Cloud metadata token endpoint returned {status}: {}. {VERTEX_CHAT_GUIDANCE}",
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
             );
         }
-        Ok(())
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud metadata token response is not valid JSON: {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        let token = value
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Google Cloud metadata token response is missing access_token. {VERTEX_CHAT_GUIDANCE}"
+                )
+            })?
+            .to_string();
+        let expires_in = value
+            .get("expires_in")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(3600)
+            .max(1);
+        let ttl = expires_in.saturating_sub(60).max(1);
+        if let Ok(mut cache) = vertex_token_cache().lock() {
+            cache.insert(
+                cache_key,
+                CachedVertexToken {
+                    token: token.clone(),
+                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl),
+                },
+            );
+        }
+        Ok(token)
     }
 
     async fn vertex_chat_completion(
@@ -4508,7 +4981,11 @@ impl LlmClient {
         messages: &[ChatMessage],
         generation: GenerationParams,
     ) -> Result<ChatCompletion> {
-        self.ensure_vertex_gemini_model()?;
+        if is_vertex_claude_model(&self.config.model) {
+            return self
+                .vertex_claude_chat_completion(messages, generation)
+                .await;
+        }
         let key = parse_vertex_chat_key(&self.config.api_key)?;
         let token = self.vertex_access_token(&key).await?;
         let body = build_vertex_chat_body(messages, generation)?;
@@ -4558,7 +5035,11 @@ impl LlmClient {
         on_chunk: &mut F,
     ) -> Result<String> {
         use futures_util::StreamExt;
-        self.ensure_vertex_gemini_model()?;
+        if is_vertex_claude_model(&self.config.model) {
+            return self
+                .vertex_claude_chat_stream(messages, generation, on_chunk)
+                .await;
+        }
         let key = parse_vertex_chat_key(&self.config.api_key)?;
         let token = self.vertex_access_token(&key).await?;
         let body = build_vertex_chat_body(messages, generation)?;
@@ -4630,6 +5111,189 @@ impl LlmClient {
         Ok(full)
     }
 
+    async fn vertex_claude_raw_predict(
+        &self,
+        url: &str,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI Claude request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Google Cloud Vertex AI Claude",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud Vertex AI Claude response failed (HTTP {status}): {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            let message = json
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| json.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| json.get("error").and_then(serde_json::Value::as_str))
+                .unwrap_or("Unknown error");
+            anyhow::bail!(
+                "Google Cloud Vertex AI Claude error ({status}): {message}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        Ok(json)
+    }
+
+    async fn vertex_claude_chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+    ) -> Result<ChatCompletion> {
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = vertex_claude_body(build_anthropic_request_body(
+            &self.config,
+            messages,
+            generation,
+            false,
+        ));
+        let url = vertex_claude_url(&self.config.api_base, &key, &self.config.model, false);
+        let json = self.vertex_claude_raw_predict(&url, &token, &body).await?;
+        parse_anthropic_chat_completion(&json)
+    }
+
+    async fn vertex_claude_chat_stream<F: FnMut(&str) + ?Sized>(
+        &self,
+        messages: &[ChatMessage],
+        generation: GenerationParams,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = vertex_claude_body(build_anthropic_request_body(
+            &self.config,
+            messages,
+            generation,
+            true,
+        ));
+        let url = vertex_claude_url(&self.config.api_base, &key, &self.config.model, true);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI Claude stream request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| {
+                    json.pointer("/error/message")
+                        .or_else(|| json.get("message"))
+                        .or_else(|| json.get("error"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or(text);
+            anyhow::bail!(
+                "Google Cloud Vertex AI Claude stream error ({status}): {message}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        self.anthropic_stream_response(response, on_chunk).await
+    }
+
+    async fn vertex_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        if is_vertex_claude_model(&self.config.model) {
+            return self
+                .vertex_claude_tool_completion(messages, tools, generation)
+                .await;
+        }
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = build_vertex_tool_body(messages, tools, generation)?;
+        let url = vertex_chat_url(&self.config.api_base, &key, &self.config.model, false);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Google Cloud Vertex AI request failed: {}. {VERTEX_CHAT_GUIDANCE}",
+                    reqwest_error_detail(error)
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "Google Cloud Vertex AI",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Google Cloud Vertex AI response failed (HTTP {status}): {error}. {VERTEX_CHAT_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            let message = json
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| json.get("message").and_then(serde_json::Value::as_str))
+                .unwrap_or("Unknown error");
+            anyhow::bail!(
+                "Google Cloud Vertex AI error ({status}): {message}. {VERTEX_CHAT_GUIDANCE}"
+            );
+        }
+        parse_vertex_tool_chat_completion(&json)
+    }
+
+    async fn vertex_claude_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        let key = parse_vertex_chat_key(&self.config.api_key)?;
+        let token = self.vertex_access_token(&key).await?;
+        let body = vertex_claude_body(build_anthropic_tool_request_body(
+            &self.config,
+            messages,
+            tools,
+            generation,
+        ));
+        let url = vertex_claude_url(&self.config.api_base, &key, &self.config.model, false);
+        let json = self.vertex_claude_raw_predict(&url, &token, &body).await?;
+        parse_anthropic_tool_chat_completion(&json)
+    }
+
     fn anthropic_request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
         let mut request = self
             .client
@@ -4681,7 +5345,6 @@ impl LlmClient {
         generation: GenerationParams,
         on_chunk: &mut F,
     ) -> Result<String> {
-        use futures_util::StreamExt;
         let body = build_anthropic_request_body(&self.config, messages, generation, true);
         let response = self
             .anthropic_request(&body)
@@ -4695,6 +5358,18 @@ impl LlmClient {
             let text = response.text().await.unwrap_or_default();
             anyhow::bail!("Anthropic stream error ({status}): {text}");
         }
+        self.anthropic_stream_response(response, on_chunk).await
+    }
+
+    /// Consume Anthropic Messages SSE frames (`content_block_delta` text and
+    /// `message_delta` stop reasons). Shared by the Anthropic provider and
+    /// Vertex AI Claude `:streamRawPredict`.
+    async fn anthropic_stream_response<F: FnMut(&str) + ?Sized>(
+        &self,
+        response: reqwest::Response,
+        on_chunk: &mut F,
+    ) -> Result<String> {
+        use futures_util::StreamExt;
         let mut full = String::new();
         let mut stop_reason: Option<String> = None;
         let mut buffer = String::new();
@@ -5421,9 +6096,9 @@ impl LlmClient {
                 );
             }
             ChatProtocol::Vertex => {
-                anyhow::bail!(
-                    "Google Cloud Vertex AI chat models do not support native tool calling. Use the OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {VERTEX_CHAT_GUIDANCE}"
-                );
+                return self
+                    .vertex_tool_completion(messages, tools, generation)
+                    .await;
             }
             ChatProtocol::LocalLlm => {
                 anyhow::bail!(

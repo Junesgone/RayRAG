@@ -20,6 +20,7 @@ pub struct DoclingConfig {
     server_url: String,
     api_key: Option<String>,
     timeout: Duration,
+    formula_enrichment: bool,
 }
 
 impl std::fmt::Debug for DoclingConfig {
@@ -29,8 +30,25 @@ impl std::fmt::Debug for DoclingConfig {
             .field("server_url", &self.server_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("timeout", &self.timeout)
+            .field("formula_enrichment", &self.formula_enrichment)
             .finish()
     }
+}
+
+/// Upstream `docling_parser.py` reads `DOCLING_FORMULA_ENRICHMENT` with
+/// `strip().lower() in ("1", "true", "yes", "on")` (default off).
+fn parse_formula_enrichment_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Whether `DOCLING_FORMULA_ENRICHMENT` asks for formula enrichment (the
+/// CodeFormulaV2 pass / docling-serve `do_formula_enrichment` option).
+pub fn formula_enrichment_enabled() -> bool {
+    let value = std::env::var("DOCLING_FORMULA_ENRICHMENT").ok();
+    parse_formula_enrichment_flag(value.as_deref())
 }
 
 impl DoclingConfig {
@@ -61,6 +79,7 @@ impl DoclingConfig {
             server_url,
             api_key,
             timeout: Duration::from_secs(timeout),
+            formula_enrichment: formula_enrichment_enabled(),
         }))
     }
 
@@ -74,6 +93,10 @@ impl DoclingConfig {
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn formula_enrichment(&self) -> bool {
+        self.formula_enrichment
     }
 }
 
@@ -134,6 +157,56 @@ fn payload_for_endpoint(payload: &Value, endpoint: &str) -> Value {
         }
     }
     rewritten
+}
+
+/// Build the shared `options` object. `do_formula_enrichment` is only sent
+/// when `DOCLING_FORMULA_ENRICHMENT` is enabled so the default v1/v1alpha
+/// payload stays byte-compatible with upstream `_parse_pdf_remote`.
+fn convert_options(format: &str, chunking: bool, formula_enrichment: bool) -> Value {
+    let mut options = json!({
+        "from_formats": [format],
+        // RAGFlow's docling client asks for json+md+text; some
+        // docling-serve versions only populate json_content.md_content.
+        "to_formats": ["json", "md", "text"],
+        // OCR is only meaningful for scanned PDFs and images; running
+        // it on DOCX/XLSX would waste CPU and distort embedded text.
+        "do_ocr": format == "pdf",
+        "force_ocr": false,
+        "table_mode": "fast",
+        "image_export_mode": "placeholder",
+        "do_chunking": chunking,
+    });
+    if chunking {
+        options["chunking_options"] = json!({
+            "max_tokens": 512,
+            "overlap": 50,
+            "tokenizer": "sentencepiece",
+        });
+    }
+    if formula_enrichment {
+        // docling-serve v1/v1alpha `ConvertDocumentsRequestOptions` field for
+        // docling's `do_formula_enrichment` (CodeFormulaV2); upstream's local
+        // path uses the same flag through `PdfPipelineOptions`.
+        options["do_formula_enrichment"] = json!(true);
+    }
+    options
+}
+
+fn convert_payload(
+    file_name: &str,
+    encoded: &str,
+    format: &str,
+    chunking: bool,
+    formula_enrichment: bool,
+) -> Value {
+    json!({
+        "sources": [{
+            "kind": "file",
+            "filename": file_name,
+            "base64_string": encoded,
+        }],
+        "options": convert_options(format, chunking, formula_enrichment),
+    })
 }
 
 impl DoclingClient {
@@ -209,41 +282,29 @@ impl DoclingClient {
             )
         })?;
         let encoded = BASE64.encode(data);
-        let mut options = json!({
-            "from_formats": [format],
-            // RAGFlow's docling client asks for json+md+text; some
-            // docling-serve versions only populate json_content.md_content.
-            "to_formats": ["json", "md", "text"],
-            // OCR is only meaningful for scanned PDFs and images; running
-            // it on DOCX/XLSX would waste CPU and distort embedded text.
-            "do_ocr": format == "pdf",
-            "force_ocr": false,
-            "table_mode": "fast",
-            "image_export_mode": "placeholder",
-        });
-        let sources = json!([{
-            "kind": "file",
-            "filename": file_name,
-            "base64_string": encoded,
-        }]);
+        let formula_enrichment = self.config.formula_enrichment();
         // Upstream `_parse_pdf_remote` asks for native Docling chunking first
         // (512-token chunks, 50 overlap, sentencepiece tokenizer) and falls
         // back to a standard conversion payload when the server rejects it or
         // ignores the chunking options.
         let chunked_payload = if format == "pdf" {
-            let mut chunk_options = options.clone();
-            chunk_options["do_chunking"] = json!(true);
-            chunk_options["chunking_options"] = json!({
-                "max_tokens": 512,
-                "overlap": 50,
-                "tokenizer": "sentencepiece",
-            });
-            Some(json!({"sources": sources, "options": chunk_options}))
+            Some(convert_payload(
+                file_name,
+                &encoded,
+                format,
+                true,
+                formula_enrichment,
+            ))
         } else {
             None
         };
-        options["do_chunking"] = json!(false);
-        let standard_payload = json!({"sources": sources, "options": options});
+        let standard_payload = convert_payload(
+            file_name,
+            &encoded,
+            format,
+            false,
+            formula_enrichment,
+        );
         let mut chunk_errors: Vec<String> = Vec::new();
         if let Some(payload) = &chunked_payload {
             for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
@@ -441,6 +502,15 @@ pub fn convert_embedded(
     data: &[u8],
     media_type: Option<&str>,
 ) -> Result<DoclingOutput> {
+    convert_embedded_with_options(name, data, media_type, formula_enrichment_enabled())
+}
+
+fn convert_embedded_with_options(
+    name: &str,
+    data: &[u8],
+    media_type: Option<&str>,
+    formula_enrichment: bool,
+) -> Result<DoclingOutput> {
     let source = ::docling::SourceDocument::from_named_bytes(name, data.to_vec(), media_type)
         .map_err(|error| {
             anyhow::anyhow!(
@@ -459,18 +529,207 @@ pub fn convert_embedded(
     };
     #[cfg(not(feature = "docling-ml"))]
     let converter = converter.text_layer_only(true);
+    #[cfg(not(feature = "docling-ml"))]
+    if formula_enrichment {
+        tracing::warn!(
+            %name,
+            "DOCLING_FORMULA_ENRICHMENT is enabled but this build uses the text-layer-only Docling engine; build with `--features docling-ml` and install the CodeFormulaV2 models for local formula decoding"
+        );
+    }
+    let converter = converter.do_formula_enrichment(formula_enrichment);
     let result = converter.convert(source).map_err(|error| {
         anyhow::anyhow!(
             "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the optional docling-ml build with OCR models."
         )
     })?;
-    let content = result.document.export_to_markdown();
+    let content = render_typed_markdown(&result.document);
     if content.trim().is_empty() {
         anyhow::bail!(
             "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF; build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX."
         );
     }
     Ok(DoclingOutput { content })
+}
+
+/// True when a node (or a rendered child) is a table, picture or chart that
+/// RayRAG types with `<!--TABLE_START-->` / `<!--IMAGE_START-->` markers.
+fn node_has_typed_markup(node: &::docling::Node) -> bool {
+    use ::docling::Node;
+    match node {
+        Node::Table(_) | Node::Picture { .. } | Node::Chart { .. } => true,
+        Node::Group { children, .. }
+        | Node::TrackItem { children, .. }
+        | Node::PictureChildren(children) => children.iter().any(node_has_typed_markup),
+        Node::ScriptText { inner, .. }
+        | Node::Commented { inner, .. }
+        | Node::Located { inner, .. }
+        | Node::Prov { inner, .. }
+        | Node::Track { inner, .. } => node_has_typed_markup(inner),
+        // Furniture, doclang-only and invisible markers are omitted from the
+        // Markdown export, so they do not trigger the typed renderer.
+        _ => false,
+    }
+}
+
+fn empty_like_document(template: &::docling::DoclingDocument) -> ::docling::DoclingDocument {
+    let mut document = ::docling::DoclingDocument::new(template.name.clone());
+    document.strict_markdown = template.strict_markdown;
+    document.compact_tables = template.compact_tables;
+    document.picture_alt_text = template.picture_alt_text;
+    document
+}
+
+/// Serialize one node through docling's own Markdown serializer so headings,
+/// lists, code, formulas and tables keep Docling's exact spelling.
+fn node_markdown(node: &::docling::Node, template: &::docling::DoclingDocument) -> String {
+    let mut document = empty_like_document(template);
+    document.push(node.clone());
+    document.export_to_markdown()
+}
+
+/// Render embedded Docling output, wrapping tables and pictures in RayRAG's
+/// typed content markers (matching upstream `_transfer_to_tables`: tables as
+/// HTML/markdown table sections, pictures as their caption or image label).
+/// Pure-text documents keep Docling's Markdown export unchanged.
+fn render_typed_markdown(document: &::docling::DoclingDocument) -> String {
+    if !document.nodes.iter().any(node_has_typed_markup) {
+        return document.export_to_markdown();
+    }
+    let mut blocks = Vec::new();
+    collect_markdown_blocks(&document.nodes, document, &mut blocks);
+    blocks.join("\n\n")
+}
+
+fn collect_markdown_blocks(
+    nodes: &[::docling::Node],
+    document: &::docling::DoclingDocument,
+    blocks: &mut Vec<String>,
+) {
+    use ::docling::Node;
+    let mut index = 0;
+    while index < nodes.len() {
+        match &nodes[index] {
+            Node::Table(table) => {
+                let markdown = node_markdown(&Node::Table(table.clone()), document);
+                let markdown = markdown.trim();
+                if !markdown.is_empty() {
+                    blocks.push(format!(
+                        "<!--TABLE_START-->\n{markdown}\n<!--TABLE_END-->"
+                    ));
+                }
+                index += 1;
+            }
+            Node::Picture {
+                caption,
+                description,
+                ..
+            } => {
+                let label = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        description
+                            .as_ref()
+                            .map(|description| description.text.trim().to_owned())
+                            .filter(|text| !text.is_empty())
+                    })
+                    .unwrap_or_else(|| "[Image]".to_owned());
+                blocks.push(format!("<!--IMAGE_START-->\n{label}\n<!--IMAGE_END-->"));
+                index += 1;
+            }
+            Node::Chart { kind, caption, .. } => {
+                let label = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("[Chart: {kind}]"));
+                blocks.push(format!("<!--IMAGE_START-->\n{label}\n<!--IMAGE_END-->"));
+                index += 1;
+            }
+            Node::Group { children, .. } => {
+                collect_markdown_blocks(children, document, blocks);
+                index += 1;
+            }
+            Node::TrackItem {
+                caption, children, ..
+            } => {
+                if let Some(caption) = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty())
+                {
+                    blocks.push(caption.to_owned());
+                }
+                collect_markdown_blocks(children, document, blocks);
+                index += 1;
+            }
+            Node::Commented { inner, .. }
+            | Node::Located { inner, .. }
+            | Node::Prov { inner, .. }
+            | Node::Track { inner, .. }
+            | Node::ScriptText { inner, .. } => {
+                collect_markdown_blocks(std::slice::from_ref(inner), document, blocks);
+                index += 1;
+            }
+            Node::ListItem { .. } => {
+                // Keep consecutive list items in one serializer pass so
+                // Markdown list grouping matches Docling's own output.
+                let start = index;
+                index += 1;
+                while index < nodes.len() && matches!(nodes[index], Node::ListItem { .. }) {
+                    index += 1;
+                }
+                let mut list_document = empty_like_document(document);
+                for node in &nodes[start..index] {
+                    list_document.push(node.clone());
+                }
+                let markdown = list_document.export_to_markdown();
+                if !markdown.trim().is_empty() {
+                    blocks.push(markdown.trim().to_owned());
+                }
+            }
+            // Matches Docling's default Markdown export: furniture, notes,
+            // page markers, anchors and picture-child text are omitted.
+            Node::Furniture { .. }
+            | Node::PageFurniture { .. }
+            | Node::FurnitureText { .. }
+            | Node::DoclangOnly(_)
+            | Node::PictureChildren(_)
+            | Node::PageBreak
+            | Node::PageInfo { .. }
+            | Node::Anchor { .. }
+            | Node::ProvContinuation { .. } => {
+                index += 1;
+            }
+            node => {
+                let markdown = node_markdown(node, document);
+                if !markdown.trim().is_empty() {
+                    blocks.push(markdown.trim().to_owned());
+                }
+                index += 1;
+            }
+        }
+    }
+}
+
+/// Attach the PDF outline tree (upstream `extract_pdf_outlines`) as the
+/// transient `__outline__` metadata consumed by RayRAG's title chunker.
+pub fn attach_pdf_outline(document: &mut Document, name: &str, data: &[u8]) {
+    if source_format(name) != Some("pdf") {
+        return;
+    }
+    if let Ok(outlines) = crate::parser::pdf::PdfParser::extract_outlines(data) {
+        if !outlines.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&outlines) {
+                document
+                    .metadata
+                    .insert(crate::chunk::OUTLINE_METADATA.to_string(), encoded);
+            }
+        }
+    }
 }
 
 /// Embedded Docling converter used when no remote `docling-serve` is configured.
@@ -487,7 +746,9 @@ impl Parse for DoclingParser {
     fn parse(&self, name: &str, data: &[u8]) -> Result<Document> {
         let mime = super::mime_from_extension(name).unwrap_or("application/octet-stream");
         let output = convert_embedded(name, data, Some(mime))?;
-        Ok(new_document(name, output.content, mime, data.len()))
+        let mut document = new_document(name, output.content, mime, data.len());
+        attach_pdf_outline(&mut document, name, data);
+        Ok(document)
     }
 }
 

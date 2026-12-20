@@ -2,6 +2,37 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.136] - 2026-12-20
+
+Sixth multi-agent batch: Vertex tools/Claude/ADC, Docling formula/typed sections, provider presets and WebDAV validation.
+
+### LLM / providers
+
+- **Vertex AI**: Gemini function calling (`functionDeclarations`, `toolConfig`,
+  `functionCall` parsing with schema sanitization); Vertex Claude via
+  `publishers/anthropic/models/{model}:rawPredict` with Anthropic Messages
+  body/tools/streaming; GCE metadata ADC fallback with host override and token
+  cache.
+- **Provider catalog**: added FunASR and Mistral OCR presets; completed
+  18 providers' kinds/models and updated GiteeAI/Tencent Hunyuan/PPIO bases;
+  corrected provider-id fixture resolution.
+
+### Parser / data sources
+
+- **Docling**: `DOCLING_FORMULA_ENRICHMENT` truthy semantics, remote/metadata
+  payload option and embedded `do_formula_enrichment`; typed table/image
+  markdown wrappers; PDF outline metadata on embedded and remote paths.
+- **Data sources**: UI config validation now enforces schema `required` fields
+  while honoring conditional visibility, info panels, defaults and custom
+  cross-field rules; WebDAV missing URL/password is rejected with clear errors.
+
+### Verification
+
+- **WebDAV live test**: 49 directories / 6,813 files, 8 levels deep; both HTTP
+  and HTTPS sources synchronized 6,753 non-ignored files exactly; sync is
+  idempotent and error paths return clear JSON.
+- **Tests**: full library suite **2,914 passed / 0 failed** (34 ignored).
+
 ## [0.130.135] - 2026-12-20
 
 Fifth multi-agent batch: LocalLLM Jina gRPC, PDF mixed-width CMap/usecmap, hover polish and coverage notes.
