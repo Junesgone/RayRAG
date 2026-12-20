@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.139] - 2026-12-20
+
+Ninth multi-agent batch: OpenAI-compatible proxy parity, UI data-loss fixes and real-format end-to-end verification.
+
+### OpenAI-compatible API
+
+- **`/v1/chat/completions`**: true incremental SSE with OpenAI chunk fields `id/object/created/model/choices/usage`; supports `tools`, `tool_choice`, `assistant.tool_calls`, `role=tool` and `tool_call_id`; `content:null` and text parts arrays; structured OpenAI error JSON with proper 4xx/5xx mapping.
+- **`/api/v1/openai/{chat_id}`**: SSE streaming with reasoning_content split, `cmpl-{chat_id}` ids, model validation/placeholder handling, message order/last-role validation, upstream error envelopes, reference gating and usage estimates.
+- **`/v1/embeddings` / `/v1/rerank` / `/v1/models`**: strict input validation, `encoding_format` float/base64, real HTTP error statuses, tenant chat model listing.
+
+### UI and data fixes
+
+- **Dataset configuration**: dataset and legacy KB pages now backfill `#cfgDescription` so saving no longer clears descriptions.
+- **Memories**: f32 temperature noise is rounded to 6 decimals and the form rounds to `0.01`; saves no longer blocked by HTML validation.
+- **`img2txt_id`**: `/api/v1/users/me/models` now maps `img2txt_id` to the vision default tag and round-trips correctly.
+
+### Verification
+
+- **Real upload test**: PDF/DOCX/XLSX/CSV/MD/TXT/PNG all parsed and chunked DONE through mock/real embeddings; clear errors for legacy DOC, mismatched extensions, empty files and corrupt PDFs.
+- **Core feature regression**: 134 API checks across files/datasets/chats/searches/agents/memories, 0 server errors.
+- **Coverage**: embedding_model.py reclassified to `aligned`; **partial rows reduced from 10 to 9**; coverage ledger verified.
+- **Tests**: full library suite **2,966 passed / 0 failed** (34 ignored).
+
 ## [0.130.138] - 2026-12-20
 
 Eighth multi-agent batch: long-tail LLM defaults, Ghostscript CMap resources, MinerU/Docling render crops and UI polish.

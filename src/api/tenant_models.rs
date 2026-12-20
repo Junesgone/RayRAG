@@ -3942,7 +3942,9 @@ pub async fn patch_me_models(
         ("embd_id", "embedding"),
         ("rerank_id", "rerank"),
         ("asr_id", "asr"),
-        ("img2txt_id", "image2text"),
+        // `set_tenant_default_model` validates and stores MODEL_TYPE_TO_FIELD
+        // tags ("vision" -> image2text), not the raw capability name.
+        ("img2txt_id", "vision"),
         ("tts_id", "tts"),
         ("ocr_id", "ocr"),
     ];

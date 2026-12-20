@@ -4208,7 +4208,7 @@ fn memory_ret_data_with_owner(
         "description": memory.description,
         "memory_size": memory.memory_size,
         "forgetting_policy": memory.forgetting_policy,
-        "temperature": memory.temperature,
+        "temperature": memory_temperature_wire(memory.temperature),
         "system_prompt": memory.system_prompt,
         "user_prompt": memory.user_prompt,
         "create_time": create_time,
@@ -4216,6 +4216,23 @@ fn memory_ret_data_with_owner(
         "update_time": update_time,
         "update_date": update_date,
     })
+}
+
+/// Wire value for a memory's sampling temperature.
+///
+/// `MemoryEntry.temperature` is an `f32`; serde_json widens it to the exact
+/// `f64` value when serializing, so `0.2f32` reaches the client as
+/// `0.20000000298023224`. Upstream stores a Python float and emits `0.2`; the
+/// settings page's temperature control is a `step=0.01` number input, so the
+/// widened value fails native form validation and blocks saving. Emit the
+/// user-visible decimal instead (rounded well below the control's step).
+fn memory_temperature_wire(temperature: f32) -> f64 {
+    let value = if temperature.is_finite() {
+        temperature as f64
+    } else {
+        0.0
+    };
+    (value.clamp(0.0, 1.0) * 1_000_000.0).round() / 1_000_000.0
 }
 
 fn validate_memory_entries(entries: &[MemoryEntry]) -> anyhow::Result<()> {
