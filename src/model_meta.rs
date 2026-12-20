@@ -10,7 +10,7 @@ use crate::api::tenant_models::ModelCapability;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const DEFAULT_MAX_TOKENS: u64 = 8192;
@@ -26,11 +26,26 @@ pub enum ProviderDialect {
     LmStudio,
     NewApi,
     Replicate,
+    HuggingFace,
+    GreenPt,
+    Synthorai,
+    AimlApi,
+    Nvidia,
+    Mws,
+    FunAsr,
+    Hubris,
     OpenAiCompatible,
 }
 
 impl ProviderDialect {
     pub fn from_provider(provider_id: &str, provider_name: &str) -> Self {
+        // Provider-specific discovery formats (RAGFlow's per-provider
+        // `ModelMeta` subclasses) take precedence over the generic preset
+        // dialect: their catalogue endpoints and parsers are distinct from the
+        // OpenAI-compatible contract.
+        if let Some(dialect) = Self::provider_specific(provider_id, provider_name) {
+            return dialect;
+        }
         // The provider catalog (mirroring RAGFlow conf/llm_factories.json) knows
         // the exact dialect of every factory; fall back to name/id heuristics.
         if let Some(preset) = crate::providers::provider_preset(provider_id) {
@@ -40,6 +55,43 @@ impl ProviderDialect {
             return preset.dialect;
         }
         Self::from_provider_heuristic(provider_id, provider_name)
+    }
+
+    /// Map providers that implement a dedicated `ModelMeta` subclass in
+    /// RAGFlow `rag/llm/model_meta.py` onto their discovery dialect.
+    fn provider_specific(provider_id: &str, provider_name: &str) -> Option<Self> {
+        let id = normalize_provider_name(provider_id);
+        let name = normalize_provider_name(provider_name);
+        let matches = |aliases: &[&str]| {
+            aliases
+                .iter()
+                .any(|alias| id == *alias || name == *alias)
+        };
+        if matches(&["huggingface"]) {
+            return Some(Self::HuggingFace);
+        }
+        if matches(&["greenpt"]) {
+            return Some(Self::GreenPt);
+        }
+        if matches(&["synthorai"]) {
+            return Some(Self::Synthorai);
+        }
+        if matches(&["aimlapi", "aimlapicom"]) {
+            return Some(Self::AimlApi);
+        }
+        if matches(&["nvidia"]) {
+            return Some(Self::Nvidia);
+        }
+        if matches(&["mws"]) {
+            return Some(Self::Mws);
+        }
+        if matches(&["funasr"]) {
+            return Some(Self::FunAsr);
+        }
+        if matches(&["hubris"]) {
+            return Some(Self::Hubris);
+        }
+        None
     }
 
     /// Legacy heuristic path, kept for providers outside the catalog.
@@ -739,6 +791,14 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::VolcEngine
             | ProviderDialect::Ollama
             | ProviderDialect::LocalAi
+            | ProviderDialect::HuggingFace
+            | ProviderDialect::GreenPt
+            | ProviderDialect::Synthorai
+            | ProviderDialect::AimlApi
+            | ProviderDialect::Nvidia
+            | ProviderDialect::Mws
+            | ProviderDialect::FunAsr
+            | ProviderDialect::Hubris
     );
     let embed_ok = matches!(
         dialect,
@@ -751,6 +811,14 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::Ollama
             | ProviderDialect::LocalAi
             | ProviderDialect::VolcEngine
+            | ProviderDialect::HuggingFace
+            | ProviderDialect::GreenPt
+            | ProviderDialect::Synthorai
+            | ProviderDialect::AimlApi
+            | ProviderDialect::Nvidia
+            | ProviderDialect::Mws
+            | ProviderDialect::FunAsr
+            | ProviderDialect::Hubris
     );
     let rerank_ok = matches!(
         dialect,
@@ -759,6 +827,14 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::LmStudio
             | ProviderDialect::NewApi
             | ProviderDialect::Xinference
+            | ProviderDialect::HuggingFace
+            | ProviderDialect::GreenPt
+            | ProviderDialect::Synthorai
+            | ProviderDialect::AimlApi
+            | ProviderDialect::Nvidia
+            | ProviderDialect::Mws
+            | ProviderDialect::FunAsr
+            | ProviderDialect::Hubris
     );
     if dialect == ProviderDialect::Replicate {
         return verify_provider_connection(provider_id, provider_name, api_base, api_key).await;
@@ -1083,8 +1159,29 @@ async fn discover_http_models(
     api_base: &str,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>> {
+    match dialect {
+        ProviderDialect::HuggingFace => {
+            return discover_huggingface_models(client, api_base, api_key).await;
+        }
+        ProviderDialect::Mws => {
+            let token = crate::mws::require_mws_token(api_key)?;
+            return discover_mws_models(client, api_base, &token).await;
+        }
+        ProviderDialect::Nvidia => {
+            return discover_nvidia_models(client, api_base, api_key, NVIDIA_CATALOG_URL).await;
+        }
+        _ => {}
+    }
     let url = model_list_url(dialect, api_base)?;
     let mut request = client.get(url);
+    if dialect == ProviderDialect::AimlApi {
+        // AIMLAPI aggregates 700+ models and expects attribution headers on
+        // every request; upstream allows up to 60s for the catalogue.
+        request = request.timeout(Duration::from_secs(60));
+        for (name, value) in crate::aimlapi::attribution_headers() {
+            request = request.header(name, value);
+        }
+    }
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
     }
@@ -1097,6 +1194,11 @@ async fn discover_http_models(
         ProviderDialect::VolcEngine => parse_volcengine_models(&raw),
         ProviderDialect::OpenRouter => parse_openrouter_models(&raw),
         ProviderDialect::Xinference => parse_xinference_models(&raw),
+        ProviderDialect::GreenPt => parse_greenpt_models(&raw),
+        ProviderDialect::Synthorai => parse_synthorai_models(&raw),
+        ProviderDialect::AimlApi => parse_aimlapi_models(&raw),
+        ProviderDialect::Nvidia => parse_nvidia_models(&raw),
+        ProviderDialect::FunAsr => parse_funasr_models(&raw),
         _ => parse_openai_compatible_models(&raw),
     })
 }
@@ -1146,7 +1248,151 @@ async fn discover_ollama_models(
     Ok(discovered)
 }
 
+const NVIDIA_HOSTED_API_HOST: &str = "integrate.api.nvidia.com";
+const NVIDIA_CATALOG_URL: &str =
+    "https://api.ngc.nvidia.com/v2/search/catalog/resources/ENDPOINT";
+const NVIDIA_CATALOG_PAGE_SIZE: usize = 500;
+
+async fn discover_huggingface_models(
+    client: &Client,
+    api_base: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<DiscoveredModel>> {
+    let url = model_list_url(ProviderDialect::HuggingFace, api_base)?;
+    let mut request = client.get(url);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let raw: Value = response.json().await?;
+    Ok(parse_huggingface_info(&raw))
+}
+
+async fn discover_mws_models(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+) -> Result<Vec<DiscoveredModel>> {
+    let url = model_list_url(ProviderDialect::Mws, api_base)?;
+    let response = client.get(url).bearer_auth(token).send().await?;
+    if !response.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let raw: Value = response.json().await?;
+    Ok(parse_mws_models(&raw))
+}
+
+async fn discover_nvidia_models(
+    client: &Client,
+    api_base: &str,
+    api_key: Option<&str>,
+    catalog_url: &str,
+) -> Result<Vec<DiscoveredModel>> {
+    let url = model_list_url(ProviderDialect::Nvidia, api_base)?;
+    let hosted = url.host_str() == Some(NVIDIA_HOSTED_API_HOST);
+    let mut request = client.get(url);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        if hosted {
+            anyhow::bail!("NVIDIA model list returned HTTP {}", response.status());
+        }
+        return Ok(Vec::new());
+    }
+    let raw: Value = response.json().await?;
+    let models = parse_nvidia_models(&raw);
+    if !hosted {
+        return Ok(models);
+    }
+    // Hosted NIM only serves endpoints the NGC catalogue marks as active free
+    // endpoints; other rows in `/v1/models` are not callable with an API key.
+    let catalog_pages = fetch_nvidia_catalog(client, catalog_url).await?;
+    if nvidia_catalog_resources(&catalog_pages).is_none() {
+        anyhow::bail!("NVIDIA endpoint catalog response is incomplete");
+    }
+    Ok(filter_nvidia_hosted_models(
+        &models,
+        &catalog_pages,
+        chrono::Utc::now().date_naive(),
+    ))
+}
+
+async fn fetch_nvidia_catalog(client: &Client, catalog_url: &str) -> Result<Vec<Value>> {
+    let mut pages = Vec::new();
+    let mut resource_count = 0usize;
+    let mut total_count: Option<usize> = None;
+    let mut page = 0usize;
+    while total_count.is_none_or(|total| resource_count < total) {
+        let query = serde_json::json!({
+            "page": page,
+            "pageSize": NVIDIA_CATALOG_PAGE_SIZE,
+        });
+        let response = client
+            .get(catalog_url)
+            .query(&[
+                ("q".to_string(), serde_json::to_string(&query)?),
+                ("group-labels-by-labelset".to_string(), "true".to_string()),
+            ])
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "NVIDIA endpoint catalog returned HTTP {}",
+                response.status()
+            );
+        }
+        let catalog_page: Value = response.json().await?;
+        let (page_len, page_total_count) = {
+            let Some((resources, total_count)) = nvidia_catalog_page(&catalog_page) else {
+                anyhow::bail!(
+                    "NVIDIA endpoint catalog response is missing a valid ENDPOINT group"
+                );
+            };
+            (resources.len(), total_count)
+        };
+        match total_count {
+            None => total_count = Some(page_total_count),
+            Some(existing) if existing != page_total_count => {
+                anyhow::bail!(
+                    "NVIDIA endpoint catalog total count changed from {existing} to {page_total_count}"
+                );
+            }
+            _ => {}
+        }
+        pages.push(catalog_page);
+        resource_count += page_len;
+        if let Some(total) = total_count {
+            if resource_count < total && page_len < NVIDIA_CATALOG_PAGE_SIZE {
+                anyhow::bail!(
+                    "NVIDIA endpoint catalog returned {resource_count} of {total} resources"
+                );
+            }
+        }
+        page += 1;
+    }
+    Ok(pages)
+}
+
 fn model_list_url(dialect: ProviderDialect, api_base: &str) -> Result<Url> {
+    match dialect {
+        ProviderDialect::Mws => {
+            let url = crate::mws::mws_api_url(Some(api_base), "openai/v1/models")?;
+            return Url::parse(&url)
+                .map_err(|error| anyhow::anyhow!("invalid MWS API URL {url}: {error}"));
+        }
+        ProviderDialect::Hubris => {
+            // Upstream pins the Hubris catalogue to its own gateway, never a
+            // tenant-supplied host.
+            return Url::parse("https://api.hubris.pw/v1/models")
+                .map_err(|error| anyhow::anyhow!("invalid Hubris API URL: {error}"));
+        }
+        _ => {}
+    }
     // An MWS project root exposes its model list under `/openai/v1/models`.
     if let Some(url) = crate::mws::mws_endpoint_if_project(api_base, "openai/v1/models") {
         return Url::parse(&url)
@@ -1154,6 +1400,13 @@ fn model_list_url(dialect: ProviderDialect, api_base: &str) -> Result<Url> {
     }
     let base = parse_http_base(api_base)?;
     match dialect {
+        ProviderDialect::HuggingFace => {
+            // TEI and TGI both expose `GET /info` directly under the base.
+            let mut info = base;
+            let path = format!("{}/info", info.path().trim_end_matches('/'));
+            info.set_path(&path);
+            Ok(info)
+        }
         ProviderDialect::VolcEngine => {
             let mut origin = base;
             origin.set_path("/api/v3/models");
@@ -1420,6 +1673,430 @@ fn parse_openrouter_models(raw: &Value) -> Vec<DiscoveredModel> {
                             .and_then(Value::as_u64)
                     })
                     .unwrap_or(DEFAULT_MAX_TOKENS),
+                status: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_huggingface_info(raw: &Value) -> Vec<DiscoveredModel> {
+    if !raw.is_object() {
+        return Vec::new();
+    }
+    let Some(model_id) = raw
+        .get("model_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Vec::new();
+    };
+    let model_types = match raw.get("model_type") {
+        // TEI format: {"embedding": {"pooling": "cls"}} / {"reranker": {...}}
+        Some(Value::Object(model_type)) => {
+            if model_type.contains_key("embedding") {
+                vec![ModelCapability::Embedding]
+            } else if model_type.contains_key("reranker") {
+                vec![ModelCapability::Rerank]
+            } else {
+                Vec::new()
+            }
+        }
+        // TGI format: "text-generation" / "text2text-generation"
+        Some(Value::String(model_type)) => {
+            if model_type.to_lowercase().contains("embedding") {
+                vec![ModelCapability::Embedding]
+            } else {
+                vec![ModelCapability::Chat]
+            }
+        }
+        _ => Vec::new(),
+    };
+    if model_types.is_empty() {
+        return Vec::new();
+    }
+    let max_tokens = first_u64(raw, &["max_input_length", "max_total_tokens"])
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    vec![DiscoveredModel {
+        name: model_id.to_string(),
+        model_types,
+        features: Vec::new(),
+        max_tokens,
+        status: None,
+    }]
+}
+
+fn parse_greenpt_models(raw: &Value) -> Vec<DiscoveredModel> {
+    parse_openai_compatible_models(raw)
+        .into_iter()
+        .map(|mut model| {
+            match model.name.as_str() {
+                "green-embedding" | "qwen3-embedding-8b" => {
+                    model.model_types = vec![ModelCapability::Embedding];
+                }
+                "green-rerank" => {
+                    model.model_types = vec![ModelCapability::Rerank];
+                }
+                "green-s" | "green-s-pro" => {
+                    model.model_types = vec![ModelCapability::SpeechToText];
+                }
+                _ => {}
+            }
+            match model.name.as_str() {
+                "glm-5.2" => model.max_tokens = 1_000_000,
+                "kimi-k2.7-code" => model.max_tokens = 262_144,
+                "green-embedding" | "qwen3-embedding-8b" | "green-rerank" => {
+                    model.max_tokens = 32_768;
+                }
+                _ => {}
+            }
+            if model.model_types == vec![ModelCapability::Chat] {
+                model.features = vec!["is_tools".to_string()];
+            }
+            model
+        })
+        .collect()
+}
+
+const SYNTHORAI_MODELS_FIXTURE: &str = include_str!("api/fixtures/models/synthorai.json");
+
+fn synthorai_allowed_chat_models() -> Vec<String> {
+    let Ok(config) = serde_json::from_str::<Value>(SYNTHORAI_MODELS_FIXTURE) else {
+        return Vec::new();
+    };
+    config
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let name = model
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())?;
+            let model_types = string_array(model.get("model_types"));
+            model_types.contains(&"chat").then(|| name.to_string())
+        })
+        .collect()
+}
+
+fn parse_synthorai_models(raw: &Value) -> Vec<DiscoveredModel> {
+    let models = parse_openai_compatible_models(raw);
+    let allowed = synthorai_allowed_chat_models();
+    if allowed.is_empty() {
+        return models;
+    }
+    models
+        .into_iter()
+        .filter(|model| allowed.iter().any(|name| name == &model.name))
+        .collect()
+}
+
+const AIMLAPI_VISION_HINTS: &[&str] = &[
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4-turbo",
+    "gpt-5",
+    "chatgpt-4o",
+    "claude-3",
+    "claude-opus-4",
+    "claude-sonnet-4",
+    "claude-haiku-4",
+    "gemini",
+    "qwen-vl",
+    "qwen2-vl",
+    "qwen2.5-vl",
+    "qwen3-vl",
+    "internvl",
+    "llava",
+    "pixtral",
+    "minicpm-v",
+    "glm-4v",
+    "glm-4.1v",
+    "llama-3.2",
+    "llama-4",
+    "grok-2-vision",
+    "grok-4",
+    "vision",
+    "-vl",
+];
+
+fn aimlapi_model_type(value: &str) -> Option<ModelCapability> {
+    match value {
+        "openai/chat-completions" | "openai/responses/submit" | "anthropic/messages" => {
+            Some(ModelCapability::Chat)
+        }
+        "openai/embeddings" => Some(ModelCapability::Embedding),
+        "internal/text-to-speech" => Some(ModelCapability::TextToSpeech),
+        "internal/speech-to-text/submit" => Some(ModelCapability::SpeechToText),
+        _ => None,
+    }
+}
+
+fn parse_aimlapi_models(raw: &Value) -> Vec<DiscoveredModel> {
+    let Some(models) = model_array(raw) else {
+        return Vec::new();
+    };
+    let mut merged: Vec<DiscoveredModel> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for model in models {
+        let Some(object) = model.as_object() else {
+            continue;
+        };
+        let Some(model_id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(model_type) = object
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(aimlapi_model_type)
+        else {
+            continue;
+        };
+        let position = match index.get(model_id) {
+            Some(position) => *position,
+            None => {
+                let max_tokens = object
+                    .get("info")
+                    .and_then(|info| info.get("contextLength"))
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or(DEFAULT_MAX_TOKENS);
+                merged.push(DiscoveredModel {
+                    name: model_id.to_string(),
+                    model_types: Vec::new(),
+                    features: Vec::new(),
+                    max_tokens,
+                    status: None,
+                });
+                index.insert(model_id.to_string(), merged.len() - 1);
+                merged.len() - 1
+            }
+        };
+        let entry = &mut merged[position];
+        if !entry.model_types.contains(&model_type) {
+            entry.model_types.push(model_type);
+        }
+        if model_type == ModelCapability::Chat
+            && !entry.model_types.contains(&ModelCapability::ImageToText)
+            && contains_hint(&model_id.to_lowercase(), AIMLAPI_VISION_HINTS)
+        {
+            entry.model_types.push(ModelCapability::ImageToText);
+        }
+    }
+    merged
+}
+
+fn parse_nvidia_models(raw: &Value) -> Vec<DiscoveredModel> {
+    let mut unique: BTreeMap<String, DiscoveredModel> = BTreeMap::new();
+    for mut model in parse_openai_compatible_models(raw) {
+        let name = model.name.trim().to_string();
+        if name.is_empty() || unique.contains_key(&name) {
+            continue;
+        }
+        model.name = name.clone();
+        unique.insert(name, model);
+    }
+    unique.into_values().collect()
+}
+
+fn nvidia_catalog_page(catalog: &Value) -> Option<(&[Value], usize)> {
+    let results = catalog.get("results")?.as_array()?;
+    for group in results {
+        let Some(group) = group.as_object() else {
+            continue;
+        };
+        if group.get("groupValue").and_then(Value::as_str) != Some("ENDPOINT") {
+            continue;
+        }
+        let resources = group.get("resources")?.as_array()?;
+        let total_count = group.get("totalCount")?.as_i64()?;
+        if total_count < 0 {
+            return None;
+        }
+        return Some((resources.as_slice(), total_count as usize));
+    }
+    None
+}
+
+fn nvidia_catalog_resources(catalogs: &[Value]) -> Option<Vec<&Value>> {
+    let mut resources = Vec::new();
+    let mut total_count: Option<usize> = None;
+    for catalog in catalogs {
+        let (page_resources, page_total_count) = nvidia_catalog_page(catalog)?;
+        match total_count {
+            None => total_count = Some(page_total_count),
+            Some(existing) if existing != page_total_count => return None,
+            _ => {}
+        }
+        resources.extend(page_resources.iter());
+    }
+    let total_count = total_count?;
+    if resources.len() < total_count {
+        return None;
+    }
+    Some(resources)
+}
+
+fn nvidia_label_values<'a>(resource: &'a Value, key: &str, field: &str) -> Vec<&'a str> {
+    let Some(labels) = resource.get("labels").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    for label in labels {
+        let Some(label) = label.as_object() else {
+            continue;
+        };
+        if label.get("key").and_then(Value::as_str) != Some(key) {
+            continue;
+        }
+        return label
+            .get(field)
+            .and_then(Value::as_array)
+            .map(|values| values.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn nvidia_attribute_value<'a>(resource: &'a Value, key: &str) -> Option<&'a Value> {
+    let attributes = resource.get("attributes").and_then(Value::as_array)?;
+    for attribute in attributes {
+        let Some(attribute) = attribute.as_object() else {
+            continue;
+        };
+        if attribute.get("key").and_then(Value::as_str) == Some(key) {
+            return attribute.get("value");
+        }
+    }
+    None
+}
+
+fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn nvidia_is_active_free_endpoint(resource: &Value, now: chrono::NaiveDate) -> bool {
+    if !nvidia_label_values(resource, "nimType", "values").contains(&"Free Endpoint") {
+        return false;
+    }
+    let deprecation = match nvidia_attribute_value(resource, "DEPRECATION") {
+        None => return true,
+        Some(value) if !json_truthy(value) => return true,
+        Some(value) => value,
+    };
+    let Some(text) = deprecation.as_str() else {
+        return false;
+    };
+    let Ok(cutoff) = chrono::NaiveDate::parse_from_str(text, "%m/%d/%Y") else {
+        return false;
+    };
+    cutoff > now
+}
+
+fn nvidia_normalized_publisher(value: &str) -> String {
+    value.trim().to_lowercase().replace('_', "-")
+}
+
+fn nvidia_display_name(resource: &Value) -> Option<&str> {
+    for field in ["displayName", "name"] {
+        match resource.get(field) {
+            Some(value) if json_truthy(value) => {
+                return value.as_str().filter(|name| !name.is_empty());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn nvidia_active_endpoint_keys(
+    resources: &[&Value],
+    now: chrono::NaiveDate,
+) -> BTreeSet<(String, String)> {
+    let mut active = BTreeSet::new();
+    for resource in resources {
+        if !resource.is_object() || !nvidia_is_active_free_endpoint(resource, now) {
+            continue;
+        }
+        let publishers = nvidia_label_values(resource, "publisher", "unresolvedValues");
+        let Some(publisher) = publishers.first() else {
+            continue;
+        };
+        let Some(display_name) = nvidia_display_name(resource) else {
+            continue;
+        };
+        active.insert((
+            nvidia_normalized_publisher(publisher),
+            display_name.to_string(),
+        ));
+    }
+    active
+}
+
+fn filter_nvidia_hosted_models(
+    models: &[DiscoveredModel],
+    catalogs: &[Value],
+    now: chrono::NaiveDate,
+) -> Vec<DiscoveredModel> {
+    let Some(resources) = nvidia_catalog_resources(catalogs) else {
+        return Vec::new();
+    };
+    let active = nvidia_active_endpoint_keys(&resources, now);
+    models
+        .iter()
+        .filter(|model| {
+            let Some((publisher, model_name)) = model.name.split_once('/') else {
+                return false;
+            };
+            active.contains(&(
+                nvidia_normalized_publisher(publisher),
+                model_name.to_string(),
+            ))
+        })
+        .cloned()
+        .collect()
+}
+
+fn parse_mws_models(raw: &Value) -> Vec<DiscoveredModel> {
+    parse_openai_compatible_models(raw)
+        .into_iter()
+        .filter(|model| {
+            model.model_types.len() == 1
+                && matches!(
+                    model.model_types[0],
+                    ModelCapability::Chat | ModelCapability::Embedding | ModelCapability::Rerank
+                )
+        })
+        .collect()
+}
+
+fn parse_funasr_models(raw: &Value) -> Vec<DiscoveredModel> {
+    let Some(models) = raw.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .filter_map(|model| {
+            let name = model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            Some(DiscoveredModel {
+                name: name.to_string(),
+                model_types: vec![ModelCapability::SpeechToText],
+                features: Vec::new(),
+                max_tokens: DEFAULT_MAX_TOKENS,
                 status: None,
             })
         })

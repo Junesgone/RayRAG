@@ -490,7 +490,10 @@ impl Pipeline {
                 .map_err(|error| {
                     anyhow::anyhow!("SoMark parsing failed for {name}: {error}. {guidance}")
                 })?;
-            let mut document = parser::new_document(name, output.content, mime, data.len());
+            let content = self
+                .enrich_pdf_image_sections(name, data, output.content)
+                .await;
+            let mut document = parser::new_document(name, content, mime, data.len());
             document.metadata.insert(
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
@@ -527,7 +530,10 @@ impl Pipeline {
                 .map_err(|error| {
                     anyhow::anyhow!("Mistral OCR parsing failed for {name}: {error}. {guidance}")
                 })?;
-            let mut document = parser::new_document(name, output.content, mime, data.len());
+            let content = self
+                .enrich_pdf_image_sections(name, data, output.content)
+                .await;
+            let mut document = parser::new_document(name, content, mime, data.len());
             document.metadata.insert(
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
@@ -940,9 +946,16 @@ impl Pipeline {
                 data.len(),
             ));
         }
-        let parser = parser::get_parser(mime)
-            .ok_or_else(|| anyhow::anyhow!("No parser for MIME: {}", mime))?;
-        parser.parse(name, data).map_err(|error| {
+        let result = if mime == "application/pdf"
+            && let Some(ocr) = self.ocr.as_ref().filter(|ocr| !ocr.is_opendataloader())
+        {
+            crate::parser::pdf::PdfParser::with_ocr(ocr.clone()).parse(name, data)
+        } else {
+            parser::get_parser(mime)
+                .ok_or_else(|| anyhow::anyhow!("No parser for MIME: {}", mime))?
+                .parse(name, data)
+        };
+        result.map_err(|error| {
             if let Some(failure) = vision_failure {
                 anyhow::anyhow!("{failure}. Check the tenant image-to-text model's vision support, API base URL and API key; OCR fallback also failed: {error}")
             } else {
@@ -969,6 +982,162 @@ impl Pipeline {
             for key in transient_keys {
                 chunk.metadata.remove(key);
             }
+        }
+    }
+
+    /// Crop image/figure blocks out of locally rendered PDF pages and describe
+    /// them with the tenant vision model.
+    ///
+    /// Upstream Mistral OCR and SoMark parsers render pages at 72 DPI
+    /// (`__images__`, zoomin=1) and crop figure blocks (`crop`). RayRAG's
+    /// remote backends emit `<!--IMAGE_START-->` sections carrying position
+    /// tags; this fills in the crop + description step. Local rendering needs
+    /// Ghostscript (`gs`). It is best-effort: a missing renderer, a failed
+    /// render or a vision error logs a warning and keeps the caption-only
+    /// section, mirroring upstream `_describe_image`.
+    async fn enrich_pdf_image_sections(&self, name: &str, pdf: &[u8], content: String) -> String {
+        let renderer = crate::parser::pdf_render::PdfRenderer::from_env();
+        self.enrich_pdf_image_sections_with(name, pdf, content, &renderer)
+            .await
+    }
+
+    async fn enrich_pdf_image_sections_with(
+        &self,
+        name: &str,
+        pdf: &[u8],
+        content: String,
+        renderer: &crate::parser::pdf_render::PdfRenderer,
+    ) -> String {
+        let Some(vision) = self.vision.as_ref() else {
+            return content;
+        };
+        let sections = image_section_positions(&content);
+        if sections.is_empty() {
+            return content;
+        }
+        let page_count = match crate::parser::pdf_render::page_count(pdf) {
+            Ok(page_count) => page_count,
+            Err(error) => {
+                tracing::warn!(
+                    %name,
+                    %error,
+                    "Cannot read the PDF page count; keeping image captions without crops"
+                );
+                return content;
+            }
+        };
+        let mut valid = Vec::new();
+        for (marker_index, position) in sections {
+            let Some(page_index) = position.first_page() else {
+                continue;
+            };
+            if page_index >= page_count {
+                tracing::warn!(
+                    %name,
+                    page = page_index + 1,
+                    marker_index,
+                    page_count,
+                    "PDF figure position is outside the document; keeping caption only"
+                );
+                continue;
+            }
+            valid.push((marker_index, position));
+        }
+        if valid.is_empty() {
+            return content;
+        }
+        if let Err(error) = renderer.check() {
+            tracing::warn!(
+                %name,
+                %error,
+                "PDF page rendering is unavailable; keeping image captions without crops. Install Ghostscript (`gs`, for example `apt-get install ghostscript`; the Docker image ships it) or set RAYRAG_GS_BIN to enable local figure crops."
+            );
+            return content;
+        }
+        let mut page_indices: Vec<usize> = valid
+            .iter()
+            .filter_map(|(_, position)| position.first_page())
+            .collect();
+        page_indices.sort_unstable();
+        page_indices.dedup();
+        let rendered = match renderer.render_pages(
+            pdf,
+            &page_indices,
+            crate::parser::pdf_render::CROP_RENDER_DPI,
+        ) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                tracing::warn!(
+                    %name,
+                    %error,
+                    "PDF page rendering failed; keeping image captions without crops"
+                );
+                return content;
+            }
+        };
+        let pages: std::collections::HashMap<usize, crate::parser::pdf_render::RenderedPage> =
+            rendered
+                .into_iter()
+                .map(|page| (page.page_index, page))
+                .collect();
+        let zoom = f64::from(crate::parser::pdf_render::CROP_RENDER_DPI)
+            / crate::parser::pdf_render::POINTS_PER_INCH;
+        let prompt = crate::parser::figure::figure_describe_prompt_for_language(&self.config.ocr_lang);
+        let mut descriptions = Vec::new();
+        for (marker_index, position) in valid {
+            let Some(page_index) = position.first_page() else {
+                continue;
+            };
+            let Some(page) = pages.get(&page_index) else {
+                tracing::warn!(
+                    %name,
+                    page = page_index + 1,
+                    marker_index,
+                    "Rendered PDF page is missing; keeping caption only"
+                );
+                continue;
+            };
+            let crop = match page.crop(&position.bbox, zoom) {
+                Ok(crop) => crop,
+                Err(error) => {
+                    tracing::warn!(
+                        %name,
+                        %error,
+                        page = page_index + 1,
+                        marker_index,
+                        "PDF figure crop failed; keeping caption only"
+                    );
+                    continue;
+                }
+            };
+            match crate::parser::figure::describe_image_bytes(
+                vision,
+                &crop,
+                "image/png",
+                Some(&prompt),
+            )
+            .await
+            {
+                Ok(description) if !description.trim().is_empty() => {
+                    descriptions.push((marker_index, description.trim().to_string()));
+                }
+                Ok(_) => tracing::warn!(
+                    %name,
+                    marker_index,
+                    "Vision model returned an empty description for the cropped PDF figure; keeping caption only"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    %name,
+                    marker_index,
+                    "Vision description failed for the cropped PDF figure; keeping caption only"
+                ),
+            }
+        }
+        if descriptions.is_empty() {
+            content
+        } else {
+            append_image_descriptions(&content, &descriptions)
         }
     }
 
@@ -1133,6 +1302,31 @@ fn append_image_descriptions(content: &str, descriptions: &[(usize, String)]) ->
     }
     result.push_str(rest);
     result
+}
+
+/// Position tags attached to `<!--IMAGE_START-->...<!--IMAGE_END-->` sections,
+/// keyed by the 0-based marker index used by [`append_image_descriptions`].
+fn image_section_positions(
+    content: &str,
+) -> Vec<(usize, crate::parser::pdf_render::TagPosition)> {
+    let mut positions = Vec::new();
+    let mut rest = content;
+    let mut marker_index = 0usize;
+    while let Some(start) = rest.find("<!--IMAGE_START-->") {
+        let after_start = &rest[start + "<!--IMAGE_START-->".len()..];
+        let Some(end_offset) = after_start.find("<!--IMAGE_END-->") else {
+            break;
+        };
+        let block = &after_start[..end_offset];
+        if let Some(position) =
+            crate::parser::pdf_render::extract_positions(block).into_iter().next()
+        {
+            positions.push((marker_index, position));
+        }
+        marker_index += 1;
+        rest = &after_start[end_offset + "<!--IMAGE_END-->".len()..];
+    }
+    positions
 }
 
 

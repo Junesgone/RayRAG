@@ -6490,7 +6490,7 @@ fn public_api_path(path: &str) -> bool {
     // Patterns may contain one dynamic segment (`{channel}`, `{account_id}`):
     // the middleware sees the concrete request path, so placeholders are matched
     // segment-wise instead of as literals.
-    const PATTERNS: [&str; 22] = [
+    const PATTERNS: [&str; 23] = [
         "/api/v1/auth/login",
         // Upstream mounts the admin console login on the unauthenticated group
         // (`internal/router/router.go`): it is how the console obtains a token.
@@ -6533,6 +6533,8 @@ fn public_api_path(path: &str) -> bool {
         // public static data the dataset form loads before any user action.
         "/api/v1/pipelines",
         "/api/v1/pipelines/{id}",
+        // Upstream health probe is unauthenticated outside /api.
+        "/v1/system/healthz",
     ];
     const CHANNEL_PATTERNS: [&str; 2] = [
         // Chat channel inbound endpoints: platform webhook callbacks must not
@@ -6575,9 +6577,11 @@ async fn require_api_auth(
     request: Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let protected_path = path.starts_with("/api/v1/") || path == "/v1" || path.starts_with("/v1/");
     if request.method() == Method::OPTIONS
-        || !request.uri().path().starts_with("/api/v1/")
-        || public_api_request(request.method(), request.uri().path())
+        || !protected_path
+        || public_api_request(request.method(), path)
     {
         return next.run(request).await;
     }
@@ -7956,6 +7960,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/openai/{chat_id}/chat/completions",
             post(crate::api::openai_proxy::openai_rag_chat_completions),
         )
+        // OpenAI-compatible aliases (OpenAI clients use the unversioned /v1
+        // shape; /api/v1/chat/completions above is the guide's three-mode shape).
+        .route(
+            "/v1/chat/completions",
+            post(crate::api::openai_proxy::chat_completions),
+        )
+        .route("/v1/embeddings", post(crate::api::openai_proxy::embeddings))
+        .route("/v1/rerank", post(crate::api::openai_proxy::rerank))
+        .route("/v1/models", get(crate::api::openai_proxy::list_models))
         .route(
             "/api/v1/models",
             get(crate::api::tenant_models::list_ragflow_models),

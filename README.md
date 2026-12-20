@@ -488,7 +488,7 @@ index (useful for testing).
 | `Model providers` | 71 vendors and local runtimes, default-model settings |
 | `Data sources` | sync from 35 sources (S3, Notion, Yuque, Feishu, GitLab, …) |
 | `System` / `Admin` | health, users and teams, permissions, monitoring |
-| `API` | OpenAI-compatible `/api/v1/chat/completions`, `/embeddings`, `/rerank` — drop-in for LangChain, OpenWebUI, Dify |
+| `API` | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models` — drop-in for LangChain, OpenWebUI, Dify |
 
 **Stack**: Rust (Axum + Tokio) · zvec vector store · PostgreSQL 18.7 · single binary.
 

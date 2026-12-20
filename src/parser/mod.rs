@@ -21,6 +21,7 @@ pub mod pdf;
 mod pdf_inline;
 pub mod pdf_stream;
 pub mod pdf_text;
+pub mod pdf_render;
 pub mod pdfbox;
 pub mod ppt;
 pub mod resume;

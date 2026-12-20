@@ -842,8 +842,8 @@ feature 时静默回退。下载源均可通过 `.env` 的 `DEBIAN_MIRROR`、
   providers/settings/admin/status/api-docs/login/404 + dataset/document-viewer），
   全面对标 RAGFlow 页面层级，每个功能均有真实交互按钮（批量上传/删除/清空/重命名、
   chunk 分页编辑、会话管理、知识图谱环形可视化、搜索多 KB 过滤、模型选择器）
-- ✅ OpenAI 兼容端点：`POST /api/v1/chat/completions`（含 SSE 流式）、
-  `GET /api/v1/openai/models`、`POST /api/v1/embeddings`、`POST /api/v1/rerank`——
+- ✅ OpenAI 兼容端点：`POST /v1/chat/completions`（含 SSE 流式）、
+  `GET /v1/models`、`POST /v1/embeddings`、`POST /v1/rerank`（另有 `GET /api/v1/openai/models` 等旧别名）——
   LangChain/OpenWebUI 等外部生态可直接接入
 - ✅ 聊天 SSE 流式（打字机效果 + 推理模型思考占位 + 引用卡片）
 - ✅ SearXNG 自托管接入（`SEARXNG_URL`，cn.bing 引擎国内网络适配）

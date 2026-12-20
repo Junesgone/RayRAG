@@ -2,6 +2,39 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.137] - 2026-12-20
+
+Seventh multi-agent batch: Gemini thought signatures, provider discovery, Ghostscript PDF rendering and OpenAI /v1 routes.
+
+### LLM / providers
+
+- **Gemini 3 thought signatures**: Vertex functionCall parts retain and replay
+  `thoughtSignature` (bounded per-process cache; parallel/sequential calls;
+  dummy fallback only for unsigned current-turn calls); OpenAI-compatible
+  Google requests keep `extra_content.google.thought_signature`.
+- **Model discovery**: HuggingFace `/info`, GreenPT, Synthorai, AIMLAPI,
+  NVIDIA NGC catalog, MWS, FunASR and Hubris discovery parsers with provider
+  dialects and tests; added Synthorai fixture.
+
+### Parser / runtime
+
+- **PDF rendering**: new Ghostscript-backed `pdf_render` module (`RAYRAG_GS_BIN`
+  or `gs` in PATH) with 72/216 DPI rendering, crop box, limits and clear
+  guidance when absent; scanned pages can render at 216 DPI for local OCR and
+  Mistral/SoMark image blocks are cropped and described through the tenant
+  vision model. Docker image installs ghostscript.
+- **OpenAI-compatible routes**: mounted `/v1/chat/completions`, `/v1/embeddings`,
+  `/v1/rerank`, `/v1/models`; auth middleware now protects `/v1/` paths and
+  populates `AuthContext`; README/advanced docs now distinguish them from the
+  guide's `/api/v1/chat/completions` shape.
+
+### Verification
+
+- **Live local-model test**: real Qwen3-Embedding-4B (2560-dim) and temporary
+  Qwen3.5-9B chat through 9390 passed embeddings, chat, parse+embed, retrieval
+  and RAG completion; temporary dataset/LLM process cleaned up.
+- **Tests**: full library suite **2,944 passed / 0 failed** (34 ignored).
+
 ## [0.130.136] - 2026-12-20
 
 Sixth multi-agent batch: Vertex tools/Claude/ADC, Docling formula/typed sections, provider presets and WebDAV validation.

@@ -12,6 +12,7 @@
 
 use crate::ocr::OcrClient;
 use crate::parser::pdf_text;
+use crate::parser::pdf_render::{OCR_RENDER_DPI, PdfRenderer};
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
 use serde::{Deserialize, Serialize};
@@ -29,21 +30,38 @@ pub struct OutlineEntry {
     pub page: usize,
 }
 
-#[derive(Default)]
 pub struct PdfParser {
     ocr: Option<OcrClient>,
+    renderer: PdfRenderer,
+}
+
+impl Default for PdfParser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PdfParser {
     pub fn new() -> Self {
-        Self { ocr: None }
+        Self {
+            ocr: None,
+            renderer: PdfRenderer::from_env(),
+        }
     }
 
     /// Create a PDF parser with OCR support.
     pub fn with_ocr(ocr_client: OcrClient) -> Self {
         Self {
             ocr: Some(ocr_client),
+            renderer: PdfRenderer::from_env(),
         }
+    }
+
+    /// Override the local page renderer (used by tests to exercise the
+    /// missing-Ghostscript fallback without touching process environment).
+    pub fn with_renderer(mut self, renderer: PdfRenderer) -> Self {
+        self.renderer = renderer;
+        self
     }
 
     /// Extract the PDF outline tree (bookmarks) as `(title, depth, page)`
@@ -108,6 +126,7 @@ impl PdfParser {
         let lines = pdf_text::try_extract_positioned_lines(&doc)?;
         let text_pages: std::collections::HashSet<usize> =
             lines.iter().map(|line| line.page).collect();
+        let mut visual_pages: Vec<u32> = Vec::new();
         for (number, page_id) in doc.get_pages() {
             if text_pages.contains(&(number as usize)) {
                 continue;
@@ -135,56 +154,124 @@ impl PdfParser {
                     .iter()
                     .any(|operation| operation.operator == "Do")
             {
+                visual_pages.push(number);
+            }
+        }
+
+        // Image/Form-only pages have no text layer. When an OCR client that
+        // accepts page images is configured, render those pages locally with
+        // Ghostscript (upstream `RAGFlowPdfParser` renders at zoomin=3 before
+        // OCR) and feed each page image to the client. Without an OCR client
+        // or Ghostscript the document fails with actionable guidance instead of
+        // indexing an empty page.
+        let mut ocr_sections: Vec<(u32, String)> = Vec::new();
+        let mut ocr_attempted = false;
+        let mut use_ocr = false;
+        if !visual_pages.is_empty() {
+            use_ocr = match self.ocr.as_ref() {
+                Some(ocr) if !ocr.is_opendataloader() => {
+                    ocr_attempted = true;
+                    match ocr.health().await {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            tracing::warn!(
+                                "OCR backend reports unhealthy; cannot OCR image-only PDF pages"
+                            );
+                            false
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "OCR health check failed; cannot OCR image-only PDF pages"
+                            );
+                            false
+                        }
+                    }
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        "Configured OCR backend does not accept rendered page images; cannot OCR image-only PDF pages locally"
+                    );
+                    false
+                }
+                None => false,
+            };
+            if use_ocr {
+                let ocr = self.ocr.as_ref().expect("OCR availability checked above");
+                let page_indices: Vec<usize> = visual_pages
+                    .iter()
+                    .map(|number| (*number as usize).saturating_sub(1))
+                    .collect();
+                let rendered = self
+                    .renderer
+                    .render_pages(data, &page_indices, OCR_RENDER_DPI)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "No text extracted from PDF page {} containing image or Form content, and local page rendering failed: {error} Select a configured PDF-capable OCR document layout backend (layout_recognize) or install Ghostscript for local rendering, then reparse. PDF 第 {} 页含图像或 Form 内容但未提取到文字，本地页面渲染失败，请安装 Ghostscript（gs）或设置 RAYRAG_GS_BIN，或选择支持 PDF 的 OCR 解析后端后重新解析。",
+                            visual_pages[0],
+                            visual_pages[0]
+                        )
+                    })?;
+                let rendered_by_page: std::collections::HashMap<usize, _> = rendered
+                    .into_iter()
+                    .map(|page| (page.page_index, page))
+                    .collect();
+                for number in &visual_pages {
+                    let Some(page) = rendered_by_page
+                        .get(&((*number as usize).saturating_sub(1)))
+                    else {
+                        anyhow::bail!(
+                            "Local PDF rendering did not produce an image for page {number}; repair or export the PDF and reparse"
+                        );
+                    };
+                    let file_name = format!("page-{number}.png");
+                    match ocr.ocr_file(&file_name, &page.png).await {
+                        Ok(text) if !text.trim().is_empty() => {
+                            ocr_sections.push((*number, text.trim().to_owned()));
+                        }
+                        Ok(_) => tracing::warn!(
+                            page = number,
+                            "OCR returned no text for rendered PDF page"
+                        ),
+                        Err(error) => {
+                            anyhow::bail!(
+                                "PDF page {number} OCR failed: {error}. Check RAYRAG_OCR_PROVIDER, RAYRAG_OCR_BASE_URL and provider credentials, or select a configured PDF-capable OCR layout backend (layout_recognize), then reparse. PDF 第 {number} 页 OCR 失败，请检查 OCR 客户端地址、凭据与模型配置后重新解析。"
+                            );
+                        }
+                    }
+                }
+            }
+            if ocr_sections.is_empty() {
+                let detail = if ocr_attempted && use_ocr {
+                    " The configured OCR client returned no text for the rendered page(s)."
+                } else {
+                    ""
+                };
                 anyhow::bail!(
-                    "No text extracted from PDF page {number} containing image or Form content. The built-in parser cannot render this page for OCR. Select an OCR document layout backend in the dataset parser settings (layout_recognize), configure its API URL, credentials and model, then reparse the whole document. A generic image OCR client does not provide PDF rendering. PDF 第 {number} 页含图像或 Form 内容但未提取到文字，请选择支持 PDF 的 OCR 文档解析后端并配置服务地址、凭据和模型后重新解析全文。"
+                    "No text extracted from PDF page {} containing image or Form content. The built-in parser cannot render this page for OCR without a configured OCR client and Ghostscript (`gs`). Select an OCR document layout backend in the dataset parser settings (layout_recognize), configure its API URL, credentials and model, then reparse the whole document. A generic image OCR client does not provide PDF rendering.{detail} PDF 第 {} 页含图像或 Form 内容但未提取到文字，请选择支持 PDF 的 OCR 文档解析后端并配置服务地址、凭据和模型后重新解析全文。",
+                    visual_pages[0],
+                    visual_pages[0]
                 );
             }
         }
         let tagged = pdf_text::tagged_content(&lines);
-        if !tagged.trim().is_empty() {
-            return Ok(tagged);
-        }
         let mut text = String::new();
-
-        // Try OCR first if client is available. A probe that fails is reported instead of
-        // being folded into `false`: without the log line a scanned PDF becomes
-        // "DONE, 0 chunks" and nothing says the OCR backend was unreachable.
-        let use_ocr = match self.ocr.as_ref() {
-            Some(ocr) => match ocr.health().await {
-                Ok(true) => true,
-                Ok(false) => {
-                    tracing::warn!("OCR backend reports unhealthy; parsing this PDF without OCR");
-                    false
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "OCR health check failed; parsing this PDF without OCR");
-                    false
-                }
-            },
-            None => false,
-        };
-
-        // lopdf 0.34+: get_pages() returns HashMap; iterate directly
-        for (page_num, &page_id) in &doc.get_pages() {
-            // Try to render page as image for OCR
-            if use_ocr && page_num % 3 == 0 {
-                // OCR every 3rd page to keep latency reasonable
-                if let Some(ref ocr) = self.ocr {
-                    // Extract page content as bytes for rendering (capped decode).
-                    if let Ok(_content) = super::pdf_stream::page_content_limited(
-                        &doc,
-                        page_id,
-                        super::pdf_stream::stream_limit_bytes(),
-                        "PDF page content (OCR probe)",
-                    ) {
-                        // Note: lopdf doesn't render pages to images natively.
-                        // Full PDF→image OCR needs pdfium/poppler.
-                        // For now, skip image-based OCR on PDF.
-                        let _ = ocr;
-                    }
-                }
+        if !tagged.trim().is_empty() {
+            text.push_str(&tagged);
+        }
+        for (number, ocr_text) in &ocr_sections {
+            if !text.is_empty() {
+                text.push('\n');
             }
+            tracing::info!(page = number, "Using OCR text for image-only PDF page");
+            text.push_str(ocr_text);
+        }
+        if !text.trim().is_empty() {
+            return Ok(text);
+        }
 
+        // Raw operator fallback for streams the positioned pass could not follow.
+        for (page_num, &page_id) in &doc.get_pages() {
             // Decoded with a size cap: `get_and_decode_page_content` inflates the page
             // stream without a ceiling, so a few kilobytes of PDF can describe
             // gigabytes of content.
@@ -227,13 +314,31 @@ impl PdfParser {
     /// Parsing runs on the server's own worker threads, so a nested
     /// `Runtime::block_on` is a hard panic ("Cannot start a runtime from within a
     /// runtime"): without an OCR client there is nothing to await, and with one
-    /// the current runtime is borrowed through `block_in_place` instead.
+    /// the current runtime is borrowed through `block_in_place` instead. A
+    /// current-thread runtime (for example a plain `#[tokio::test]`) cannot use
+    /// `block_in_place`, so OCR runs on a scoped helper thread with its own
+    /// runtime and the result is joined back.
     fn extract_text_blocking(&self, data: &[u8]) -> Result<String> {
         if self.ocr.is_none() {
             return futures_lite_block_on(self.extract_text(data));
         }
         match tokio::runtime::Handle::try_current() {
-            Ok(handle) => tokio::task::block_in_place(|| handle.block_on(self.extract_text(data))),
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| handle.block_on(self.extract_text(data)))
+            }
+            Ok(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?
+                            .block_on(self.extract_text(data))
+                    })
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("PDF OCR worker thread panicked"))?
+            }),
             Err(_) => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?

@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::generation_params::{GenerationParams, GenerationParamsPatch};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, RwLock};
 
 tokio::task_local! {
@@ -983,6 +983,102 @@ fn vertex_token_cache() -> &'static Mutex<HashMap<String, CachedVertexToken>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Documented escape hatch for function calls that lack a Gemini thought
+/// signature (for example history rebuilt from storage or imported from a
+/// different provider). It must be sent as this literal string, never
+/// base64-encoded. Gemini 3+ rejects a current-turn `functionCall` without a
+/// signature.
+const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+const THOUGHT_SIGNATURE_CACHE_LIMIT: usize = 8192;
+
+/// `ToolCall` is shared with every provider and with callers that construct it
+/// directly, so the provider-specific signature is kept beside the response
+/// instead of changing the OpenAI-shaped tool-call type. Entries are keyed by
+/// the call identity plus function payload so a stale id reuse cannot attach a
+/// signature to a different invocation.
+#[derive(Default)]
+struct ThoughtSignatureCache {
+    values: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+fn thought_signature_cache() -> &'static Mutex<ThoughtSignatureCache> {
+    static CACHE: std::sync::OnceLock<Mutex<ThoughtSignatureCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ThoughtSignatureCache::default()))
+}
+
+fn thought_signature_key(id: &str, name: &str, arguments: &str) -> String {
+    format!("{id}\u{0}{name}\u{0}{arguments}")
+}
+
+fn remember_thought_signature(id: &str, name: &str, arguments: &str, signature: &str) {
+    if id.is_empty() || name.is_empty() || signature.is_empty() {
+        return;
+    }
+    let key = thought_signature_key(id, name, arguments);
+    if let Ok(mut cache) = thought_signature_cache().lock() {
+        if cache
+            .values
+            .insert(key.clone(), signature.to_string())
+            .is_none()
+        {
+            cache.order.push_back(key);
+            while cache.order.len() > THOUGHT_SIGNATURE_CACHE_LIMIT {
+                if let Some(expired) = cache.order.pop_front() {
+                    cache.values.remove(&expired);
+                }
+            }
+        }
+    }
+}
+
+fn thought_signature_for_call(call: &ToolCall) -> Option<String> {
+    if call.id.is_empty() || call.function.name.is_empty() {
+        return None;
+    }
+    let key = thought_signature_key(&call.id, &call.function.name, &call.function.arguments);
+    thought_signature_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.values.get(&key).cloned())
+}
+
+/// Gemini 3+ enforces thought signatures on function-call turns. Model ids can
+/// arrive as `gemini-3-pro-preview`, `models/gemini-3-pro` or
+/// `publishers/google/models/gemini-3-pro`, so inspect the final path segment
+/// and compare the major version.
+fn gemini_requires_thought_signature(model: &str) -> bool {
+    let segment = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some(rest) = segment.strip_prefix("gemini-") else {
+        return false;
+    };
+    let version: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    matches!(version.parse::<u32>(), Ok(major) if major >= 3)
+}
+
+fn thought_signature_from_part(part: &serde_json::Value) -> Option<&str> {
+    part.get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|signature| !signature.is_empty())
+}
+
+/// Generated fallback ids must stay unique across responses: sequential tool
+/// steps can otherwise reuse `vertex_call_0`, collide in the signature cache
+/// and overwrite the earlier turn's function name when history is rebuilt.
+fn next_vertex_call_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "vertex_call_{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 fn vertex_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
     let system = messages
         .first()
@@ -1242,13 +1338,35 @@ fn vertex_function_response(content: &str) -> serde_json::Value {
 /// calls become `functionCall` parts and tool results become `functionResponse`
 /// parts on the user turn. Call ids are matched back to function names because
 /// Gemini correlates responses by name.
+///
+/// Gemini 3+ requires the `thoughtSignature` returned with a function-call part
+/// to be echoed back on that same part in later requests. For parallel calls in
+/// one response only the first part carries the signature, so the cache records
+/// it per call and rebuilding attaches it to exactly the same part. If a
+/// current-turn function-call turn has no signature at all (for example legacy
+/// or imported history), the documented dummy signature keeps the request valid
+/// instead of failing with HTTP 400; older turns are left untouched so their
+/// history is not rewritten.
 fn vertex_tool_messages(
     messages: &[ToolChatMessage],
+    model: &str,
 ) -> (Option<String>, Vec<serde_json::Value>) {
+    let require_signature = gemini_requires_thought_signature(model);
+    let current_turn_start = messages
+        .iter()
+        .rposition(|message| {
+            message.role.trim().eq_ignore_ascii_case("user")
+                && message
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|content| !content.is_empty())
+        })
+        .unwrap_or(0);
     let mut system_parts: Vec<String> = Vec::new();
     let mut output: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
     let mut call_names: HashMap<String, String> = HashMap::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         let role = message.role.trim().to_ascii_lowercase();
         let content = message
             .content
@@ -1266,6 +1384,8 @@ fn vertex_tool_messages(
                 if !content.is_empty() {
                     parts.push(serde_json::json!({"text": content}));
                 }
+                let mut first_call_part = None;
+                let mut has_call_signature = false;
                 for call in &message.tool_calls {
                     if !call.id.is_empty() {
                         call_names.insert(call.id.clone(), call.function.name.clone());
@@ -1274,12 +1394,28 @@ fn vertex_tool_messages(
                         .ok()
                         .filter(serde_json::Value::is_object)
                         .unwrap_or_else(|| serde_json::json!({}));
-                    parts.push(serde_json::json!({
+                    let mut part = serde_json::json!({
                         "functionCall": {
                             "name": call.function.name,
                             "args": args,
                         }
-                    }));
+                    });
+                    if let Some(signature) = thought_signature_for_call(call) {
+                        part["thoughtSignature"] = serde_json::Value::String(signature);
+                        has_call_signature = true;
+                    }
+                    if first_call_part.is_none() {
+                        first_call_part = Some(parts.len());
+                    }
+                    parts.push(part);
+                }
+                if require_signature
+                    && !has_call_signature
+                    && index >= current_turn_start
+                    && let Some(position) = first_call_part
+                {
+                    parts[position]["thoughtSignature"] =
+                        serde_json::Value::String(GEMINI_SKIP_THOUGHT_SIGNATURE.to_string());
                 }
                 push_vertex_content(&mut output, "model", parts);
             }
@@ -1405,8 +1541,9 @@ fn build_vertex_tool_body(
     messages: &[ToolChatMessage],
     tools: &[serde_json::Value],
     generation: GenerationParams,
+    model: &str,
 ) -> Result<serde_json::Value> {
-    let (system, contents) = vertex_tool_messages(messages);
+    let (system, contents) = vertex_tool_messages(messages, model);
     if contents.is_empty() {
         anyhow::bail!(
             "Google Cloud Vertex AI chat requires at least one non-system message. {VERTEX_CHAT_GUIDANCE}"
@@ -1443,19 +1580,29 @@ fn parse_vertex_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
     }
     let mut content = String::new();
     let mut tool_calls = Vec::new();
-    let mut call_index = 0usize;
+    let mut pending_signature: Option<String> = None;
     if let Some(parts) = json
         .pointer("/candidates/0/content/parts")
         .and_then(serde_json::Value::as_array)
     {
         for part in parts {
+            let own_signature = thought_signature_from_part(part).map(str::to_string);
             if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                // Thought text is not surfaced as answer text, but a signature
+                // attached to one still applies to the first functionCall that
+                // follows it in this model response.
+                if own_signature.is_some() {
+                    pending_signature = own_signature;
+                }
                 continue;
             }
             if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
                 content.push_str(text);
             }
             let Some(call) = part.get("functionCall") else {
+                if own_signature.is_some() {
+                    pending_signature = own_signature;
+                }
                 continue;
             };
             let name = call
@@ -1463,6 +1610,9 @@ fn parse_vertex_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             if name.is_empty() {
+                if own_signature.is_some() {
+                    pending_signature = own_signature;
+                }
                 continue;
             }
             let arguments = match call.get("args") {
@@ -1475,8 +1625,17 @@ fn parse_vertex_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("vertex_call_{call_index}"));
-            call_index += 1;
+                .unwrap_or_else(next_vertex_call_id);
+            let signature = match own_signature {
+                Some(signature) => {
+                    pending_signature = None;
+                    Some(signature)
+                }
+                None => pending_signature.take(),
+            };
+            if let Some(signature) = signature.as_deref() {
+                remember_thought_signature(&id, name, &arguments, signature);
+            }
             tool_calls.push(ToolCall {
                 id,
                 kind: "function".to_string(),
@@ -5235,7 +5394,7 @@ impl LlmClient {
         }
         let key = parse_vertex_chat_key(&self.config.api_key)?;
         let token = self.vertex_access_token(&key).await?;
-        let body = build_vertex_tool_body(messages, tools, generation)?;
+        let body = build_vertex_tool_body(messages, tools, generation, &self.config.model)?;
         let url = vertex_chat_url(&self.config.api_base, &key, &self.config.model, false);
         let response = self
             .client
@@ -6107,10 +6266,15 @@ impl LlmClient {
             }
             ChatProtocol::OpenAi => {}
         }
-        let public_messages = messages
+        let mut public_messages = messages
             .iter()
             .map(openai_tool_history_message)
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        if is_gemini_openai_endpoint(self.config.provider.as_deref(), &self.config.api_base)
+            && gemini_requires_thought_signature(&self.config.model)
+        {
+            apply_openai_gemini_thought_signature_fallback(&mut public_messages);
+        }
         if crate::mws::mws_endpoint_if_project(&self.config.api_base, "openai/v1").is_some() {
             validate_mws_chat_messages(&public_messages)?;
         }
@@ -6893,6 +7057,7 @@ fn parse_openai_chat_completion(json: &serde_json::Value) -> Result<ChatCompleti
 /// envelope sent back to the model.
 fn openai_tool_history_message(message: &ToolChatMessage) -> Result<serde_json::Value> {
     let mut value = serde_json::to_value(message)?;
+    attach_openai_thought_signatures(message, &mut value);
     if message.role.trim().eq_ignore_ascii_case("tool")
         && let Some(content) = message.content.as_deref()
         && (content.contains("<think>") || content.contains("</think>"))
@@ -6904,6 +7069,106 @@ fn openai_tool_history_message(message: &ToolChatMessage) -> Result<serde_json::
         value["content"] = serde_json::Value::String(sanitized);
     }
     Ok(value)
+}
+
+fn remember_openai_tool_thought_signatures(
+    raw_tool_calls: Option<&serde_json::Value>,
+    tool_calls: &[ToolCall],
+) {
+    let Some(raw_calls) = raw_tool_calls.and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for (raw, call) in raw_calls.iter().zip(tool_calls.iter()) {
+        let signature = raw
+            .pointer("/extra_content/google/thought_signature")
+            .or_else(|| raw.pointer("/extra_content/google/thoughtSignature"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|signature| !signature.is_empty());
+        if let Some(signature) = signature {
+            remember_thought_signature(
+                &call.id,
+                &call.function.name,
+                &call.function.arguments,
+                signature,
+            );
+        }
+    }
+}
+
+/// Re-attach Gemini's OpenAI-compatibility thought signature metadata to
+/// assistant tool calls when they are replayed in a later request. Only calls
+/// whose response carried the metadata receive `extra_content`, leaving every
+/// other provider's payload unchanged.
+fn attach_openai_thought_signatures(message: &ToolChatMessage, value: &mut serde_json::Value) {
+    if !message.role.trim().eq_ignore_ascii_case("assistant") {
+        return;
+    }
+    let Some(encoded_calls) = value
+        .get_mut("tool_calls")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for (encoded, call) in encoded_calls.iter_mut().zip(message.tool_calls.iter()) {
+        if let Some(signature) = thought_signature_for_call(call) {
+            encoded["extra_content"] = serde_json::json!({
+                "google": {"thought_signature": signature}
+            });
+        }
+    }
+}
+
+fn gemini_thought_signature_extra_content(call: &serde_json::Value) -> bool {
+    call.pointer("/extra_content/google/thought_signature")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|signature| !signature.is_empty())
+        || call
+            .pointer("/extra_content/google/thoughtSignature")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|signature| !signature.is_empty())
+}
+
+/// Gemini 3+ rejects a current-turn tool-call turn with no thought signature.
+/// History rebuilt from storage or imported from another provider can lose the
+/// provider metadata, so mark its first function call with the documented
+/// dummy signature. Real signatures are preserved by
+/// `attach_openai_thought_signatures`; older turns are left untouched.
+fn apply_openai_gemini_thought_signature_fallback(messages: &mut [serde_json::Value]) {
+    let current_turn_start = messages
+        .iter()
+        .rposition(|message| {
+            message.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                && message
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|content| !content.trim().is_empty())
+        })
+        .unwrap_or(0);
+    for message in messages.iter_mut().skip(current_turn_start) {
+        if message.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(calls) = message
+            .get_mut("tool_calls")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        if calls.is_empty() || calls.iter().any(gemini_thought_signature_extra_content) {
+            continue;
+        }
+        calls[0]["extra_content"] = serde_json::json!({
+            "google": {"thought_signature": GEMINI_SKIP_THOUGHT_SIGNATURE}
+        });
+    }
+}
+
+fn is_gemini_openai_endpoint(provider: Option<&str>, api_base: &str) -> bool {
+    let provider = provider.unwrap_or_default().to_ascii_lowercase();
+    let base = api_base.to_ascii_lowercase();
+    provider.contains("gemini")
+        || provider.contains("google")
+        || base.contains("generativelanguage.googleapis.com")
 }
 
 fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
@@ -6944,15 +7209,17 @@ fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
     if !has_tool_calls {
         append_length_notice_if_needed(&mut content, json);
     }
-    let tool_calls = message
+    let raw_tool_calls = message
         .get("tool_calls")
-        .filter(|value| !value.is_null())
+        .filter(|value| !value.is_null());
+    let tool_calls = raw_tool_calls
         .map(|value| {
             serde_json::from_value::<Vec<ToolCall>>(value.clone())
                 .map_err(|error| anyhow::anyhow!("invalid LLM tool_calls payload: {error}"))
         })
         .transpose()?
         .unwrap_or_default();
+    remember_openai_tool_thought_signatures(raw_tool_calls, &tool_calls);
     Ok(ToolChatCompletion {
         content,
         tool_calls,
