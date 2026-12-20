@@ -653,6 +653,19 @@ fn is_openrouter_chat(provider: Option<&str>, api_base: &str) -> bool {
     provider.contains("openrouter") || api_base.to_ascii_lowercase().contains("openrouter")
 }
 
+/// Upstream `rag/llm/key_utils.py::_normalize_replicate_key`: Replicate
+/// credentials may be stored as a JSON object `{"api_key": "r8_..."}` by the
+/// provider modal. Plain tokens and non-object JSON are returned unchanged.
+fn normalize_replicate_key(api_key: &str) -> String {
+    if let Ok(serde_json::Value::Object(object)) =
+        serde_json::from_str::<serde_json::Value>(api_key.trim())
+        && let Some(token) = object.get("api_key").and_then(serde_json::Value::as_str)
+    {
+        return token.to_string();
+    }
+    api_key.to_string()
+}
+
 /// Parse a provider instance key stored as a JSON credential object by
 /// RAGFlow's provider modal (MiniMax `{api_key, group_id}`, OpenRouter
 /// `{api_key, provider_order}`). Plain string keys return `None`.
@@ -675,6 +688,21 @@ fn provider_key_string(api_key: &str, field: &str) -> Option<String> {
 /// Bearer token for OpenAI-compatible providers whose key is a JSON credential
 /// object. Plain string keys are returned unchanged.
 fn provider_bearer_token(provider: Option<&str>, api_base: &str, api_key: &str) -> String {
+    // Upstream local adapters ignore the tenant key and pass a fixed placeholder
+    // to the OpenAI SDK: `LocalAIChat` uses "empty", `LmStudioChat` uses
+    // "lm-studio" and `LlmmanChat` uses "llmman".
+    let provider_normalized: String = provider
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    match provider_normalized.as_str() {
+        "localai" => return "empty".to_string(),
+        "lmstudio" => return "lm-studio".to_string(),
+        "llmman" => return "llmman".to_string(),
+        _ => {}
+    }
     if is_minimax_chat(provider, api_base) || is_openrouter_chat(provider, api_base) {
         if let Some(token) = provider_key_string(api_key, "api_key") {
             return token;
@@ -1696,6 +1724,16 @@ fn normalize_chat_api_base(provider: Option<&str>, model: &str, api_base: &str) 
                 return joined.to_string().trim_end_matches('/').to_string();
             }
         }
+    }
+    // Upstream long-tail provider classes fall back to their preset hosted base
+    // when an instance has no base URL (`TokenPonyChat`, `N1nChat`, `AvianChat`,
+    // `AstraflowChat`, `FuturMixChat`, `GreenPTChat`, `RAGconChat`, `Xiaomi`,
+    // `BaiChuanChat`, `AIMLAPIChat`, ...). `provider_default_base` also honours
+    // `AIMLAPI_API_URL` for aimlapi.com.
+    if trimmed.is_empty()
+        && let Some(base) = crate::providers::provider_default_base(&provider, &provider)
+    {
+        return base;
     }
     api_base.to_string()
 }
@@ -4155,6 +4193,9 @@ impl LlmClient {
             &config.model,
             &config.api_base,
         );
+        if is_replicate_endpoint(&config.api_base, config.provider.as_deref()) {
+            config.api_key = normalize_replicate_key(&config.api_key);
+        }
         let client = crate::common::cmd_timeout::model_client_for(&config.api_base);
         Self { config, client }
     }
@@ -4180,7 +4221,13 @@ impl LlmClient {
             ChatProtocol::Vertex
         } else if is_responses_endpoint(&self.config.api_base) {
             ChatProtocol::Responses
-        } else if is_anthropic_endpoint(&self.config.api_base) {
+        } else if is_anthropic_endpoint(&self.config.api_base)
+            || self
+                .config
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("anthropic"))
+        {
             ChatProtocol::Anthropic
         } else {
             ChatProtocol::OpenAi

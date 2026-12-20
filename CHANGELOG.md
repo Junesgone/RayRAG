@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.138] - 2026-12-20
+
+Eighth multi-agent batch: long-tail LLM defaults, Ghostscript CMap resources, MinerU/Docling render crops and UI polish.
+
+### LLM / PDF / parser
+
+- **LLM**: Replicate JSON key unwrapping; empty-base defaults for long-tail hosted providers; LocalAI/LM Studio/llmman placeholder credentials; provider-name Anthropic routing for custom proxies.
+- **CMap resources**: Ghostscript CMap directories (`RAYRAG_GS_CMAP_DIR` or auto-detected) resolve predefined Adobe CMap names, CID widths, and `usecmap` chains with validation/budgets and missing-resource fallback.
+- **Parser rendering**: MinerU fills missing ZIP images from rendered page crops with vision; Docling emits position tags from provenance and crops images/empty tables through the shared renderer + vision.
+
+### UI
+
+- **Legacy chat page**: fixed format argument order, escaped conversation names/previews and dialog names, added rename aria-label.
+- **Responsive/touch**: 320px fixes for /agents, dataset retrieval form, dataflow result and status table; larger file/admin/tooltip hit targets; more hover feedback.
+
+### Verification
+
+- **Tests**: full library suite **2,959 passed / 0 failed** (34 ignored).
+
 ## [0.130.137] - 2026-12-20
 
 Seventh multi-agent batch: Gemini thought signatures, provider discovery, Ghostscript PDF rendering and OpenAI /v1 routes.

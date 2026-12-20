@@ -693,10 +693,21 @@ impl Pipeline {
                         "Docling availability check failed. Check DOCLING_SERVER_URL, DOCLING_API_KEY (if authentication is required), and access to /health, /openapi.json, /docs or /v1/convert/source from RayRAG, then reparse. 请检查 Docling 客户端地址、密钥及服务连接，修复后重新解析。"
                     );
                 }
-                let output = client.parse_file(name, data).await.map_err(|error| {
+                let mut output = client.parse_file(name, data).await.map_err(|error| {
                     anyhow::anyhow!("Docling parsing failed for {name}: {error}. {guidance}")
                 })?;
+                if mime == "application/pdf" {
+                    output.content = self
+                        .enrich_pdf_image_sections(name, data, output.content)
+                        .await;
+                }
                 let mut document = parser::new_document(name, output.content, mime, data.len());
+                if !crate::parser::pdf_render::extract_positions(&document.content).is_empty() {
+                    document.metadata.insert(
+                        crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+                        "true".to_string(),
+                    );
+                }
                 // Upstream `DoclingParser.parse_pdf` extracts the PDF outline
                 // before dispatching to the remote service as well; keep the
                 // transient `__outline__` metadata identical to the local path.
@@ -712,7 +723,20 @@ impl Pipeline {
                 "Docling layout: using the embedded Rust Docling converter"
             );
             match crate::parser::docling::DoclingParser::new().parse(name, data) {
-                Ok(document) => return Ok(document),
+                Ok(mut document) => {
+                    if mime == "application/pdf" {
+                        document.content = self
+                            .enrich_pdf_image_sections(name, data, document.content)
+                            .await;
+                        if !crate::parser::pdf_render::extract_positions(&document.content).is_empty() {
+                            document.metadata.insert(
+                                crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+                                "true".to_string(),
+                            );
+                        }
+                    }
+                    return Ok(document);
+                }
                 Err(error) => {
                     // Fall through to the normal native/OCR pipeline instead of
                     // returning a plain PDF or DOCX parser result: a scanned PDF
@@ -1011,7 +1035,31 @@ impl Pipeline {
         let Some(vision) = self.vision.as_ref() else {
             return content;
         };
-        let sections = image_section_positions(&content);
+        // Images always need local cropping + description. Empty table
+        // sections (Docling `cropout_docling_table` fallback) use the same
+        // rendered-page crop so an unreadable table still yields retrievable
+        // text instead of being dropped.
+        let mut sections: Vec<(PdfMediaKind, usize, crate::parser::pdf_render::TagPosition)> =
+            image_section_positions(&content)
+                .into_iter()
+                .map(|(marker_index, position)| {
+                    (PdfMediaKind::Image, marker_index, position)
+                })
+                .collect();
+        for (marker_index, block, position) in tagged_section_entries(
+            &content,
+            "<!--TABLE_START-->",
+            "<!--TABLE_END-->",
+        ) {
+            let Some(position) = position else {
+                continue;
+            };
+            let body = strip_position_tags(block);
+            let body = body.trim();
+            if body.is_empty() || body.eq_ignore_ascii_case("[Table]") {
+                sections.push((PdfMediaKind::Table, marker_index, position));
+            }
+        }
         if sections.is_empty() {
             return content;
         }
@@ -1027,7 +1075,7 @@ impl Pipeline {
             }
         };
         let mut valid = Vec::new();
-        for (marker_index, position) in sections {
+        for (kind, marker_index, position) in sections {
             let Some(page_index) = position.first_page() else {
                 continue;
             };
@@ -1037,11 +1085,11 @@ impl Pipeline {
                     page = page_index + 1,
                     marker_index,
                     page_count,
-                    "PDF figure position is outside the document; keeping caption only"
+                    "PDF media position is outside the document; keeping caption only"
                 );
                 continue;
             }
-            valid.push((marker_index, position));
+            valid.push((kind, marker_index, position));
         }
         if valid.is_empty() {
             return content;
@@ -1056,7 +1104,7 @@ impl Pipeline {
         }
         let mut page_indices: Vec<usize> = valid
             .iter()
-            .filter_map(|(_, position)| position.first_page())
+            .filter_map(|(_, _, position)| position.first_page())
             .collect();
         page_indices.sort_unstable();
         page_indices.dedup();
@@ -1083,8 +1131,9 @@ impl Pipeline {
         let zoom = f64::from(crate::parser::pdf_render::CROP_RENDER_DPI)
             / crate::parser::pdf_render::POINTS_PER_INCH;
         let prompt = crate::parser::figure::figure_describe_prompt_for_language(&self.config.ocr_lang);
-        let mut descriptions = Vec::new();
-        for (marker_index, position) in valid {
+        let mut image_descriptions = Vec::new();
+        let mut table_descriptions = Vec::new();
+        for (kind, marker_index, position) in valid {
             let Some(page_index) = position.first_page() else {
                 continue;
             };
@@ -1119,26 +1168,38 @@ impl Pipeline {
             .await
             {
                 Ok(description) if !description.trim().is_empty() => {
-                    descriptions.push((marker_index, description.trim().to_string()));
+                    let description = description.trim().to_string();
+                    match kind {
+                        PdfMediaKind::Image => image_descriptions.push((marker_index, description)),
+                        PdfMediaKind::Table => table_descriptions.push((marker_index, description)),
+                    }
                 }
                 Ok(_) => tracing::warn!(
                     %name,
                     marker_index,
-                    "Vision model returned an empty description for the cropped PDF figure; keeping caption only"
+                    "Vision model returned an empty description for the cropped PDF media; keeping caption only"
                 ),
                 Err(error) => tracing::warn!(
                     %error,
                     %name,
                     marker_index,
-                    "Vision description failed for the cropped PDF figure; keeping caption only"
+                    "Vision description failed for the cropped PDF media; keeping caption only"
                 ),
             }
         }
-        if descriptions.is_empty() {
-            content
-        } else {
-            append_image_descriptions(&content, &descriptions)
+        let mut updated = content;
+        if !image_descriptions.is_empty() {
+            updated = append_image_descriptions(&updated, &image_descriptions);
         }
+        if !table_descriptions.is_empty() {
+            updated = append_section_descriptions(
+                &updated,
+                "<!--TABLE_START-->",
+                "<!--TABLE_END-->",
+                &table_descriptions,
+            );
+        }
+        updated
     }
 
     /// Scan chunks for content-type markers and add surrounding context.
@@ -1274,13 +1335,29 @@ fn mineru_image_mime(data: &[u8]) -> &'static str {
 /// Append VLM descriptions to the selected `<!--IMAGE_START-->` sections of a
 /// MinerU content string (descriptions are `(marker_index, text)` pairs).
 fn append_image_descriptions(content: &str, descriptions: &[(usize, String)]) -> String {
+    append_section_descriptions(
+        content,
+        "<!--IMAGE_START-->",
+        "<!--IMAGE_END-->",
+        descriptions,
+    )
+}
+
+/// Append text to the selected marked sections of `content` (descriptions are
+/// `(marker_index, text)` pairs keyed by the 0-based occurrence of `start_marker`).
+fn append_section_descriptions(
+    content: &str,
+    start_marker: &str,
+    end_marker: &str,
+    descriptions: &[(usize, String)],
+) -> String {
     let mut result = String::with_capacity(content.len());
     let mut rest = content;
     let mut marker_index = 0usize;
-    while let Some(start) = rest.find("<!--IMAGE_START-->") {
+    while let Some(start) = rest.find(start_marker) {
         let (before, after_start) = rest.split_at(start);
         result.push_str(before);
-        let Some(end_offset) = after_start.find("<!--IMAGE_END-->") else {
+        let Some(end_offset) = after_start.find(end_marker) else {
             result.push_str(after_start);
             return result;
         };
@@ -1296,12 +1373,70 @@ fn append_image_descriptions(content: &str, descriptions: &[(usize, String)]) ->
         } else {
             result.push_str(block);
         }
-        result.push_str("<!--IMAGE_END-->");
-        rest = &after_start[end_offset + "<!--IMAGE_END-->".len()..];
+        result.push_str(end_marker);
+        rest = &after_start[end_offset + end_marker.len()..];
         marker_index += 1;
     }
     result.push_str(rest);
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfMediaKind {
+    Image,
+    Table,
+}
+
+/// Split `content` into the blocks wrapped by `start_marker`/`end_marker`,
+/// returning `(marker_index, block, first_position_tag)` for every complete
+/// section (including sections without a position tag).
+fn tagged_section_entries<'a>(
+    content: &'a str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Vec<(usize, &'a str, Option<crate::parser::pdf_render::TagPosition>)> {
+    let mut entries = Vec::new();
+    let mut rest = content;
+    let mut marker_index = 0usize;
+    while let Some(start) = rest.find(start_marker) {
+        let after_start = &rest[start + start_marker.len()..];
+        let Some(end_offset) = after_start.find(end_marker) else {
+            break;
+        };
+        let block = &after_start[..end_offset];
+        let position = crate::parser::pdf_render::extract_positions(block)
+            .into_iter()
+            .next();
+        entries.push((marker_index, block, position));
+        marker_index += 1;
+        rest = &after_start[end_offset + end_marker.len()..];
+    }
+    entries
+}
+
+/// Remove `@@page\tx0\tx1\ttop\tbott##` position tags from a section body.
+fn strip_position_tags(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("@@") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("##") {
+            let inner = &after[..end];
+            if !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|character| character.is_ascii_digit() || matches!(character, '.' | '-' | '\t'))
+            {
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        output.push_str("@@");
+        rest = after;
+    }
+    output.push_str(rest);
+    output
 }
 
 /// Position tags attached to `<!--IMAGE_START-->...<!--IMAGE_END-->` sections,
@@ -1309,24 +1444,10 @@ fn append_image_descriptions(content: &str, descriptions: &[(usize, String)]) ->
 fn image_section_positions(
     content: &str,
 ) -> Vec<(usize, crate::parser::pdf_render::TagPosition)> {
-    let mut positions = Vec::new();
-    let mut rest = content;
-    let mut marker_index = 0usize;
-    while let Some(start) = rest.find("<!--IMAGE_START-->") {
-        let after_start = &rest[start + "<!--IMAGE_START-->".len()..];
-        let Some(end_offset) = after_start.find("<!--IMAGE_END-->") else {
-            break;
-        };
-        let block = &after_start[..end_offset];
-        if let Some(position) =
-            crate::parser::pdf_render::extract_positions(block).into_iter().next()
-        {
-            positions.push((marker_index, position));
-        }
-        marker_index += 1;
-        rest = &after_start[end_offset + "<!--IMAGE_END-->".len()..];
-    }
-    positions
+    tagged_section_entries(content, "<!--IMAGE_START-->", "<!--IMAGE_END-->")
+        .into_iter()
+        .filter_map(|(marker_index, _, position)| position.map(|position| (marker_index, position)))
+        .collect()
 }
 
 

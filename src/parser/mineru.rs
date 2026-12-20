@@ -7,6 +7,7 @@
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
+use crate::parser::pdf_render::{CROP_RENDER_DPI, POINTS_PER_INCH, PdfRenderer, TagPosition};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -463,13 +464,28 @@ impl MinerUClient {
 
         if content_type.starts_with("application/zip") {
             let page_sizes = super::pdf_text::pdf_page_sizes(data);
-            return output_from_zip(
+            let mut output = output_from_zip(
                 &body,
                 &upload_name,
                 options.table_enable,
                 &page_sizes,
                 options.page_from,
-            );
+            )?;
+            // Upstream `__images__` renders every page at 72 DPI so image
+            // blocks can be cropped even when the ZIP carries no readable
+            // `img_path` resource. Reuse the local renderer as a best-effort
+            // fallback; failures keep the caption/marker and let the existing
+            // vision step describe whatever resource is available.
+            let renderer = PdfRenderer::from_env();
+            let cropped = fill_missing_image_crops(data, &output.content, &mut output.images, &renderer);
+            if cropped > 0 {
+                tracing::info!(
+                    cropped,
+                    file = %file_name,
+                    "Rendered PDF pages locally to crop MinerU image blocks missing ZIP resources"
+                );
+            }
+            return Ok(output);
         }
 
         let payload: Value = serde_json::from_slice(&body)
@@ -699,6 +715,132 @@ fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUO
     convert_content_list_with_images(outputs, table_enable, &HashMap::new())
 }
 
+/// Position tags attached to `<!--IMAGE_START-->...<!--IMAGE_END-->` sections,
+/// keyed by the 0-based marker index aligned with [`MinerUImage::marker_index`].
+fn mineru_image_section_positions(content: &str) -> Vec<(usize, TagPosition)> {
+    let mut positions = Vec::new();
+    let mut rest = content;
+    let mut marker_index = 0usize;
+    while let Some(start) = rest.find("<!--IMAGE_START-->") {
+        let after_start = &rest[start + "<!--IMAGE_START-->".len()..];
+        let Some(end_offset) = after_start.find("<!--IMAGE_END-->") else {
+            break;
+        };
+        let block = &after_start[..end_offset];
+        if let Some(position) = crate::parser::pdf_render::extract_positions(block)
+            .into_iter()
+            .next()
+        {
+            positions.push((marker_index, position));
+        }
+        marker_index += 1;
+        rest = &after_start[end_offset + "<!--IMAGE_END-->".len()..];
+    }
+    positions
+}
+
+/// Crop image/chart blocks that have no readable ZIP resource from locally
+/// rendered PDF pages (upstream `MinerU.__images__` + `crop` at 72 DPI).
+/// Returns the number of cropped images appended to `images`.
+pub(crate) fn fill_missing_image_crops(
+    pdf: &[u8],
+    content: &str,
+    images: &mut Vec<MinerUImage>,
+    renderer: &PdfRenderer,
+) -> usize {
+    images.retain(|image| !image.bytes.is_empty());
+    let existing: std::collections::HashSet<usize> =
+        images.iter().map(|image| image.marker_index).collect();
+    let missing: Vec<(usize, TagPosition)> = mineru_image_section_positions(content)
+        .into_iter()
+        .filter(|(marker_index, position)| {
+            !existing.contains(marker_index)
+                && position.bbox.x1 > position.bbox.x0
+                && position.bbox.bottom > position.bbox.top
+        })
+        .collect();
+    if missing.is_empty() {
+        return 0;
+    }
+    if let Err(error) = renderer.check() {
+        tracing::warn!(
+            %error,
+            "MinerU image resources are missing and local PDF page rendering is unavailable; keeping captions/markers without crops. Install Ghostscript (`gs`) or set RAYRAG_GS_BIN, then reparse."
+        );
+        return 0;
+    }
+    let page_count = match crate::parser::pdf_render::page_count(pdf) {
+        Ok(page_count) => page_count,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Cannot read the PDF page count for MinerU image fallback; keeping captions/markers without crops"
+            );
+            return 0;
+        }
+    };
+    let mut valid = Vec::new();
+    for (marker_index, position) in missing {
+        let Some(page_index) = position.first_page() else {
+            continue;
+        };
+        if page_index >= page_count {
+            tracing::warn!(
+                page = page_index + 1,
+                marker_index,
+                page_count,
+                "MinerU image position is outside the PDF; keeping caption/marker without a crop"
+            );
+            continue;
+        }
+        valid.push((marker_index, page_index, position));
+    }
+    if valid.is_empty() {
+        return 0;
+    }
+    let mut page_indices: Vec<usize> = valid.iter().map(|(_, page, _)| *page).collect();
+    page_indices.sort_unstable();
+    page_indices.dedup();
+    let rendered = match renderer.render_pages(pdf, &page_indices, CROP_RENDER_DPI) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Rendering PDF pages for MinerU image fallback failed; keeping captions/markers without crops"
+            );
+            return 0;
+        }
+    };
+    let pages: HashMap<usize, crate::parser::pdf_render::RenderedPage> =
+        rendered.into_iter().map(|page| (page.page_index, page)).collect();
+    let zoom = f64::from(CROP_RENDER_DPI) / POINTS_PER_INCH;
+    let mut cropped = 0usize;
+    for (marker_index, page_index, position) in valid {
+        let Some(page) = pages.get(&page_index) else {
+            tracing::warn!(
+                page = page_index + 1,
+                marker_index,
+                "Rendered PDF page is missing for MinerU image fallback"
+            );
+            continue;
+        };
+        match page.crop(&position.bbox, zoom) {
+            Ok(bytes) => {
+                images.push(MinerUImage { marker_index, bytes });
+                cropped += 1;
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                page = page_index + 1,
+                marker_index,
+                "MinerU image crop failed; keeping caption/marker without a crop"
+            ),
+        }
+    }
+    images.sort_by_key(|image| image.marker_index);
+    cropped
+}
+
 fn convert_content_list_with_images(
     outputs: &[Value],
     table_enable: bool,
@@ -795,14 +937,26 @@ fn convert_content_list_with_images_sized(
             Some("image") => image_key.as_deref().and_then(|key| image_bytes.get(key)),
             _ => None,
         };
-        if section.is_empty() && existing_image.is_none() {
-            continue;
-        }
         // Upstream `_transfer_to_sections` appends `_line_tag(output)` to every
         // emitted section. MinerU content-list boxes are normalized to 0..1000,
         // rescaled into the 72-DPI PDF page box when the page was rendered (or
         // its PDF page box is known), and left raw otherwise.
         let tag = mineru_line_tag(output, page_sizes, page_from).unwrap_or_default();
+        // A captionless image whose ZIP resource is missing can still be
+        // recovered by cropping its position tag from a locally rendered page;
+        // keep the marker when the tag has a real box so the fallback and VLM
+        // enrichment can run.
+        let tag_has_area = crate::parser::pdf_render::extract_positions(&tag)
+            .iter()
+            .any(|position| {
+                position.bbox.x1 > position.bbox.x0 && position.bbox.bottom > position.bbox.top
+            });
+        if section.is_empty()
+            && existing_image.is_none()
+            && !(marker == Some("image") && tag_has_area)
+        {
+            continue;
+        }
         match marker {
             Some("table") => {
                 blocks.push(format!(

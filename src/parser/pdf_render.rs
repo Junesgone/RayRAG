@@ -37,6 +37,9 @@ pub const OCR_RENDER_DPI: u32 = 216;
 pub const CROP_RENDER_DPI: u32 = 72;
 /// Environment override for the Ghostscript executable (`gs` on PATH otherwise).
 pub const GS_BIN_ENV: &str = "RAYRAG_GS_BIN";
+/// Environment override for the directories searched for Adobe CMap files.
+/// Accepts one or more platform-joined paths (like `PATH`).
+pub const GS_CMAP_DIR_ENV: &str = "RAYRAG_GS_CMAP_DIR";
 /// Per-invocation rendering timeout.
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper DPI bound; higher values can allocate hundreds of megabytes per page.
@@ -146,6 +149,90 @@ pub fn extract_positions(text: &str) -> Vec<TagPosition> {
         }
     }
     positions
+}
+
+/// Directories searched for Ghostscript/Adobe predefined CMap resources.
+///
+/// `RAYRAG_GS_CMAP_DIR` wins when set to a non-empty path list; otherwise the
+/// standard Ghostscript resource locations are probed, including versioned
+/// `share/ghostscript/<version>/Resource/CMap` trees (newest version first).
+/// Only existing directories are returned. An empty list means callers keep
+/// their built-in CMap fallback and never require Ghostscript at runtime.
+pub(crate) fn ghostscript_cmap_dirs() -> Vec<PathBuf> {
+    if let Some(dirs) = cmap_dirs_from_env_value(std::env::var_os(GS_CMAP_DIR_ENV).as_deref()) {
+        return dirs;
+    }
+    default_cmap_dirs()
+}
+
+fn cmap_dirs_from_env_value(value: Option<&std::ffi::OsStr>) -> Option<Vec<PathBuf>> {
+    let value = value?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    (!dirs.is_empty()).then_some(dirs)
+}
+
+fn default_cmap_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |path: PathBuf| {
+        if path.is_dir() && !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    let mut roots: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/ghostscript"),
+        PathBuf::from("/usr/local/share/ghostscript"),
+        PathBuf::from("/opt/homebrew/share/ghostscript"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/share/ghostscript"),
+    ];
+    // `RAYRAG_GS_BIN=/opt/gs/bin/gs` implies `/opt/gs/share/ghostscript`.
+    if let Some(binary) = std::env::var_os(GS_BIN_ENV) {
+        if let Some(prefix) = PathBuf::from(binary).parent().and_then(Path::parent) {
+            let root = prefix.join("share").join("ghostscript");
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    for root in roots {
+        collect_versioned_cmap_dirs(&root, &mut push);
+        push(root.join("Resource").join("CMap"));
+        push(root.join("CMap"));
+    }
+    // Debian/Ubuntu stores the shared CMap tree directly under /var/lib.
+    push(PathBuf::from("/var/lib/ghostscript/CMap"));
+    dirs
+}
+
+fn collect_versioned_cmap_dirs<F: FnMut(PathBuf)>(root: &Path, push: &mut F) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut versions: Vec<(Vec<u64>, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let candidate = entry.path().join("Resource").join("CMap");
+            candidate.is_dir().then(|| {
+                (
+                    version_sort_key(&entry.file_name().to_string_lossy()),
+                    candidate,
+                )
+            })
+        })
+        .collect();
+    // Newest Ghostscript version first; non-numeric directory names sort last.
+    versions.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, path) in versions {
+        push(path);
+    }
+}
+
+fn version_sort_key(name: &str) -> Vec<u64> {
+    name.split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect()
 }
 
 /// Ghostscript-backed PDF page renderer.
@@ -509,4 +596,5 @@ fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
     let height = u32::from_be_bytes(png[20..24].try_into().expect("4-byte height"));
     Ok((width, height))
 }
+
 

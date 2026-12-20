@@ -25,6 +25,8 @@
 
 use lopdf::{Dictionary, Document, Object};
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
 
 /// One extracted text line with its page-local box in PDF points.
 #[derive(Debug, Clone, PartialEq)]
@@ -280,6 +282,14 @@ pub(crate) fn pdf_page_sizes(data: &[u8]) -> Vec<Option<(f64, f64)>> {
 
 /// Extract every text line, rejecting unreadable page streams before indexing.
 pub fn try_extract_positioned_lines(doc: &Document) -> crate::Result<Vec<PositionedLine>> {
+    let cmap_dirs = super::pdf_render::ghostscript_cmap_dirs();
+    try_extract_positioned_lines_with_cmap_dirs(doc, &cmap_dirs)
+}
+
+fn try_extract_positioned_lines_with_cmap_dirs(
+    doc: &Document,
+    cmap_dirs: &[PathBuf],
+) -> crate::Result<Vec<PositionedLine>> {
     let mut lines = Vec::new();
     let resource_limit = super::pdf_stream::stream_limit_bytes();
     let mut remaining_text_bytes = resource_limit;
@@ -341,6 +351,7 @@ pub fn try_extract_positioned_lines(doc: &Document) -> crate::Result<Vec<Positio
                 font_mapping_bytes: resource_limit,
                 run_bytes: resource_limit,
                 output_bytes: &mut remaining_text_bytes,
+                cmap_dirs,
             },
         };
         interpreter.walk(&content, resources, &mut state, &mut runs)
@@ -674,6 +685,9 @@ struct PdfTextBudget<'a> {
     font_mapping_bytes: u64,
     run_bytes: u64,
     output_bytes: &'a mut u64,
+    /// Ghostscript/Adobe CMap resource directories; empty keeps built-in
+    /// codespace fallbacks for predefined CMap names.
+    cmap_dirs: &'a [PathBuf],
 }
 
 struct ContentInterpreter<'a> {
@@ -1373,6 +1387,7 @@ fn font_metrics(
     font: &Dictionary,
     budget: &mut PdfTextBudget<'_>,
 ) -> crate::Result<FontMetrics> {
+    let cmap_dirs = budget.cmap_dirs;
     let subtype = font
         .get(b"Subtype")
         .and_then(Object::as_name)
@@ -1399,7 +1414,12 @@ fn font_metrics(
             let stream = object
                 .as_stream()
                 .map_err(|error| anyhow::anyhow!("PDF /ToUnicode CMap is not a stream: {error}"))?;
-            let mut loader = CMapLoader::new(doc, CMapKind::Unicode, budget.limit);
+            let mut loader = CMapLoader::new(
+                doc,
+                CMapKind::Unicode,
+                budget.limit,
+                cmap_dirs,
+            );
             let cmap = loader.parse_stream(
                 stream,
                 object_id,
@@ -1420,11 +1440,22 @@ fn font_metrics(
             match object {
                 Object::Null => {}
                 Object::Name(name) => {
-                    encoding_codespaces = predefined_cmap_codespaces(name, CMapKind::Encoding)
-                        .unwrap_or_default();
+                    let cmap = resolve_named_cmap(
+                        name,
+                        CMapKind::Encoding,
+                        cmap_dirs,
+                        &mut budget.font_mapping_bytes,
+                    );
+                    encoding_codespaces = cmap.codespaces;
+                    encoding_cids = cmap.cids;
                 }
                 Object::Stream(stream) => {
-                    let mut loader = CMapLoader::new(doc, CMapKind::Encoding, budget.limit);
+                    let mut loader = CMapLoader::new(
+                        doc,
+                        CMapKind::Encoding,
+                        budget.limit,
+                        cmap_dirs,
+                    );
                     let cmap = loader.parse_stream(
                         stream,
                         object_id,
@@ -2208,6 +2239,130 @@ fn named_cmap(name: &[u8], kind: CMapKind) -> ParsedCMap {
     }
 }
 
+/// Maximum size of one Ghostscript/Adobe CMap resource file.
+const CMAP_RESOURCE_MAX_BYTES: u64 = 8 << 20;
+/// Maximum length of a CMap resource name accepted from a PDF.
+const CMAP_RESOURCE_MAX_NAME_BYTES: usize = 128;
+
+/// Identity CMaps are simple code-to-CID passes and need no resource file;
+/// parsing the 65,536-entry Identity-H file would only waste the page budget.
+fn builtin_cmap_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Identity-H"
+            | b"Identity-V"
+            | b"Identity"
+            | b"Adobe-Identity-UCS"
+            | b"OneByteIdentityH"
+            | b"OneByteIdentityV"
+    )
+}
+
+/// Validate a PDF-supplied CMap name before using it as a file name inside the
+/// resource directory: plain Adobe names only, no separators, dots or `..`.
+fn cmap_resource_file_name(name: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(name).ok()?;
+    if name.is_empty()
+        || name.len() > CMAP_RESOURCE_MAX_NAME_BYTES
+        || name.starts_with('.')
+        || name.contains("..")
+    {
+        return None;
+    }
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        .then_some(name)
+}
+
+fn read_cmap_resource(dirs: &[PathBuf], file_name: &str) -> Option<Vec<u8>> {
+    for dir in dirs {
+        let path = dir.join(file_name);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > CMAP_RESOURCE_MAX_BYTES {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+        if file
+            .take(CMAP_RESOURCE_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > CMAP_RESOURCE_MAX_BYTES
+        {
+            continue;
+        }
+        return Some(bytes);
+    }
+    None
+}
+
+struct PredefinedCMapLoader<'a> {
+    dirs: &'a [PathBuf],
+    kind: CMapKind,
+    active: Vec<Vec<u8>>,
+}
+
+impl PredefinedCMapLoader<'_> {
+    /// Read one Adobe CMap file plus its `usecmap` chain. The budget is
+    /// transactional: a missing, malformed, cyclic or oversized resource leaves
+    /// `remaining` untouched so the caller can fall back cleanly.
+    fn load(&mut self, name: &[u8], remaining: &mut u64, depth: usize) -> Option<ParsedCMap> {
+        if depth >= CMAP_USE_DEPTH_LIMIT
+            || self.active.iter().any(|active| active.as_slice() == name)
+        {
+            return None;
+        }
+        let file_name = cmap_resource_file_name(name)?;
+        let bytes = read_cmap_resource(self.dirs, file_name)?;
+        let mut budget = *remaining;
+        let local = parse_cmap_program(&bytes, self.kind, "predefined CMap", &mut budget).ok()?;
+        self.active.push(name.to_vec());
+        let mut merged = ParsedCMap::default();
+        for base in &local.base_names {
+            if let Some(base_cmap) = self.load(base, &mut budget, depth + 1) {
+                merge_cmap(&mut merged, base_cmap);
+            } else {
+                merge_cmap(&mut merged, named_cmap(base, self.kind));
+            }
+        }
+        self.active.pop();
+        merge_cmap(&mut merged, local);
+        *remaining = budget;
+        Some(merged)
+    }
+}
+
+/// Resolve a CMap name from the Ghostscript/Adobe CMap resource directories,
+/// falling back to the hard-coded codespace shapes when no readable resource is
+/// available. Unknown external names stay tolerated like pdfminer.
+fn resolve_named_cmap(
+    name: &[u8],
+    kind: CMapKind,
+    dirs: &[PathBuf],
+    remaining: &mut u64,
+) -> ParsedCMap {
+    if !builtin_cmap_name(name) && !dirs.is_empty() {
+        let mut loader = PredefinedCMapLoader {
+            dirs,
+            kind,
+            active: Vec::new(),
+        };
+        let mut budget = *remaining;
+        if let Some(mut cmap) = loader.load(name, &mut budget, 0) {
+            if cmap.codespaces.is_empty() {
+                cmap.codespaces = predefined_cmap_codespaces(name, kind).unwrap_or_default();
+            }
+            *remaining = budget;
+            return cmap;
+        }
+    }
+    named_cmap(name, kind)
+}
+
 /// Resolves embedded `/UseCMap` streams and `usecmap` names while parsing a
 /// CMap. Unknown external names are tolerated like pdfminer's CMapNotFound
 /// suppression: local mappings still apply.
@@ -2215,16 +2370,18 @@ struct CMapLoader<'a> {
     doc: &'a Document,
     kind: CMapKind,
     limit: u64,
+    cmap_dirs: &'a [PathBuf],
     active: Vec<lopdf::ObjectId>,
     depth: usize,
 }
 
 impl<'a> CMapLoader<'a> {
-    fn new(doc: &'a Document, kind: CMapKind, limit: u64) -> Self {
+    fn new(doc: &'a Document, kind: CMapKind, limit: u64, cmap_dirs: &'a [PathBuf]) -> Self {
         Self {
             doc,
             kind,
             limit,
+            cmap_dirs,
             active: Vec::new(),
             depth: 0,
         }
@@ -2276,7 +2433,10 @@ impl<'a> CMapLoader<'a> {
             })?;
             if !matches!(base_object, Object::Null) {
                 match base_object {
-                    Object::Name(name) => merge_cmap(&mut merged, named_cmap(name, self.kind)),
+                    Object::Name(name) => merge_cmap(
+                        &mut merged,
+                        resolve_named_cmap(name, self.kind, self.cmap_dirs, remaining),
+                    ),
                     Object::Stream(base_stream) => {
                         let base = self.parse_stream(base_stream, base_id, what, remaining)?;
                         merge_cmap(&mut merged, base);
@@ -2286,7 +2446,10 @@ impl<'a> CMapLoader<'a> {
             }
         }
         for name in &local.base_names {
-            merge_cmap(&mut merged, named_cmap(name, self.kind));
+            merge_cmap(
+                &mut merged,
+                resolve_named_cmap(name, self.kind, self.cmap_dirs, remaining),
+            );
         }
         merge_cmap(&mut merged, local);
         Ok(merged)

@@ -3062,7 +3062,7 @@ pub async fn kb_detail_page(
     b.push_str(t("Testing", zh));
     b.push_str("</h2><p style='color:var(--tm);margin-bottom:16px'>");
     b.push_str(t("输入测试问题，验证本知识库的检索质量。", zh));
-    b.push_str("</p><div style='display:grid;grid-template-columns:1fr 1fr;gap:16px'><div><h3>");
+    b.push_str("</p><div class='ds-test-grid' style='display:grid;grid-template-columns:1fr 1fr;gap:16px'><div><h3>");
     b.push_str(t("Test Query", zh));
     b.push_str("</h3><label style='font-size:12px;display:block'>");
     b.push_str(t("Question", zh));
@@ -3780,7 +3780,7 @@ loadLogs();
     b.push_str(t("Retrieval testing", zh));
     b.push_str("</h2><p style='color:var(--tm);margin-bottom:16px'>");
     b.push_str(t("Conduct a retrieval test to check if RayRAG can recover the intended content for the LLM. If you have adjusted the default settings, such as keyword similarity weight or similarity threshold, to achieve the optimal results, be aware that these changes will not be automatically saved. You must apply them to your chat assistant settings or the Retrieval agent component settings.", zh));
-    b.push_str("</p><div style='display:grid;grid-template-columns:1fr 1fr;gap:16px'><div><h3>");
+    b.push_str("</p><div class='ds-test-grid' style='display:grid;grid-template-columns:1fr 1fr;gap:16px'><div><h3>");
     b.push_str(t("knowledgeDetails.testSetting", zh));
     b.push_str("</h3><label style='font-size:12px'>");
     b.push_str(t("Question", zh));
@@ -4574,7 +4574,7 @@ function toggleChunkOptions(){var m=document.getElementById('chunkMethod').value
 </header>
 <p style='color:var(--t2);font-size:13px;margin:6px 0'>@HINT@</p>
 <div id='dsSkillStatus' data-testid='dataset-skill-status' role='status' aria-live='polite' style='font-size:13px'></div>
-<div id='dsSkillTree' data-testid='dataset-skill-tree' style='margin-top:8px'></div>
+<div id='dsSkillTree' data-testid='dataset-skill-tree' style='margin-top:8px;min-width:0;max-width:100%'></div>
 </section>
 <script>
 (function(){
@@ -4583,9 +4583,9 @@ var base='/api/v1/datasets/'+encodeURIComponent(KB)+'/skills';
 function say(text,error){var node=document.getElementById('dsSkillStatus');node.textContent=text;node.style.color=error?'#c0392b':'var(--t2)';}
 function nodeRow(node,depth){
   var wrap=document.createElement('div');
-  wrap.style.marginLeft=(depth*16)+'px';
+  wrap.style.marginLeft=(depth*16)+'px';wrap.style.minWidth='0';wrap.style.maxWidth='100%';
   var head=document.createElement('div');
-  head.style.display='flex';head.style.alignItems='center';head.style.gap='8px';head.style.padding='4px 0';head.style.flexWrap='wrap';
+  head.style.display='flex';head.style.alignItems='center';head.style.gap='8px';head.style.padding='4px 0';head.style.flexWrap='wrap';head.style.minWidth='0';
   var toggle=document.createElement('button');
   toggle.setAttribute('data-testid','dataset-skill-toggle');
   var hasKids=!!(node.children_kwd&&node.children_kwd.length);
@@ -4599,7 +4599,7 @@ function nodeRow(node,depth){
   });
   var label=document.createElement('span');
   label.textContent=node.skill_kwd;
-  label.style.fontWeight='600';
+  label.style.fontWeight='600';label.style.minWidth='0';label.style.overflowWrap='anywhere';label.style.wordBreak='break-word';
   var size=document.createElement('span');
   size.textContent=(node.md_with_weight||'').length+' @CHARS@';
   size.style.color='var(--t2)';size.style.fontSize='12px';
@@ -4843,12 +4843,22 @@ pub async fn chat_page(
             .unwrap_or('C')
             .to_uppercase()
             .collect::<String>();
-        let _preview = c
+        let preview = c
             .messages
             .last()
             .map(|m| m.content.chars().take(80).collect::<String>())
             .unwrap_or_else(|| "No messages".into());
-        cards.push_str(&format!("<div class='chat-card' onclick=\"location.href='/chat/{0}'\"><div style='display:flex;align-items:center;gap:12px'><div class='av' style='width:40px;height:40px;font-size:16px'>{1}</div><div><h3 style='font-size:15px'>{2}</h3><p style='font-size:12px;color:var(--tm)'>{3} msgs</p></div></div><p style='font-size:13px;color:var(--t2);margin-top:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>{4}</p><button class='btn btn-d btn-sm' style='margin-top:8px' onclick=\"event.stopPropagation();delConv('{5}')\">Del</button><button class='btn btn-o btn-sm' style='margin-top:8px' onclick=\"event.stopPropagation();renConv('{6}',this.closest('.chat-card').querySelector('h3').textContent)\"><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 20h9'/><path d='M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'/></svg></button><button class='btn btn-o btn-sm' style='margin-top:8px' onclick=\"event.stopPropagation();shareConv('{7}')\">Share</button></div>", c.id, c.id, initial, c.name.chars().take(30).collect::<String>(), c.messages.len(), c.id, c.id, c.id));
+        let rename_label = t("Rename", zh);
+        cards.push_str(&format!(
+            "<div class='chat-card' data-name='{name_attr}' onclick=\"location.href='/chat/{id}'\"><div style='display:flex;align-items:center;gap:12px'><div class='av' style='width:40px;height:40px;font-size:16px'>{initial}</div><div style='min-width:0'><h3 style='font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>{name}</h3><p style='font-size:12px;color:var(--tm)'>{msgs} msgs</p></div></div><p style='font-size:13px;color:var(--t2);margin-top:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>{preview}</p><button type='button' class='btn btn-d btn-sm' style='margin-top:8px' onclick=\"event.stopPropagation();delConv('{id}',this.closest('.chat-card').dataset.name)\">Del</button><button type='button' class='btn btn-o btn-sm' style='margin-top:8px' aria-label='{rename_label}' title='{rename_label}' onclick=\"event.stopPropagation();renConv('{id}',this.closest('.chat-card').dataset.name)\"><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 20h9'/><path d='M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'/></svg></button><button type='button' class='btn btn-o btn-sm' style='margin-top:8px' onclick=\"event.stopPropagation();shareConv('{id}')\">Share</button></div>",
+            id = c.id,
+            name_attr = html_escape(&c.name),
+            initial = html_esc(&initial, 8),
+            name = html_esc(&c.name, 30),
+            msgs = c.messages.len(),
+            preview = html_esc(&preview, 80),
+            rename_label = rename_label,
+        ));
     }
     if convs.is_empty() {
         cards="<p style='color:var(--tm);text-align:center;padding:40px;grid-column:1/-1'>No conversations yet.</p>".into();
@@ -12829,7 +12839,7 @@ pub async fn status_page(req: axum::http::Request<axum::body::Body>) -> impl Int
     b.push_str(&passed.to_string());
     b.push_str("</span></div><div class='sc'><span class='lbl'>Rate</span><span class='val'>");
     b.push_str(&pct.to_string());
-    b.push_str("%</span></div></div><div class='card'><table><thead><tr><th>Module</th><th>Status</th></tr></thead><tbody>");
+    b.push_str("%</span></div></div><div class='card'><table class='status-table'><thead><tr><th>Module</th><th>Status</th></tr></thead><tbody>");
     b.push_str(&rows);
     b.push_str("</tbody></table></div><div style='display:flex;gap:8px;margin-top:16px'><button class='btn btn-p' onclick='location.reload()'>↻ ");
     b.push_str(t("Refresh", zh));

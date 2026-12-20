@@ -10,6 +10,7 @@ use crate::{Document, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const DEFAULT_DOCLING_TIMEOUT_SECONDS: u64 = 600;
@@ -542,7 +543,15 @@ fn convert_embedded_with_options(
             "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the optional docling-ml build with OCR models."
         )
     })?;
-    let content = render_typed_markdown(&result.document);
+    // PDF pages carry page boxes and element provenance; pass the PDF page
+    // sizes so position tags can be emitted even when a document walks items
+    // before its `PageInfo` marker. Other formats declare no geometry.
+    let page_sizes = if source_format(name) == Some("pdf") {
+        crate::parser::pdf_text::pdf_page_sizes(data)
+    } else {
+        Vec::new()
+    };
+    let content = render_typed_markdown_with_page_sizes(&result.document, &page_sizes);
     if content.trim().is_empty() {
         anyhow::bail!(
             "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF; build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX."
@@ -592,29 +601,174 @@ fn node_markdown(node: &::docling::Node, template: &::docling::DoclingDocument) 
 /// HTML/markdown table sections, pictures as their caption or image label).
 /// Pure-text documents keep Docling's Markdown export unchanged.
 fn render_typed_markdown(document: &::docling::DoclingDocument) -> String {
-    if !document.nodes.iter().any(node_has_typed_markup) {
+    render_typed_markdown_with_page_sizes(document, &[])
+}
+
+/// Docling's layout provenance uses a 0–511 grid relative to the current
+/// page (upstream docling-core's `MarkdownParams.location_resolution`).
+const DOCLING_LOCATION_GRID: f64 = 512.0;
+
+/// Page geometry collected while walking a Docling document, used to project
+/// Docling provenance into RayRAG's top-left PDF-point position tags.
+#[derive(Default)]
+struct DoclingLayout {
+    page_sizes: HashMap<usize, (f64, f64)>,
+    current_page: usize,
+    next_page: usize,
+}
+
+impl DoclingLayout {
+    fn with_page_sizes(page_sizes: &[Option<(f64, f64)>]) -> Self {
+        let mut layout = Self::default();
+        for (index, size) in page_sizes.iter().enumerate() {
+            if let Some((width, height)) = size
+                && *width > 0.0
+                && *height > 0.0
+            {
+                layout.page_sizes.insert(index + 1, (*width, *height));
+            }
+        }
+        layout
+    }
+
+    fn observe_page_info(&mut self, page_no: usize, width: f32, height: f32) {
+        let page = if page_no > 0 {
+            page_no
+        } else {
+            self.next_page.max(1)
+        };
+        self.current_page = page;
+        self.next_page = page + 1;
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.page_sizes
+                .insert(page, (f64::from(width), f64::from(height)));
+        }
+    }
+
+    fn format_tag(&self, page_no: usize, bbox: [f64; 4]) -> Option<String> {
+        if page_no == 0 || !bbox.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let (x0, x1) = if bbox[0] <= bbox[2] {
+            (bbox[0], bbox[2])
+        } else {
+            (bbox[2], bbox[0])
+        };
+        let (top, bottom) = if bbox[1] <= bbox[3] {
+            (bbox[1], bbox[3])
+        } else {
+            (bbox[3], bbox[1])
+        };
+        if x1 <= x0 || bottom <= top {
+            return None;
+        }
+        Some(format!(
+            "@@{page_no}\t{x0:.1}\t{x1:.1}\t{top:.1}\t{bottom:.1}##"
+        ))
+    }
+
+    /// Project a `Node::Located` 0–511 grid box on the current page into PDF
+    /// points (top-left origin), matching upstream `_make_line_tag` flipping
+    /// the page-height grid back to top-down coordinates.
+    fn located_tag(&self, location: [u16; 4]) -> Option<String> {
+        if location == [0, 0, 0, 0] || self.current_page == 0 {
+            return None;
+        }
+        let (width, height) = *self.page_sizes.get(&self.current_page)?;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let [x0, y0, x1, y1] = location.map(f64::from);
+        let bbox = [
+            x0 * width / DOCLING_LOCATION_GRID,
+            y0 * height / DOCLING_LOCATION_GRID,
+            x1 * width / DOCLING_LOCATION_GRID,
+            y1 * height / DOCLING_LOCATION_GRID,
+        ];
+        self.format_tag(self.current_page, bbox)
+    }
+
+    /// Project exact `Node::Prov` geometry. Docling JSON PDF provenance is
+    /// bottom-left (`bottom_left=true`) and needs the page height to become
+    /// top-down; XLSX/PPTX boxes are already top-left.
+    fn prov_tag(&self, page_no: usize, bbox: [f32; 4], bottom_left: bool) -> Option<String> {
+        if page_no == 0 {
+            return None;
+        }
+        let [left, top, right, bottom] = bbox.map(f64::from);
+        let (top, bottom) = if bottom_left {
+            let (_, height) = *self.page_sizes.get(&page_no)?;
+            (height - top, height - bottom)
+        } else {
+            (top, bottom)
+        };
+        self.format_tag(page_no, [left, top, right, bottom])
+    }
+}
+
+/// Whether a node (or a rendered child) carries Docling layout provenance.
+fn node_has_layout_provenance(node: &::docling::Node) -> bool {
+    use ::docling::Node;
+    match node {
+        Node::PageInfo { .. } | Node::Located { .. } | Node::Prov { .. } => true,
+        Node::Group { children, .. }
+        | Node::TrackItem { children, .. }
+        | Node::PictureChildren(children) => children.iter().any(node_has_layout_provenance),
+        Node::ScriptText { inner, .. }
+        | Node::Commented { inner, .. }
+        | Node::Track { inner, .. } => node_has_layout_provenance(inner),
+        _ => false,
+    }
+}
+
+fn render_typed_markdown_with_page_sizes(
+    document: &::docling::DoclingDocument,
+    page_sizes: &[Option<(f64, f64)>],
+) -> String {
+    let typed = document.nodes.iter().any(node_has_typed_markup);
+    let located = document.nodes.iter().any(node_has_layout_provenance);
+    if !typed && !located {
         return document.export_to_markdown();
     }
+    let mut layout = DoclingLayout::with_page_sizes(page_sizes);
     let mut blocks = Vec::new();
-    collect_markdown_blocks(&document.nodes, document, &mut blocks);
-    blocks.join("\n\n")
+    collect_markdown_blocks(&document.nodes, document, &mut layout, None, &mut blocks);
+    if blocks.is_empty() {
+        document.export_to_markdown()
+    } else {
+        blocks.join("\n\n")
+    }
 }
 
 fn collect_markdown_blocks(
     nodes: &[::docling::Node],
     document: &::docling::DoclingDocument,
+    layout: &mut DoclingLayout,
+    inherited_tag: Option<&str>,
     blocks: &mut Vec<String>,
 ) {
     use ::docling::Node;
     let mut index = 0;
     while index < nodes.len() {
         match &nodes[index] {
+            Node::PageInfo {
+                page_no,
+                width,
+                height,
+            } => {
+                layout.observe_page_info(*page_no, *width, *height);
+                index += 1;
+            }
             Node::Table(table) => {
                 let markdown = node_markdown(&Node::Table(table.clone()), document);
                 let markdown = markdown.trim();
                 if !markdown.is_empty() {
+                    let tag = inherited_tag
+                        .map(str::to_owned)
+                        .or_else(|| table.location.and_then(|location| layout.located_tag(location)))
+                        .unwrap_or_default();
                     blocks.push(format!(
-                        "<!--TABLE_START-->\n{markdown}\n<!--TABLE_END-->"
+                        "<!--TABLE_START-->\n{markdown}{tag}\n<!--TABLE_END-->"
                     ));
                 }
                 index += 1;
@@ -636,21 +790,31 @@ fn collect_markdown_blocks(
                             .filter(|text| !text.is_empty())
                     })
                     .unwrap_or_else(|| "[Image]".to_owned());
-                blocks.push(format!("<!--IMAGE_START-->\n{label}\n<!--IMAGE_END-->"));
+                let tag = inherited_tag.unwrap_or_default();
+                blocks.push(format!("<!--IMAGE_START-->\n{label}{tag}\n<!--IMAGE_END-->"));
                 index += 1;
             }
-            Node::Chart { kind, caption, .. } => {
+            Node::Chart {
+                kind,
+                caption,
+                location,
+                ..
+            } => {
                 let label = caption
                     .as_deref()
                     .map(str::trim)
                     .filter(|caption| !caption.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("[Chart: {kind}]"));
-                blocks.push(format!("<!--IMAGE_START-->\n{label}\n<!--IMAGE_END-->"));
+                let tag = inherited_tag
+                    .map(str::to_owned)
+                    .or_else(|| location.and_then(|location| layout.located_tag(location)))
+                    .unwrap_or_default();
+                blocks.push(format!("<!--IMAGE_START-->\n{label}{tag}\n<!--IMAGE_END-->"));
                 index += 1;
             }
             Node::Group { children, .. } => {
-                collect_markdown_blocks(children, document, blocks);
+                collect_markdown_blocks(children, document, layout, inherited_tag, blocks);
                 index += 1;
             }
             Node::TrackItem {
@@ -663,15 +827,51 @@ fn collect_markdown_blocks(
                 {
                     blocks.push(caption.to_owned());
                 }
-                collect_markdown_blocks(children, document, blocks);
+                collect_markdown_blocks(children, document, layout, inherited_tag, blocks);
+                index += 1;
+            }
+            Node::Located { location, inner } => {
+                let tag = inherited_tag
+                    .map(str::to_owned)
+                    .or_else(|| layout.located_tag(*location));
+                collect_markdown_blocks(
+                    std::slice::from_ref(inner),
+                    document,
+                    layout,
+                    tag.as_deref(),
+                    blocks,
+                );
+                index += 1;
+            }
+            Node::Prov {
+                page_no,
+                bbox,
+                bottom_left,
+                inner,
+                ..
+            } => {
+                let tag = layout
+                    .prov_tag(*page_no, *bbox, *bottom_left)
+                    .or_else(|| inherited_tag.map(str::to_owned));
+                collect_markdown_blocks(
+                    std::slice::from_ref(inner),
+                    document,
+                    layout,
+                    tag.as_deref(),
+                    blocks,
+                );
                 index += 1;
             }
             Node::Commented { inner, .. }
-            | Node::Located { inner, .. }
-            | Node::Prov { inner, .. }
             | Node::Track { inner, .. }
             | Node::ScriptText { inner, .. } => {
-                collect_markdown_blocks(std::slice::from_ref(inner), document, blocks);
+                collect_markdown_blocks(
+                    std::slice::from_ref(inner),
+                    document,
+                    layout,
+                    inherited_tag,
+                    blocks,
+                );
                 index += 1;
             }
             Node::ListItem { .. } => {
@@ -688,7 +888,19 @@ fn collect_markdown_blocks(
                 }
                 let markdown = list_document.export_to_markdown();
                 if !markdown.trim().is_empty() {
-                    blocks.push(markdown.trim().to_owned());
+                    let mut tag = inherited_tag.unwrap_or_default().to_owned();
+                    for node in &nodes[start..index] {
+                        if let Node::ListItem {
+                            location: Some(location),
+                            ..
+                        } = node
+                            && let Some(item_tag) = layout.located_tag(*location)
+                            && !tag.contains(&item_tag)
+                        {
+                            tag.push_str(&item_tag);
+                        }
+                    }
+                    blocks.push(format!("{}{tag}", markdown.trim()));
                 }
             }
             // Matches Docling's default Markdown export: furniture, notes,
@@ -699,7 +911,6 @@ fn collect_markdown_blocks(
             | Node::DoclangOnly(_)
             | Node::PictureChildren(_)
             | Node::PageBreak
-            | Node::PageInfo { .. }
             | Node::Anchor { .. }
             | Node::ProvContinuation { .. } => {
                 index += 1;
@@ -707,7 +918,16 @@ fn collect_markdown_blocks(
             node => {
                 let markdown = node_markdown(node, document);
                 if !markdown.trim().is_empty() {
-                    blocks.push(markdown.trim().to_owned());
+                    let tag = inherited_tag
+                        .map(str::to_owned)
+                        .or_else(|| match node {
+                            Node::Formula { location, .. } => {
+                                location.and_then(|location| layout.located_tag(location))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    blocks.push(format!("{}{tag}", markdown.trim()));
                 }
                 index += 1;
             }
@@ -732,6 +952,20 @@ pub fn attach_pdf_outline(document: &mut Document, name: &str, data: &[u8]) {
     }
 }
 
+/// Mark layout-parsed content so the chunker projects Docling position tags
+/// into `position_int`/`page_num_int`/`top_int` metadata. Returns whether any
+/// position tag was found.
+pub(crate) fn mark_position_tags(document: &mut Document) -> bool {
+    if crate::parser::pdf_render::extract_positions(&document.content).is_empty() {
+        return false;
+    }
+    document.metadata.insert(
+        crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+        "true".to_string(),
+    );
+    true
+}
+
 /// Embedded Docling converter used when no remote `docling-serve` is configured.
 #[derive(Default)]
 pub struct DoclingParser;
@@ -747,6 +981,7 @@ impl Parse for DoclingParser {
         let mime = super::mime_from_extension(name).unwrap_or("application/octet-stream");
         let output = convert_embedded(name, data, Some(mime))?;
         let mut document = new_document(name, output.content, mime, data.len());
+        mark_position_tags(&mut document);
         attach_pdf_outline(&mut document, name, data);
         Ok(document)
     }
