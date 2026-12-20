@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.126] - 2026-12-20
+
+OpenAI-compatible non-streaming truncation includes the RAGFlow notice.
+
+### OpenAI non-stream truncation
+
+- **finish_reason=length**: non-streaming OpenAI-compatible chat and non-tool
+  tool responses now append the Chinese/English RAGFlow truncation notice
+  (`LENGTH_NOTIFICATION_CN/EN`) based on the answer language, matching
+  upstream `Base._length_stop`.
+- **Tests**: added English and Chinese non-stream parser cases; full library
+  suite 2,802 passed.
+
 ## [0.130.125] - 2026-12-20
 
 Anthropic max_tokens responses include RAGFlow's truncation notice.

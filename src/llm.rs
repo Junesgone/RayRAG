@@ -3675,6 +3675,22 @@ fn message_refusal(json: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn append_length_notice_if_needed(content: &mut String, json: &serde_json::Value) {
+    if json
+        .pointer("/choices/0/finish_reason")
+        .and_then(serde_json::Value::as_str)
+        == Some("length")
+        && !content.is_empty()
+        && content != "(empty response)"
+    {
+        content.push_str(if is_chinese_ratio(content) {
+            LENGTH_NOTIFICATION_CN
+        } else {
+            LENGTH_NOTIFICATION_EN
+        });
+    }
+}
+
 fn parse_openai_chat_completion(json: &serde_json::Value) -> Result<ChatCompletion> {
     let mut content = json["choices"][0]["message"]["content"]
         .as_str()
@@ -3698,6 +3714,7 @@ fn parse_openai_chat_completion(json: &serde_json::Value) -> Result<ChatCompleti
     {
         content = format!("<think>{reasoning}</think>") + &content;
     }
+    append_length_notice_if_needed(&mut content, json);
     let usage = parse_token_usage(json);
     Ok(ChatCompletion { content, usage })
 }
@@ -3736,6 +3753,9 @@ fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
             .filter(|value| !value.is_empty())
     {
         content = format!("<think>{reasoning}</think>") + &content;
+    }
+    if !has_tool_calls {
+        append_length_notice_if_needed(&mut content, json);
     }
     let tool_calls = message
         .get("tool_calls")
