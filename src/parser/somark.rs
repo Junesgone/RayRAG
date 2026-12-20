@@ -4,6 +4,7 @@
 //! normalizes SoMark JSON blocks for RayRAG's marker-aware chunk pipeline.
 
 use crate::Result;
+use crate::common::constants::ParseMethod;
 use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -545,6 +546,20 @@ impl SoMarkClient {
         data: &[u8],
         options: Option<&SoMarkRequestOptions>,
     ) -> Result<SoMarkOutput> {
+        self.parse_pdf_with_method(file_name, data, options, ParseMethod::Raw)
+            .await
+    }
+
+    /// `parse_method` selects upstream's section tuple shape: `manual` and
+    /// `pipeline` receive typed 3-tuples `(text, layout_type, line_tag)`, even
+    /// though SoMark only returns 2-tuples for every other caller.
+    pub async fn parse_pdf_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        options: Option<&SoMarkRequestOptions>,
+        parse_method: ParseMethod,
+    ) -> Result<SoMarkOutput> {
         if data.is_empty() {
             anyhow::bail!("SoMark PDF content is empty");
         }
@@ -561,7 +576,12 @@ impl SoMarkClient {
             .copied()
             .unwrap_or(false);
         let page_sizes = crate::parser::pdf_text::pdf_page_sizes(data);
-        convert_somark_pages_with_sizes(pages, keep_header_footer, &page_sizes)
+        convert_somark_pages_with_sizes_and_method(
+            pages,
+            keep_header_footer,
+            &page_sizes,
+            parse_method,
+        )
     }
 
     fn effective_options(&self, options: Option<&SoMarkRequestOptions>) -> EffectiveOptions {
@@ -759,7 +779,7 @@ fn somark_upload_name(file_name: &str) -> String {
 }
 
 fn convert_somark_pages(pages: &[Value], keep_header_footer: bool) -> Result<SoMarkOutput> {
-    convert_somark_pages_with_sizes(pages, keep_header_footer, &[])
+    convert_somark_pages_with_sizes_and_method(pages, keep_header_footer, &[], ParseMethod::Raw)
 }
 
 fn convert_somark_pages_with_sizes(
@@ -767,8 +787,20 @@ fn convert_somark_pages_with_sizes(
     keep_header_footer: bool,
     page_sizes: &[Option<(f64, f64)>],
 ) -> Result<SoMarkOutput> {
+    convert_somark_pages_with_sizes_and_method(pages, keep_header_footer, page_sizes, ParseMethod::Raw)
+}
+
+fn convert_somark_pages_with_sizes_and_method(
+    pages: &[Value],
+    keep_header_footer: bool,
+    page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
+) -> Result<SoMarkOutput> {
     let mut sections = Vec::new();
     let mut image_sequence = 0_usize;
+    // MinerU contract: manual/pipeline callers (rag/flow DAG) want typed
+    // 3-tuples; naive/paper/raw callers want 2-tuples.
+    let typed = parse_method.is_typed();
     for page in pages {
         let page_index = match page.get("page_num") {
             None | Some(Value::Null) => 0,
@@ -816,9 +848,12 @@ fn convert_somark_pages_with_sizes(
                 } else {
                     caption.to_owned()
                 };
-                sections.push(format!(
-                    "<!--IMAGE_START-->\n{label}{line_tag}\n<!--IMAGE_END-->"
-                ));
+                let body = if typed {
+                    format!("[image] {label}{line_tag}")
+                } else {
+                    format!("{label}{line_tag}")
+                };
+                sections.push(format!("<!--IMAGE_START-->\n{body}\n<!--IMAGE_END-->"));
                 continue;
             }
 
@@ -839,7 +874,11 @@ fn convert_somark_pages_with_sizes(
             }
             let line_tag =
                 somark_line_tag(page_index, block.get("bbox"), page_size, target_size)?;
-            sections.push(if internal_type == "table" {
+            sections.push(if typed && internal_type == "table" {
+                format!("<!--TABLE_START-->\n[table] {content}{line_tag}\n<!--TABLE_END-->")
+            } else if typed {
+                format!("[{internal_type}] {content}{line_tag}")
+            } else if internal_type == "table" {
                 format!("<!--TABLE_START-->\n{content}{line_tag}\n<!--TABLE_END-->")
             } else {
                 format!("{content}{line_tag}")

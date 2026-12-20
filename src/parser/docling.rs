@@ -7,6 +7,7 @@
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
+use crate::common::constants::ParseMethod;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -274,6 +275,18 @@ impl DoclingClient {
     /// Convert one supported document through the stable `v1` API, with a
     /// `v1alpha` fallback for older docling-serve deployments.
     pub async fn parse_file(&self, file_name: &str, data: &[u8]) -> Result<DoclingOutput> {
+        self.parse_file_with_method(file_name, data, ParseMethod::Raw)
+            .await
+    }
+
+    /// Remote conversion honoring RAGFlow's `parse_method` section shape
+    /// (`docling_parser.py::_parse_pdf_remote` -> `_sections_from_remote_text`).
+    pub async fn parse_file_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        parse_method: ParseMethod,
+    ) -> Result<DoclingOutput> {
         if data.is_empty() {
             anyhow::bail!("[Docling] file content is empty");
         }
@@ -312,13 +325,15 @@ impl DoclingClient {
                 let endpoint_payload = payload_for_endpoint(payload, endpoint);
                 match self.post_convert(endpoint, &endpoint_payload).await {
                     Ok(body) => {
-                        if let Some(chunks) = chunks_from_response(&body) {
-                            return Ok(DoclingOutput { content: chunks });
+                        if let Some(chunks) = chunk_texts_from_response(&body) {
+                            return Ok(DoclingOutput {
+                                content: render_remote_sections(&chunks, parse_method),
+                            });
                         }
                         // Server ignored the chunking request (or returned no
                         // usable chunks): parse the same body as a standard
                         // conversion before falling back to a full retry.
-                        match output_from_response(&body) {
+                        match output_from_response_with_method(&body, parse_method) {
                             Ok(output) => return Ok(output),
                             Err(error) => {
                                 chunk_errors.push(format!("{endpoint}: {error}"));
@@ -336,7 +351,7 @@ impl DoclingClient {
         for endpoint in ["/v1/convert/source", "/v1alpha/convert/source"] {
             let endpoint_payload = payload_for_endpoint(&standard_payload, endpoint);
             match self.post_convert(endpoint, &endpoint_payload).await {
-                Ok(body) => match output_from_response(&body) {
+                Ok(body) => match output_from_response_with_method(&body, parse_method) {
                     Ok(output) => return Ok(output),
                     Err(error) => last_error = Some(error.to_string()),
                 },
@@ -356,6 +371,17 @@ impl DoclingClient {
     /// Backwards-compatible PDF entry point used by the CLI and tests.
     pub async fn parse_pdf(&self, file_name: &str, data: &[u8]) -> Result<DoclingOutput> {
         self.parse_file(file_name, data).await
+    }
+
+    /// PDF entry point carrying the RAGFlow `parse_method` section shape.
+    pub async fn parse_pdf_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        parse_method: ParseMethod,
+    ) -> Result<DoclingOutput> {
+        self.parse_file_with_method(file_name, data, parse_method)
+            .await
     }
 
     async fn post_convert(&self, endpoint: &str, payload: &Value) -> Result<String> {
@@ -384,7 +410,7 @@ impl DoclingClient {
 
 /// Extract native Docling chunk text: a top-level array, `results[].text`, or
 /// `results[].chunk.text` / `chunks[].text` (upstream `_parse_pdf_remote`).
-fn chunks_from_response(body: &str) -> Option<String> {
+fn chunk_texts_from_response(body: &str) -> Option<Vec<String>> {
     let payload: Value = serde_json::from_str(body).ok()?;
     let items: Vec<&Value> = if let Some(array) = payload.as_array() {
         array.iter().collect()
@@ -414,13 +440,47 @@ fn chunks_from_response(body: &str) -> Option<String> {
             texts.push(text.to_string());
         }
     }
-    (!texts.is_empty()).then(|| texts.join("\n\n"))
+    (!texts.is_empty()).then_some(texts)
+}
+
+fn chunks_from_response(body: &str) -> Option<String> {
+    chunk_texts_from_response(body).map(|texts| texts.join("\n\n"))
+}
+
+/// Serialize one remote Docling text entry as a section for `parse_method`,
+/// mirroring `_sections_from_remote_text`: `manual`/`pipeline` produce
+/// `(text, "text", "")`, `paper` produces `(text, "text")`, and every other
+/// caller keeps the plain `(text, "")` 2-tuple. RayRAG encodes the section
+/// layout type as a `[type] ` prefix, like its other typed-section adapters.
+fn render_remote_section(text: &str, parse_method: ParseMethod) -> String {
+    let text = text.trim();
+    match parse_method {
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper => {
+            format!("[text] {text}")
+        }
+        _ => text.to_owned(),
+    }
+}
+
+fn render_remote_sections(parts: &[String], parse_method: ParseMethod) -> String {
+    parts
+        .iter()
+        .map(|part| render_remote_section(part, parse_method))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn output_from_response(body: &str) -> Result<DoclingOutput> {
+    output_from_response_with_method(body, ParseMethod::Raw)
+}
+
+fn output_from_response_with_method(
+    body: &str,
+    parse_method: ParseMethod,
+) -> Result<DoclingOutput> {
     let payload = serde_json::from_str::<DoclingResponse>(body)
         .map_err(|error| anyhow::anyhow!("Docling response decode: {error}"))?;
-    let content = payload.content();
+    let content = payload.content_with_method(parse_method);
     if content.trim().is_empty() {
         anyhow::bail!("Docling returned no usable document content");
     }
@@ -438,7 +498,7 @@ struct DoclingResponse {
 }
 
 impl DoclingResponse {
-    fn content(&self) -> String {
+    fn content_with_method(&self, parse_method: ParseMethod) -> String {
         let mut docs = Vec::new();
         if let Some(document) = &self.document {
             docs.push(document.clone());
@@ -483,7 +543,7 @@ impl DoclingResponse {
                 }
             }
         }
-        parts.join("\n\n")
+        render_remote_sections(&parts, parse_method)
     }
 }
 
@@ -511,6 +571,26 @@ fn convert_embedded_with_options(
     data: &[u8],
     media_type: Option<&str>,
     formula_enrichment: bool,
+) -> Result<DoclingOutput> {
+    convert_embedded_with_method(
+        name,
+        data,
+        media_type,
+        formula_enrichment,
+        ParseMethod::Raw,
+    )
+}
+
+/// Embedded conversion with RAGFlow's `parse_method` section shape. Typed
+/// callers (`manual`/`pipeline`/`paper`) get each text/equation block prefixed
+/// with its layout type (`[text] ` / `[equation] `); tables and pictures stay
+/// typed marker sections, matching upstream `_transfer_to_tables`.
+pub fn convert_embedded_with_method(
+    name: &str,
+    data: &[u8],
+    media_type: Option<&str>,
+    formula_enrichment: bool,
+    parse_method: ParseMethod,
 ) -> Result<DoclingOutput> {
     let source = ::docling::SourceDocument::from_named_bytes(name, data.to_vec(), media_type)
         .map_err(|error| {
@@ -551,7 +631,8 @@ fn convert_embedded_with_options(
     } else {
         Vec::new()
     };
-    let content = render_typed_markdown_with_page_sizes(&result.document, &page_sizes);
+    let content =
+        render_typed_markdown_with_method(&result.document, &page_sizes, parse_method);
     if content.trim().is_empty() {
         anyhow::bail!(
             "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF; build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX."
@@ -601,7 +682,7 @@ fn node_markdown(node: &::docling::Node, template: &::docling::DoclingDocument) 
 /// HTML/markdown table sections, pictures as their caption or image label).
 /// Pure-text documents keep Docling's Markdown export unchanged.
 fn render_typed_markdown(document: &::docling::DoclingDocument) -> String {
-    render_typed_markdown_with_page_sizes(document, &[])
+    render_typed_markdown_with_method(document, &[], ParseMethod::Raw)
 }
 
 /// Docling's layout provenance uses a 0–511 grid relative to the current
@@ -725,14 +806,46 @@ fn render_typed_markdown_with_page_sizes(
     document: &::docling::DoclingDocument,
     page_sizes: &[Option<(f64, f64)>],
 ) -> String {
+    render_typed_markdown_with_method(document, page_sizes, ParseMethod::Raw)
+}
+
+/// Serialize a text/equation block with the upstream layout type when the
+/// caller expects typed sections. Docling's `_iter_doc_items` labels every
+/// non-formula text item `text` and formula items `equation`; tables and
+/// pictures travel through the separate marker sections above.
+fn typed_section_prefix(parse_method: ParseMethod, layout_type: &str) -> String {
+    match parse_method {
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper => {
+            format!("[{layout_type}] ")
+        }
+        _ => String::new(),
+    }
+}
+
+fn render_typed_markdown_with_method(
+    document: &::docling::DoclingDocument,
+    page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
+) -> String {
+    let typed_sections = matches!(
+        parse_method,
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper
+    );
     let typed = document.nodes.iter().any(node_has_typed_markup);
     let located = document.nodes.iter().any(node_has_layout_provenance);
-    if !typed && !located {
+    if !typed && !located && !typed_sections {
         return document.export_to_markdown();
     }
     let mut layout = DoclingLayout::with_page_sizes(page_sizes);
     let mut blocks = Vec::new();
-    collect_markdown_blocks(&document.nodes, document, &mut layout, None, &mut blocks);
+    collect_markdown_blocks(
+        &document.nodes,
+        document,
+        &mut layout,
+        None,
+        parse_method,
+        &mut blocks,
+    );
     if blocks.is_empty() {
         document.export_to_markdown()
     } else {
@@ -745,6 +858,7 @@ fn collect_markdown_blocks(
     document: &::docling::DoclingDocument,
     layout: &mut DoclingLayout,
     inherited_tag: Option<&str>,
+    parse_method: ParseMethod,
     blocks: &mut Vec<String>,
 ) {
     use ::docling::Node;
@@ -814,7 +928,14 @@ fn collect_markdown_blocks(
                 index += 1;
             }
             Node::Group { children, .. } => {
-                collect_markdown_blocks(children, document, layout, inherited_tag, blocks);
+                collect_markdown_blocks(
+                    children,
+                    document,
+                    layout,
+                    inherited_tag,
+                    parse_method,
+                    blocks,
+                );
                 index += 1;
             }
             Node::TrackItem {
@@ -825,9 +946,20 @@ fn collect_markdown_blocks(
                     .map(str::trim)
                     .filter(|caption| !caption.is_empty())
                 {
-                    blocks.push(caption.to_owned());
+                    blocks.push(format!(
+                        "{}{}",
+                        typed_section_prefix(parse_method, "text"),
+                        caption
+                    ));
                 }
-                collect_markdown_blocks(children, document, layout, inherited_tag, blocks);
+                collect_markdown_blocks(
+                    children,
+                    document,
+                    layout,
+                    inherited_tag,
+                    parse_method,
+                    blocks,
+                );
                 index += 1;
             }
             Node::Located { location, inner } => {
@@ -839,6 +971,7 @@ fn collect_markdown_blocks(
                     document,
                     layout,
                     tag.as_deref(),
+                    parse_method,
                     blocks,
                 );
                 index += 1;
@@ -858,6 +991,7 @@ fn collect_markdown_blocks(
                     document,
                     layout,
                     tag.as_deref(),
+                    parse_method,
                     blocks,
                 );
                 index += 1;
@@ -870,6 +1004,7 @@ fn collect_markdown_blocks(
                     document,
                     layout,
                     inherited_tag,
+                    parse_method,
                     blocks,
                 );
                 index += 1;
@@ -900,7 +1035,11 @@ fn collect_markdown_blocks(
                             tag.push_str(&item_tag);
                         }
                     }
-                    blocks.push(format!("{}{tag}", markdown.trim()));
+                    blocks.push(format!(
+                        "{}{}{tag}",
+                        typed_section_prefix(parse_method, "text"),
+                        markdown.trim()
+                    ));
                 }
             }
             // Matches Docling's default Markdown export: furniture, notes,
@@ -927,7 +1066,16 @@ fn collect_markdown_blocks(
                             _ => None,
                         })
                         .unwrap_or_default();
-                    blocks.push(format!("{}{tag}", markdown.trim()));
+                    let layout_type = if matches!(node, Node::Formula { .. }) {
+                        "equation"
+                    } else {
+                        "text"
+                    };
+                    blocks.push(format!(
+                        "{}{}{tag}",
+                        typed_section_prefix(parse_method, layout_type),
+                        markdown.trim()
+                    ));
                 }
                 index += 1;
             }
@@ -974,16 +1122,34 @@ impl DoclingParser {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl Parse for DoclingParser {
-    fn parse(&self, name: &str, data: &[u8]) -> Result<Document> {
+    /// Embedded conversion with an explicit RAGFlow `parse_method`. The
+    /// embedded converter's PDF outline and position-tag metadata stay the
+    /// same across parse methods; only the section layout typing changes.
+    pub fn parse_with_method(
+        &self,
+        name: &str,
+        data: &[u8],
+        parse_method: ParseMethod,
+    ) -> Result<Document> {
         let mime = super::mime_from_extension(name).unwrap_or("application/octet-stream");
-        let output = convert_embedded(name, data, Some(mime))?;
+        let output = convert_embedded_with_method(
+            name,
+            data,
+            Some(mime),
+            formula_enrichment_enabled(),
+            parse_method,
+        )?;
         let mut document = new_document(name, output.content, mime, data.len());
         mark_position_tags(&mut document);
         attach_pdf_outline(&mut document, name, data);
         Ok(document)
+    }
+}
+
+impl Parse for DoclingParser {
+    fn parse(&self, name: &str, data: &[u8]) -> Result<Document> {
+        self.parse_with_method(name, data, ParseMethod::Raw)
     }
 }
 

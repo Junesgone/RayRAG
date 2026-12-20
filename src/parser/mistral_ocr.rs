@@ -17,6 +17,7 @@
 //! a documented divergence.
 
 use crate::Result;
+use crate::common::constants::ParseMethod;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -398,6 +399,28 @@ impl MistralOcrClient {
         from_page: u32,
         to_page: u32,
     ) -> Result<MistralOcrOutput> {
+        self.parse_pdf_with_method(
+            file_name,
+            data,
+            from_page,
+            to_page,
+            ParseMethod::Raw,
+        )
+        .await
+    }
+
+    /// Parse one PDF with RAGFlow's `parse_method` section contract:
+    /// `manual`/`pipeline` callers receive typed 3-tuples
+    /// `(text, layout_type, line_tag)`; every other caller keeps the 2-tuple
+    /// `(text, line_tag)` shape.
+    pub async fn parse_pdf_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        from_page: u32,
+        to_page: u32,
+        parse_method: ParseMethod,
+    ) -> Result<MistralOcrOutput> {
         if data.is_empty() {
             anyhow::bail!("Mistral OCR PDF content is empty");
         }
@@ -436,7 +459,12 @@ impl MistralOcrClient {
             let payload = self.ocr_payload(&document, pages.as_deref());
             let response = self.post_ocr(&payload).await?;
             let page_sizes = pdf_page_sizes(data);
-            convert_response_with_sizes(&response, self.config.keep_header_footer, &page_sizes)
+            convert_response_with_sizes_and_method(
+                &response,
+                self.config.keep_header_footer,
+                &page_sizes,
+                parse_method,
+            )
         }
         .await;
         if let Some(file_id) = uploaded_file {
@@ -449,7 +477,12 @@ impl MistralOcrClient {
 /// Normalize a `/v1/ocr` response into marker-aware content without page-box
 /// rescaling (tests and non-PDF callers).
 fn convert_response(response: &Value, keep_header_footer: bool) -> Result<MistralOcrOutput> {
-    convert_response_with_sizes(response, keep_header_footer, &[])
+    convert_response_with_sizes_and_method(
+        response,
+        keep_header_footer,
+        &[],
+        ParseMethod::Raw,
+    )
 }
 
 /// Normalize a `/v1/ocr` response, rescaling bboxes from each page's
@@ -459,9 +492,26 @@ fn convert_response_with_sizes(
     keep_header_footer: bool,
     page_sizes: &[Option<(f64, f64)>],
 ) -> Result<MistralOcrOutput> {
+    convert_response_with_sizes_and_method(
+        response,
+        keep_header_footer,
+        page_sizes,
+        ParseMethod::Raw,
+    )
+}
+
+fn convert_response_with_sizes_and_method(
+    response: &Value,
+    keep_header_footer: bool,
+    page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
+) -> Result<MistralOcrOutput> {
     let mut sections: Vec<String> = Vec::new();
     let mut image_sequence = 0usize;
     let mut page_count = 0usize;
+    // `_transfer_to_sections`: manual/pipeline (rag/flow DAG) want typed
+    // 3-tuples; every other caller (naive/paper/raw) wants 2-tuples.
+    let typed = parse_method.is_typed();
     if let Some(pages) = response.get("pages").and_then(Value::as_array) {
         page_count = pages.len();
         for page in pages {
@@ -500,9 +550,12 @@ fn convert_response_with_sizes(
                     } else {
                         caption.to_owned()
                     };
-                    sections.push(format!(
-                        "<!--IMAGE_START-->\n{label}{tag}\n<!--IMAGE_END-->"
-                    ));
+                    let body = if typed {
+                        format!("[image] {label}{tag}")
+                    } else {
+                        format!("{label}{tag}")
+                    };
+                    sections.push(format!("<!--IMAGE_START-->\n{body}\n<!--IMAGE_END-->"));
                     continue;
                 }
                 let text = block
@@ -514,7 +567,15 @@ fn convert_response_with_sizes(
                     continue;
                 }
                 let tag = line_tag(page_index, bbox, page_size, target_size);
-                if internal == "table" {
+                if typed {
+                    if internal == "table" {
+                        sections.push(format!(
+                            "<!--TABLE_START-->\n[table] {text}{tag}\n<!--TABLE_END-->"
+                        ));
+                    } else {
+                        sections.push(format!("[{internal}] {text}{tag}"));
+                    }
+                } else if internal == "table" {
                     sections.push(format!("<!--TABLE_START-->\n{text}{tag}\n<!--TABLE_END-->"));
                 } else {
                     sections.push(format!("{text}{tag}"));

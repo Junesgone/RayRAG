@@ -123,12 +123,22 @@ impl PdfParser {
     /// the fallback for streams the interpreter cannot follow.
     async fn extract_text(&self, data: &[u8]) -> Result<String> {
         let doc = super::pdf_stream::load_document(data)?;
-        let lines = pdf_text::try_extract_positioned_lines(&doc)?;
+        let extraction = pdf_text::try_extract_positioned(&doc)?;
+        let image_pages = extraction.image_pages;
+        let lines = extraction.lines;
         let text_pages: std::collections::HashSet<usize> =
             lines.iter().map(|line| line.page).collect();
         let mut visual_pages: Vec<u32> = Vec::new();
+        // Pages that carry both a text layer and raster content: the text pass
+        // covers the text layer only, so OCR fills in the image body when an
+        // OCR client is configured (upstream merges OCR boxes into pdfplumber
+        // chars on the same page).
+        let mut hybrid_pages: Vec<u32> = Vec::new();
         for (number, page_id) in doc.get_pages() {
             if text_pages.contains(&(number as usize)) {
+                if image_pages.contains(&number) {
+                    hybrid_pages.push(number);
+                }
                 continue;
             }
             let bytes = super::pdf_stream::page_content_limited(
@@ -166,9 +176,8 @@ impl PdfParser {
         // indexing an empty page.
         let mut ocr_sections: Vec<(u32, String)> = Vec::new();
         let mut ocr_attempted = false;
-        let mut use_ocr = false;
-        if !visual_pages.is_empty() {
-            use_ocr = match self.ocr.as_ref() {
+        let use_ocr = if !visual_pages.is_empty() || !hybrid_pages.is_empty() {
+            match self.ocr.as_ref() {
                 Some(ocr) if !ocr.is_opendataloader() => {
                     ocr_attempted = true;
                     match ocr.health().await {
@@ -189,13 +198,23 @@ impl PdfParser {
                     }
                 }
                 Some(_) => {
-                    tracing::warn!(
-                        "Configured OCR backend does not accept rendered page images; cannot OCR image-only PDF pages locally"
-                    );
+                    if !visual_pages.is_empty() {
+                        tracing::warn!(
+                            "Configured OCR backend does not accept rendered page images; cannot OCR image-only PDF pages locally"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Configured OCR backend does not accept rendered page images; keeping the text layer on pages that also contain images"
+                        );
+                    }
                     false
                 }
                 None => false,
-            };
+            }
+        } else {
+            false
+        };
+        if !visual_pages.is_empty() {
             if use_ocr {
                 let ocr = self.ocr.as_ref().expect("OCR availability checked above");
                 let page_indices: Vec<usize> = visual_pages
@@ -254,6 +273,71 @@ impl PdfParser {
                 );
             }
         }
+        // Same-page text/image coverage: a hybrid page keeps its text layer and
+        // additionally OCRs the rendered page for the image body. Unlike an
+        // image-only page this is best-effort — the text layer still indexes
+        // when rendering or OCR is unavailable — and OCR lines already covered
+        // by the text layer are dropped so the page is not duplicated.
+        if !hybrid_pages.is_empty() && use_ocr {
+            let ocr = self.ocr.as_ref().expect("OCR availability checked above");
+            let page_indices: Vec<usize> = hybrid_pages
+                .iter()
+                .map(|number| (*number as usize).saturating_sub(1))
+                .collect();
+            match self.renderer.render_pages(data, &page_indices, OCR_RENDER_DPI) {
+                Err(error) => tracing::warn!(
+                    %error,
+                    "Local PDF rendering failed; keeping the text layer for pages that also contain images"
+                ),
+                Ok(rendered) => {
+                    let rendered_by_page: std::collections::HashMap<usize, _> = rendered
+                        .into_iter()
+                        .map(|page| (page.page_index, page))
+                        .collect();
+                    for number in &hybrid_pages {
+                        let Some(page) = rendered_by_page
+                            .get(&((*number as usize).saturating_sub(1)))
+                        else {
+                            tracing::warn!(
+                                page = number,
+                                "Local PDF rendering did not produce an image for page; keeping text layer"
+                            );
+                            continue;
+                        };
+                        let file_name = format!("page-{number}.png");
+                        match ocr.ocr_file(&file_name, &page.png).await {
+                            Ok(text) if !text.trim().is_empty() => {
+                                let existing = lines
+                                    .iter()
+                                    .filter(|line| line.page == *number as usize)
+                                    .map(|line| line.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let merged = merge_hybrid_ocr_text(&existing, &text);
+                                if merged.is_empty() {
+                                    tracing::debug!(
+                                        page = number,
+                                        "OCR text duplicates the PDF text layer"
+                                    );
+                                } else {
+                                    ocr_sections.push((*number, merged));
+                                }
+                            }
+                            Ok(_) => tracing::warn!(
+                                page = number,
+                                "OCR returned no text for rendered PDF page with text and images"
+                            ),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                page = number,
+                                "OCR failed for rendered PDF page with text and images; keeping text layer"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        ocr_sections.sort_by_key(|(number, _)| *number);
         let tagged = pdf_text::tagged_content(&lines);
         let mut text = String::new();
         if !tagged.trim().is_empty() {
@@ -263,7 +347,7 @@ impl PdfParser {
             if !text.is_empty() {
                 text.push('\n');
             }
-            tracing::info!(page = number, "Using OCR text for image-only PDF page");
+            tracing::info!(page = number, "Using OCR text for PDF page");
             text.push_str(ocr_text);
         }
         if !text.trim().is_empty() {
@@ -416,6 +500,48 @@ fn content_to_text(content: &lopdf::content::Content) -> String {
 /// Public version for external use (e.g. mineru parser).
 pub fn content_to_text_page(content: &lopdf::content::Content) -> String {
     content_to_text(content)
+}
+
+/// Normalize text for same-page OCR de-duplication: lowercase alphanumerics
+/// separated by single spaces; punctuation and whitespace runs collapse to one
+/// boundary so minor layout differences still match the text layer.
+fn normalize_ocr_text(text: &str) -> String {
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            if pending_space && !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            pending_space = false;
+            normalized.extend(ch.to_lowercase());
+        } else {
+            pending_space = true;
+        }
+    }
+    normalized
+}
+
+/// Keep only OCR lines whose normalized text is not already covered as a run
+/// of whole tokens in the page's text layer.
+fn merge_hybrid_ocr_text(existing: &str, ocr: &str) -> String {
+    let existing = normalize_ocr_text(existing);
+    if existing.is_empty() {
+        return ocr.trim().to_owned();
+    }
+    let haystack = format!(" {existing} ");
+    let mut merged = Vec::new();
+    for line in ocr.lines() {
+        let normalized = normalize_ocr_text(line);
+        if normalized.is_empty() {
+            continue;
+        }
+        let needle = format!(" {normalized} ");
+        if !haystack.contains(&needle) {
+            merged.push(line.trim());
+        }
+    }
+    merged.join("\n")
 }
 
 

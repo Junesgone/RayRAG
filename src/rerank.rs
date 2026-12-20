@@ -11,6 +11,7 @@ use crate::Result;
 use crate::aws_sigv4::{
     AwsCredentials as BedrockCredentials, assume_role, env_credentials, sigv4_headers, valid_region,
 };
+use crate::llm::TokenUsage;
 use crate::search::{HybridSearchResult, SearchResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -36,6 +37,24 @@ pub struct RerankedResult {
     pub rank: usize,
 }
 
+/// Ranking plus the provider-reported token usage (upstream
+/// `Base.similarity()`'s `(rank, token_count)` pair).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerankOutcome {
+    /// `(document index, relevance score)` sorted best-first and truncated to `top_k`.
+    pub ranked: Vec<(usize, f32)>,
+    /// Exact usage returned by the provider response; `None` when the response
+    /// carried no usable count (the count is never fabricated locally).
+    pub usage: Option<TokenUsage>,
+}
+
+impl RerankOutcome {
+    /// Total tokens reported by the provider, if any.
+    pub fn total_tokens(&self) -> Option<u64> {
+        self.usage.map(|usage| usage.total_tokens)
+    }
+}
+
 /// Reranker trait — compute relevance scores for (query, document) pairs.
 #[async_trait::async_trait]
 pub trait Reranker: Send + Sync {
@@ -48,6 +67,22 @@ pub trait Reranker: Send + Sync {
         documents: &[String],
         top_k: usize,
     ) -> Result<Vec<(usize, f32)>>;
+
+    /// Re-rank and also surface provider-reported token usage.
+    ///
+    /// Implementations that do not track usage fall back to `None` while the
+    /// ranking itself stays identical to [`Reranker::rerank`].
+    async fn rerank_with_usage(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<RerankOutcome> {
+        Ok(RerankOutcome {
+            ranked: self.rerank(query, documents, top_k).await?,
+            usage: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -599,6 +634,16 @@ impl RemoteReranker {
             }
             return format!("{}/rerank", self.base_url.trim_end_matches('/'));
         }
+        // Upstream `OpenAI_APIRerank` joins the base with `rerank`: a bare-root
+        // `OpenAI-API-Compatible` base targets `/rerank` (no implicit `/v1`),
+        // versioned or custom bases keep their path (`/v1/rerank`), and a full
+        // `/rerank` endpoint is kept as configured.
+        if crate::providers::normalize_provider_name(&provider) == "openaiapicompatible" {
+            if lower_base.contains("/rerank") {
+                return self.base_url.clone();
+            }
+            return format!("{}/rerank", self.base_url.trim_end_matches('/'));
+        }
         if self.base_url.ends_with("/v1") || base_has_version_segment(&self.base_url) {
             format!("{}/rerank", self.base_url)
         } else {
@@ -820,7 +865,7 @@ impl RemoteReranker {
         query: &str,
         documents: &[String],
         top_k: usize,
-    ) -> Result<Vec<(usize, f32)>> {
+    ) -> Result<RerankOutcome> {
         let model = self
             .model
             .as_deref()
@@ -904,7 +949,10 @@ impl RemoteReranker {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         ranked.truncate(top_k.min(documents.len()));
-        Ok(ranked)
+        Ok(RerankOutcome {
+            ranked,
+            usage: parse_rerank_usage(&json),
+        })
     }
 
     /// AWS Bedrock `bedrock-agent-runtime` Rerank (upstream `BedrockRerank`):
@@ -1048,22 +1096,29 @@ impl RemoteReranker {
     }
 }
 
-#[async_trait::async_trait]
-impl Reranker for RemoteReranker {
-    async fn rerank(
+impl RemoteReranker {
+    /// Re-rank and surface provider-reported token usage when the endpoint
+    /// returns it.
+    pub async fn rerank_with_usage(
         &self,
         query: &str,
         documents: &[String],
         top_k: usize,
-    ) -> Result<Vec<(usize, f32)>> {
+    ) -> Result<RerankOutcome> {
         if documents.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(RerankOutcome {
+                ranked: Vec::new(),
+                usage: None,
+            });
         }
         // Upstream `Base.similarity` short-circuits an empty query before any
         // token-limit or backend call and returns a zero score per document.
         if query.is_empty() {
             let count = top_k.min(documents.len());
-            return Ok((0..count).map(|index| (index, 0.0)).collect());
+            return Ok(RerankOutcome {
+                ranked: (0..count).map(|index| (index, 0.0)).collect(),
+                usage: None,
+            });
         }
         let token_mode = rerank_token_limit_mode()?;
         let limited_documents =
@@ -1071,13 +1126,19 @@ impl Reranker for RemoteReranker {
         let documents = limited_documents.as_slice();
         let protocol = self.protocol();
         if protocol == RerankProtocol::Bedrock {
-            return self.bedrock_rerank(query, documents, top_k).await;
+            return Ok(RerankOutcome {
+                ranked: self.bedrock_rerank(query, documents, top_k).await?,
+                usage: None,
+            });
         }
         if protocol == RerankProtocol::Baidu {
             return self.baidu_rerank(query, documents, top_k).await;
         }
         if protocol == RerankProtocol::HuggingFace {
-            return self.huggingface_rerank(query, documents, top_k).await;
+            return Ok(RerankOutcome {
+                ranked: self.huggingface_rerank(query, documents, top_k).await?,
+                usage: None,
+            });
         }
         let url = self.endpoint();
         if protocol == RerankProtocol::Mws {
@@ -1211,6 +1272,7 @@ impl Reranker for RemoteReranker {
             anyhow::bail!("Reranker API error ({status}): {err_msg}. {RERANKER_GUIDANCE}");
         }
 
+        let usage = parse_rerank_usage(&json);
         let mut ranked = match protocol {
             RerankProtocol::OpenAi
             | RerankProtocol::Cohere
@@ -1236,7 +1298,28 @@ impl Reranker for RemoteReranker {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         ranked.truncate(top_k.min(documents.len()));
-        Ok(ranked)
+        Ok(RerankOutcome { ranked, usage })
+    }
+}
+
+#[async_trait::async_trait]
+impl Reranker for RemoteReranker {
+    async fn rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        Ok(self.rerank_with_usage(query, documents, top_k).await?.ranked)
+    }
+
+    async fn rerank_with_usage(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_k: usize,
+    ) -> Result<RerankOutcome> {
+        RemoteReranker::rerank_with_usage(self, query, documents, top_k).await
     }
 }
 
@@ -1449,6 +1532,91 @@ fn parse_hf_rerank_batch(json: &serde_json::Value, batch_len: usize) -> Result<V
         scores[index] = score;
     }
     Ok(scores)
+}
+
+fn rerank_usage_u64(value: Option<&serde_json::Value>) -> u64 {
+    match value {
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map(|value| value.trunc() as u64)
+            })
+            .unwrap_or_default(),
+        Some(serde_json::Value::String(text)) => text
+            .trim()
+            .parse::<u64>()
+            .or_else(|_| {
+                text.trim()
+                    .parse::<f64>()
+                    .map(|value| value.max(0.0).trunc() as u64)
+            })
+            .unwrap_or_default(),
+        _ => 0,
+    }
+}
+
+fn rerank_usage_field(object: &serde_json::Value, names: &[&str]) -> u64 {
+    names
+        .iter()
+        .map(|name| rerank_usage_u64(object.get(*name)))
+        .find(|value| *value > 0)
+        .unwrap_or_default()
+}
+
+fn rerank_usage_fields(object: &serde_json::Value) -> (u64, u64, u64) {
+    (
+        rerank_usage_field(
+            object,
+            &["prompt_tokens", "input_tokens", "promptTokens", "inputTokens"],
+        ),
+        rerank_usage_field(
+            object,
+            &[
+                "completion_tokens",
+                "output_tokens",
+                "completionTokens",
+                "outputTokens",
+            ],
+        ),
+        rerank_usage_field(object, &["total_tokens", "totalTokens"]),
+    )
+}
+
+/// Extract provider-reported token usage from a rerank response.
+///
+/// Mirrors upstream `usage_from_response` (OpenAI/OpenRouter/Moark `usage`,
+/// snake_case or camelCase) and `total_token_count_from_response`'s Cohere v2
+/// `meta.tokens` / `meta.billed_units.input_tokens` layouts. Returns `None` when
+/// the response carries no usable count instead of reporting a zero-token
+/// rerank.
+fn parse_rerank_usage(json: &serde_json::Value) -> Option<TokenUsage> {
+    let (mut prompt, mut completion, mut total) = (0, 0, 0);
+    if let Some(usage) = json.get("usage").filter(|value| value.is_object()) {
+        (prompt, completion, total) = rerank_usage_fields(usage);
+    }
+    if prompt == 0 && completion == 0 && total == 0 {
+        if let Some(tokens) = json.pointer("/meta/tokens").filter(|value| value.is_object()) {
+            (prompt, completion, total) = rerank_usage_fields(tokens);
+        }
+    }
+    if prompt == 0
+        && completion == 0
+        && total == 0
+        && let Some(billed) = json
+            .pointer("/meta/billed_units")
+            .filter(|value| value.is_object())
+    {
+        (prompt, completion, total) = rerank_usage_fields(billed);
+    }
+    TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+    }
+    .normalized()
 }
 
 fn parse_rerank_results(json: &serde_json::Value, expected: usize) -> Result<Vec<(usize, f32)>> {

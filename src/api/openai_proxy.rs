@@ -924,9 +924,13 @@ pub async fn rerank(
             None,
         );
     };
-    match reranker.rerank(query, &documents, documents.len()).await {
-        Ok(scores) => {
-            let results: Vec<Value> = scores
+    match reranker
+        .rerank_with_usage(query, &documents, documents.len())
+        .await
+    {
+        Ok(outcome) => {
+            let results: Vec<Value> = outcome
+                .ranked
                 .iter()
                 .map(|(index, score)| json!({"index": index, "relevance_score": score}))
                 .collect();
@@ -934,11 +938,18 @@ pub async fn rerank(
                 .get("model")
                 .and_then(Value::as_str)
                 .unwrap_or("rerank");
+            let usage = match outcome.usage {
+                Some(usage) => json!({
+                    "prompt_tokens": usage.prompt_tokens,
+                    "total_tokens": usage.total_tokens,
+                }),
+                None => json!({ "total_tokens": 0 }),
+            };
             Json(json!({
                 "object": "rerank",
                 "model": model,
                 "results": results,
-                "usage": { "total_tokens": 0 },
+                "usage": usage,
             }))
             .into_response()
         }

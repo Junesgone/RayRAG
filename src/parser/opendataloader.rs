@@ -6,6 +6,7 @@
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
+use crate::common::constants::ParseMethod;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -189,6 +190,18 @@ impl OpenDataLoaderClient {
         data: &[u8],
         options: &OpenDataLoaderOptions,
     ) -> Result<OpenDataLoaderOutput> {
+        self.parse_pdf_with_method(file_name, data, options, ParseMethod::Raw)
+            .await
+    }
+
+    /// Submit PDF bytes with RAGFlow's `parse_method` section contract.
+    pub async fn parse_pdf_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        options: &OpenDataLoaderOptions,
+        parse_method: ParseMethod,
+    ) -> Result<OpenDataLoaderOutput> {
         let mut legacy_endpoint = false;
         let mut attempt = 0usize;
         let mut last_error = None;
@@ -209,7 +222,11 @@ impl OpenDataLoaderClient {
                     let result = if !status.is_success() {
                         Err(anyhow::anyhow!("OpenDataLoader HTTP {status}: {body}"))
                     } else {
-                        convert_response_body_with_sizes(&body, &page_sizes)
+                        convert_response_body_with_sizes_and_method(
+                            &body,
+                            &page_sizes,
+                            parse_method,
+                        )
                     };
                     match result {
                         Ok(output) => return Ok(output),
@@ -306,11 +323,20 @@ fn response_to_output_with_sizes(
     md_text: Option<&str>,
     page_sizes: &[Option<(f64, f64)>],
 ) -> Result<OpenDataLoaderOutput> {
+    response_to_output_with_sizes_and_method(json_doc, md_text, page_sizes, ParseMethod::Raw)
+}
+
+fn response_to_output_with_sizes_and_method(
+    json_doc: Option<Value>,
+    md_text: Option<&str>,
+    page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
+) -> Result<OpenDataLoaderOutput> {
     let mut converted = ConvertedElements::default();
     if let Some(root) = json_doc.as_ref() {
-        walk_elements(root, &mut converted, page_sizes);
+        walk_elements(root, &mut converted, page_sizes, parse_method);
     }
-    finish_output(converted, md_text)
+    finish_output(converted, md_text, parse_method)
 }
 
 fn convert_response_body(body: &str) -> Result<OpenDataLoaderOutput> {
@@ -320,6 +346,14 @@ fn convert_response_body(body: &str) -> Result<OpenDataLoaderOutput> {
 fn convert_response_body_with_sizes(
     body: &str,
     page_sizes: &[Option<(f64, f64)>],
+) -> Result<OpenDataLoaderOutput> {
+    convert_response_body_with_sizes_and_method(body, page_sizes, ParseMethod::Raw)
+}
+
+fn convert_response_body_with_sizes_and_method(
+    body: &str,
+    page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
 ) -> Result<OpenDataLoaderOutput> {
     let payload: Value = serde_json::from_str(body)
         .map_err(|error| anyhow::anyhow!("OpenDataLoader response decode: {error}"))?;
@@ -338,17 +372,32 @@ fn convert_response_body_with_sizes(
                     _ => None,
             });
             if let Some(inner) = parsed_inner.as_ref().filter(|value| is_docling_document(value)) {
-                walk_elements(&docling_elements(inner, page_sizes), &mut converted, page_sizes);
+                walk_elements(
+                    &docling_elements(inner, page_sizes),
+                    &mut converted,
+                    page_sizes,
+                    parse_method,
+                );
             } else if let Some(doc) = result
                 .get("document")
                 .filter(|value| is_docling_document(value))
             {
-                walk_elements(&docling_elements(doc, page_sizes), &mut converted, page_sizes);
+                walk_elements(
+                    &docling_elements(doc, page_sizes),
+                    &mut converted,
+                    page_sizes,
+                    parse_method,
+                );
             } else if is_docling_document(&payload) {
-                walk_elements(&docling_elements(&payload, page_sizes), &mut converted, page_sizes);
+                walk_elements(
+                    &docling_elements(&payload, page_sizes),
+                    &mut converted,
+                    page_sizes,
+                    parse_method,
+                );
             } else {
                 if let Some(root) = result.get("json_doc").filter(|value| !value.is_null()) {
-                    walk_elements(root, &mut converted, page_sizes);
+                    walk_elements(root, &mut converted, page_sizes, parse_method);
                 }
                 md_text = result
                     .get("md_text")
@@ -358,19 +407,28 @@ fn convert_response_body_with_sizes(
         }
         _ => {}
     }
-    finish_output(converted, md_text.as_deref())
+    finish_output(converted, md_text.as_deref(), parse_method)
 }
 
 fn finish_output(
     mut converted: ConvertedElements,
     md_text: Option<&str>,
+    parse_method: ParseMethod,
 ) -> Result<OpenDataLoaderOutput> {
 
     let structured = !converted.blocks.is_empty();
     if converted.sections == 0
         && let Some(markdown) = md_text.map(str::trim).filter(|text| !text.is_empty())
     {
-        converted.blocks.push(markdown.to_owned());
+        // `_sections_from_markdown`: manual/pipeline -> (text, "text", ""),
+        // paper -> (text, "text"), raw/naive -> (text, "").
+        let block = match parse_method {
+            ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper => {
+                format!("[text] {markdown}")
+            }
+            _ => markdown.to_owned(),
+        };
+        converted.blocks.push(block);
     }
     if converted.blocks.is_empty() {
         anyhow::bail!("OpenDataLoader returned no parsed content");
@@ -474,6 +532,7 @@ fn walk_elements(
     node: &Value,
     converted: &mut ConvertedElements,
     page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
 ) {
     match node {
         Value::Object(object) => {
@@ -485,15 +544,15 @@ fn walk_elements(
                     || object.get("html").is_some()
                     || object.get("html_content").is_some())
             {
-                convert_element(node, converted, page_sizes);
+                convert_element(node, converted, page_sizes, parse_method);
             }
             for child in object.values() {
-                walk_elements(child, converted, page_sizes);
+                walk_elements(child, converted, page_sizes, parse_method);
             }
         }
         Value::Array(items) => {
             for item in items {
-                walk_elements(item, converted, page_sizes);
+                walk_elements(item, converted, page_sizes, parse_method);
             }
         }
         _ => {}
@@ -504,6 +563,7 @@ fn convert_element(
     element: &Value,
     converted: &mut ConvertedElements,
     page_sizes: &[Option<(f64, f64)>],
+    parse_method: ParseMethod,
 ) {
     let element_type = element
         .get("type")
@@ -540,16 +600,40 @@ fn convert_element(
         }
         "formula" | "equation" => {
             if !text.is_empty() {
-                converted.blocks.push(format!("{text}{tag}"));
+                converted.blocks.push(format!(
+                    "{}{text}{tag}",
+                    typed_element_prefix(parse_method, "equation")
+                ));
                 converted.sections += 1;
             }
         }
         _ => {
             if !text.is_empty() {
-                converted.blocks.push(format!("{text}{tag}"));
+                let layout_type = if element_type.is_empty() {
+                    "text"
+                } else {
+                    element_type.as_str()
+                };
+                converted.blocks.push(format!(
+                    "{}{text}{tag}",
+                    typed_element_prefix(parse_method, layout_type)
+                ));
                 converted.sections += 1;
             }
         }
+    }
+}
+
+/// `_transfer_from_json` / `_sections_from_markdown` typed tuples: the
+/// layout type is the second element for `manual`/`pipeline`/`paper` callers.
+/// RayRAG serializes it as a `[type] ` prefix; tables/images stay in their
+/// separate typed marker sections (`_transfer_to_tables` equivalent).
+fn typed_element_prefix(parse_method: ParseMethod, layout_type: &str) -> String {
+    match parse_method {
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper => {
+            format!("[{layout_type}] ")
+        }
+        _ => String::new(),
     }
 }
 

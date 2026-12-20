@@ -2,6 +2,25 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.140] - 2026-12-21
+
+Tenth multi-agent batch: parse_method sections, PDF clipping/hybrid OCR, BaiduYiyan tools, rerank usage and picture OCR fallback.
+
+### Parser / PDF
+
+- **parse_method**: Docling, MinerU, Mistral OCR, OpenDataLoader and SoMark now emit upstream-typed sections (`manual`/`pipeline`/`paper`), MinerU `naive`/`manual`/`paper` exclude media/tables accordingly, and PDF outlines are attached across providers.
+- **PDF**: Form `/BBox` and clipping-path (`W`/`W*` + q/Q) clipping, nested Form intersections, hybrid text+image same-page 216-DPI OCR merge/dedup and CMap resource-based CID widths.
+- **Picture**: PaddleOCR image branch now enforces the 32-unit OCR length gate, enriches short OCR with vision, falls back to generic image/vision parsing on failure and preserves recovery guidance.
+
+### LLM / rerank
+
+- **BaiduYiyan tool calling**: OpenAI tools map to WenxinWorkshop `functions`/`function_call`, assistant tool calls and `function` results round-trip, function_call/usage/errors parsed.
+- **Rerank**: OpenAI-API-Compatible bare origins use `/rerank`; provider-reported token usage parsed (`RerankOutcome`) and surfaced by `/v1/rerank`.
+
+### Verification
+
+- **Tests**: full library suite **2,992 passed / 0 failed** (34 ignored).
+
 ## [0.130.139] - 2026-12-20
 
 Ninth multi-agent batch: OpenAI-compatible proxy parity, UI data-loss fixes and real-format end-to-end verification.

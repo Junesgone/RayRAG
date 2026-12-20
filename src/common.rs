@@ -320,6 +320,65 @@ pub mod constants {
         }
     }
 
+    /// `parse_method` values RAGFlow's parser apps pass to the external PDF
+    /// parser adapters (Docling / MinerU / Mistral OCR / SoMark /
+    /// OpenDataLoader). Upstream call sites:
+    /// - `rag/app/manual.py` -> `"manual"`
+    /// - `rag/app/paper.py` -> `"paper"`
+    /// - `rag/app/naive.py` -> `"naive"` for MinerU, `"raw"` otherwise
+    /// - `rag/flow/parser/parser.py` -> `"pipeline"`
+    ///
+    /// The value selects the tuple shape of `_transfer_to_sections` output:
+    /// `manual`/`pipeline` callers consume typed 3-tuples
+    /// `(text, layout_type, line_tag)` (and `paper` callers receive the layout
+    /// type as the second tuple item), while the remaining callers consume
+    /// 2-tuples `(text, line_tag)`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub enum ParseMethod {
+        #[default]
+        Raw,
+        Naive,
+        Manual,
+        Paper,
+        Pipeline,
+    }
+
+    impl ParseMethod {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Raw => "raw",
+                Self::Naive => "naive",
+                Self::Manual => "manual",
+                Self::Paper => "paper",
+                Self::Pipeline => "pipeline",
+            }
+        }
+
+        /// Map a RAGFlow `parse_method` string (case-insensitive); anything
+        /// unknown falls back to `Raw`, matching the upstream default argument.
+        pub fn from_str(value: &str) -> Self {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "naive" => Self::Naive,
+                "manual" => Self::Manual,
+                "paper" => Self::Paper,
+                "pipeline" => Self::Pipeline,
+                _ => Self::Raw,
+            }
+        }
+
+        /// `manual`/`pipeline` callers expect typed 3-tuple sections.
+        pub fn is_typed(self) -> bool {
+            matches!(self, Self::Manual | Self::Pipeline)
+        }
+
+        /// `naive`/`manual`/`paper` callers consume tables and images
+        /// separately from text sections (MinerU `_transfer_to_sections`
+        /// exclusion).
+        pub fn excludes_media(self) -> bool {
+            matches!(self, Self::Naive | Self::Manual | Self::Paper)
+        }
+    }
+
     /// `common/constants.py::FileSource` (StrEnum). `Local` serializes to `""`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum FileSource {

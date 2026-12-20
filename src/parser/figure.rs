@@ -614,22 +614,7 @@ fn parse_raster(
 
     // picture.py gate: use OCR text directly when long enough, else ask the
     // vision model to describe the picture.
-    let token_count = crate::chunk::token_count(&ocr_text);
-    let long_enough = if ocr_text.trim().is_empty() {
-        false
-    } else {
-        // English: >32 words; other langs: >32 chars (mirrors picture.py).
-        if ocr_text.chars().all(|c| {
-            c.is_ascii()
-                && (c.is_ascii_alphanumeric()
-                    || c.is_ascii_whitespace()
-                    || c.is_ascii_punctuation())
-        }) {
-            ocr_text.split_whitespace().count() > 32 || token_count > 32
-        } else {
-            ocr_text.chars().count() > 32 || token_count > 32
-        }
-    };
+    let long_enough = ocr_text_is_long_enough(&ocr_text);
 
     if long_enough {
         text.push_str(&ocr_text);
@@ -691,6 +676,26 @@ fn parse_raster(
 
     text.push_str("\n<!--IMAGE_END-->\n");
     Ok(text)
+}
+
+/// RAGFlow `picture.py` OCR length gate: OCR text longer than 32 English
+/// words or 32 characters (other languages) is used directly and skips the
+/// vision call; shorter text is enriched by the vision model. The tokenizer
+/// count is an additional fallback in both branches.
+pub fn ocr_text_is_long_enough(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = crate::chunk::token_count(text);
+    if text.chars().all(|c| {
+        c.is_ascii()
+            && (c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || c.is_ascii_punctuation())
+    }) {
+        text.split_whitespace().count() > 32 || tokens > 32
+    } else {
+        text.chars().count() > 32 || tokens > 32
+    }
 }
 
 /// Detect image format from magic bytes.

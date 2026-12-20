@@ -280,17 +280,41 @@ pub(crate) fn pdf_page_sizes(data: &[u8]) -> Vec<Option<(f64, f64)>> {
     output
 }
 
+/// One positioned pass: text lines plus the pages that paint raster content.
+///
+/// `image_pages` covers inline images and Image XObjects (including images
+/// nested inside Form XObjects). A page that carries both a text layer and
+/// raster content is handed to OCR for the remaining body when one is
+/// configured; pages without text are reported separately by the caller.
+pub(crate) struct PositionedExtraction {
+    pub lines: Vec<PositionedLine>,
+    pub image_pages: std::collections::BTreeSet<u32>,
+}
+
+/// Extract every text line and record pages that paint images.
+pub(crate) fn try_extract_positioned(doc: &Document) -> crate::Result<PositionedExtraction> {
+    let cmap_dirs = super::pdf_render::ghostscript_cmap_dirs();
+    try_extract_positioned_with_cmap_dirs(doc, &cmap_dirs)
+}
+
 /// Extract every text line, rejecting unreadable page streams before indexing.
 pub fn try_extract_positioned_lines(doc: &Document) -> crate::Result<Vec<PositionedLine>> {
-    let cmap_dirs = super::pdf_render::ghostscript_cmap_dirs();
-    try_extract_positioned_lines_with_cmap_dirs(doc, &cmap_dirs)
+    Ok(try_extract_positioned(doc)?.lines)
 }
 
 fn try_extract_positioned_lines_with_cmap_dirs(
     doc: &Document,
     cmap_dirs: &[PathBuf],
 ) -> crate::Result<Vec<PositionedLine>> {
+    Ok(try_extract_positioned_with_cmap_dirs(doc, cmap_dirs)?.lines)
+}
+
+fn try_extract_positioned_with_cmap_dirs(
+    doc: &Document,
+    cmap_dirs: &[PathBuf],
+) -> crate::Result<PositionedExtraction> {
     let mut lines = Vec::new();
+    let mut image_pages = std::collections::BTreeSet::new();
     let resource_limit = super::pdf_stream::stream_limit_bytes();
     let mut remaining_text_bytes = resource_limit;
     let mut pages: Vec<(u32, lopdf::ObjectId)> = doc
@@ -302,19 +326,20 @@ fn try_extract_positioned_lines_with_cmap_dirs(
     for (number, page_id) in pages {
         // Capped decode (see `pdf_stream`): an inflated page stream must not decide how
         // much memory this process uses.
-        let content = super::pdf_stream::page_content_limited(
+        let (content, had_inline_image) = super::pdf_stream::page_content_limited(
             doc,
             page_id,
             super::pdf_stream::stream_limit_bytes(),
             &format!("PDF page {number} content"),
         )
         .and_then(|bytes| {
-            let (stripped, _) = super::pdf_inline::strip_inline_images(
+            let (stripped, had_inline_image) = super::pdf_inline::strip_inline_images(
                 &bytes,
                 &format!("PDF page {number} content"),
             )?;
-            lopdf::content::Content::decode(&stripped)
-                .map_err(|error| anyhow::anyhow!("PDF page {number}: {error}"))
+            let content = lopdf::content::Content::decode(&stripped)
+                .map_err(|error| anyhow::anyhow!("PDF page {number}: {error}"))?;
+            Ok((content, had_inline_image))
         })
         .map_err(|error| anyhow::anyhow!(
             "PDF page {number} text extraction failed: {error}. Repair or export an unencrypted PDF and upload it again, or select a configured OCR document parser and reparse. PDF 页面提取失败，请修复并重新导出上传，或配置 OCR 解析客户端后重新解析。"
@@ -344,6 +369,7 @@ fn try_extract_positioned_lines_with_cmap_dirs(
             page_resources: resources,
             forms: Vec::new(),
             depth: 0,
+            image_draw: false,
             remaining_bytes: resource_limit,
             remaining_operations: 1_000_000,
             text_budget: PdfTextBudget {
@@ -358,6 +384,9 @@ fn try_extract_positioned_lines_with_cmap_dirs(
             .map_err(|error| anyhow::anyhow!(
                 "PDF page {number} text extraction failed: {error}. Repair or export an unencrypted PDF with embedded fonts and upload it again, or select a configured OCR document parser and reparse. PDF 页面提取失败，请修复并嵌入字体重新导出上传，或配置 OCR 解析客户端后重新解析。"
             ))?;
+        if interpreter.image_draw || had_inline_image {
+            image_pages.insert(number);
+        }
         drop(interpreter);
         drop(state);
         drop(content);
@@ -378,7 +407,7 @@ fn try_extract_positioned_lines_with_cmap_dirs(
         remaining_text_bytes = remaining_text_bytes.checked_sub(cost).ok_or_else(|| anyhow::anyhow!("PDF page {number} position metadata exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES document budget. Split or export a smaller PDF and upload it again."))?;
         lines.extend(page_lines);
     }
-    Ok(lines)
+    Ok(PositionedExtraction { lines, image_pages })
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +655,12 @@ struct State {
     text: TextState,
     tm: Matrix,
     tlm: Matrix,
+    /// Active device-space clip, or `None` for an unbounded page.
+    clip: Option<ClipRect>,
+    /// Bounding box of the path being constructed, in device space.
+    path: Option<ClipRect>,
+    /// A `W`/`W*` clip operator is waiting for the next path-painting operator.
+    pending_clip: bool,
 }
 
 impl Default for State {
@@ -638,6 +673,9 @@ impl Default for State {
             },
             tm: Matrix::IDENTITY,
             tlm: Matrix::IDENTITY,
+            clip: None,
+            path: None,
+            pending_clip: false,
         }
     }
 }
@@ -680,6 +718,72 @@ fn operand_matrix(operands: &[Object]) -> Option<Matrix> {
     ))
 }
 
+/// Axis-aligned device-space clip rectangle (PDF points).
+///
+/// Clips share the device space of text run boxes, so Form `/BBox` clipping and
+/// clipping paths (`W`/`W*` + a path-painting operator) use one intersection
+/// test. Curved or rotated clip paths are represented by the bounding box of
+/// their transformed points: that keeps more text than the exact path would,
+/// never dropping text that a viewport would paint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipRect {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl ClipRect {
+    fn point(x: f64, y: f64) -> Self {
+        ClipRect {
+            min_x: x,
+            min_y: y,
+            max_x: x,
+            max_y: y,
+        }
+    }
+
+    fn add_point(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn is_empty(self) -> bool {
+        self.min_x >= self.max_x || self.min_y >= self.max_y
+    }
+
+    fn intersect(self, other: ClipRect) -> ClipRect {
+        ClipRect {
+            min_x: self.min_x.max(other.min_x),
+            min_y: self.min_y.max(other.min_y),
+            max_x: self.max_x.min(other.max_x),
+            max_y: self.max_y.min(other.max_y),
+        }
+    }
+}
+
+fn intersect_clip(current: Option<ClipRect>, bounds: ClipRect) -> ClipRect {
+    match current {
+        Some(current) => current.intersect(bounds),
+        None => bounds,
+    }
+}
+
+fn add_path_point(path: &mut Option<ClipRect>, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    match path {
+        Some(path) => path.add_point(x, y),
+        None => *path = Some(ClipRect::point(x, y)),
+    }
+}
+
 struct PdfTextBudget<'a> {
     limit: u64,
     font_mapping_bytes: u64,
@@ -695,6 +799,8 @@ struct ContentInterpreter<'a> {
     page_resources: Option<&'a Dictionary>,
     forms: Vec<lopdf::ObjectId>,
     depth: usize,
+    /// Set when an Image XObject is painted on the page or inside a Form.
+    image_draw: bool,
     remaining_bytes: u64,
     remaining_operations: usize,
     text_budget: PdfTextBudget<'a>,
@@ -755,7 +861,12 @@ impl ContentInterpreter<'_> {
         let stream = deref(self.doc, object)
             .ok_or_else(|| anyhow::anyhow!("PDF XObject reference cannot be resolved"))?
             .as_stream()?;
-        if stream.dict.get(b"Subtype")?.as_name()? != b"Form" {
+        let subtype = stream.dict.get(b"Subtype")?.as_name()?;
+        if subtype == b"Image" {
+            self.image_draw = true;
+            return Ok(());
+        }
+        if subtype != b"Form" {
             return Ok(());
         }
         let id = object.as_reference().ok();
@@ -772,7 +883,11 @@ impl ContentInterpreter<'_> {
             "PDF Form content",
         )?;
         self.remaining_bytes -= bytes.len() as u64;
-        let (stripped, _) = super::pdf_inline::strip_inline_images(&bytes, "PDF Form content")?;
+        let (stripped, had_inline_image) =
+            super::pdf_inline::strip_inline_images(&bytes, "PDF Form content")?;
+        if had_inline_image {
+            self.image_draw = true;
+        }
         let content = lopdf::content::Content::decode(&stripped)?;
         drop(stripped);
         drop(bytes);
@@ -794,6 +909,40 @@ impl ContentInterpreter<'_> {
             let matrix = operand_matrix(values)
                 .ok_or_else(|| anyhow::anyhow!("PDF Form Matrix must contain six numbers"))?;
             form_state.ctm = matrix.mul(form_state.ctm);
+        }
+        // A Form's content is clipped to its `/BBox` (transformed by `/Matrix`
+        // and the current CTM) for the duration of the Form invocation.
+        if let Ok(value) = stream.dict.get(b"BBox") {
+            let values = deref(self.doc, value)
+                .ok_or_else(|| anyhow::anyhow!("PDF Form BBox reference cannot be resolved"))?
+                .as_array()?;
+            if values.len() != 4 {
+                anyhow::bail!("PDF Form BBox must contain four numbers");
+            }
+            let numbers: Vec<f64> = values
+                .iter()
+                .map(|value| deref(self.doc, value).and_then(as_number))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| anyhow::anyhow!("PDF Form BBox must contain four numbers"))?;
+            if !numbers.iter().all(|value| value.is_finite()) {
+                anyhow::bail!("PDF Form BBox must contain four numbers");
+            }
+            let [x0, y0, x1, y1] = [numbers[0], numbers[1], numbers[2], numbers[3]];
+            let (left, right) = (x0.min(x1), x0.max(x1));
+            let (bottom, top) = (y0.min(y1), y0.max(y1));
+            let mut bounds: Option<ClipRect> = None;
+            for (x, y) in [
+                (left, bottom),
+                (right, bottom),
+                (right, top),
+                (left, top),
+            ] {
+                let (device_x, device_y) = form_state.ctm.apply(x, y);
+                add_path_point(&mut bounds, device_x, device_y);
+            }
+            if let Some(bounds) = bounds {
+                form_state.clip = Some(intersect_clip(form_state.clip, bounds));
+            }
         }
         // Form execution implicitly saves and restores the caller's graphics state.
         if let Some(id) = id {
@@ -832,6 +981,70 @@ fn apply_operation(
             if let Some(matrix) = operand_matrix(operands) {
                 state.ctm = matrix.mul(state.ctm);
             }
+        }
+        // Path construction: the bounding box of every transformed point is
+        // enough for conservative clip handling (`re` rectangles stay exact).
+        "m" | "l" => {
+            if let (Some(x), Some(y)) = (operand_number(operands, 0), operand_number(operands, 1))
+            {
+                let (device_x, device_y) = state.ctm.apply(x, y);
+                add_path_point(&mut state.path, device_x, device_y);
+            }
+        }
+        "c" => {
+            for pair in [(0, 1), (2, 3), (4, 5)] {
+                if let (Some(x), Some(y)) = (
+                    operand_number(operands, pair.0),
+                    operand_number(operands, pair.1),
+                ) {
+                    let (device_x, device_y) = state.ctm.apply(x, y);
+                    add_path_point(&mut state.path, device_x, device_y);
+                }
+            }
+        }
+        "v" | "y" => {
+            for pair in [(0, 1), (2, 3)] {
+                if let (Some(x), Some(y)) = (
+                    operand_number(operands, pair.0),
+                    operand_number(operands, pair.1),
+                ) {
+                    let (device_x, device_y) = state.ctm.apply(x, y);
+                    add_path_point(&mut state.path, device_x, device_y);
+                }
+            }
+        }
+        "re" => {
+            if let (Some(x), Some(y), Some(width), Some(height)) = (
+                operand_number(operands, 0),
+                operand_number(operands, 1),
+                operand_number(operands, 2),
+                operand_number(operands, 3),
+            ) {
+                for (corner_x, corner_y) in [
+                    (x, y),
+                    (x + width, y),
+                    (x + width, y + height),
+                    (x, y + height),
+                ] {
+                    let (device_x, device_y) = state.ctm.apply(corner_x, corner_y);
+                    add_path_point(&mut state.path, device_x, device_y);
+                }
+            }
+        }
+        "h" => {}
+        "W" | "W*" => {
+            if state.path.is_some() {
+                state.pending_clip = true;
+            }
+        }
+        "n" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+            if state.pending_clip
+                && let Some(path) = state.path
+            {
+                state.clip = Some(intersect_clip(state.clip, path));
+            }
+            state.pending_clip = false;
+            state.path = None;
         }
         "BT" => {
             state.tm = Matrix::IDENTITY;
@@ -1067,6 +1280,28 @@ fn show_text(
             .all(|value| value.is_finite()),
         "PDF font metrics or text transform produced non-finite coordinates"
     );
+    let (min_x, max_x, min_y, max_y) = match state.clip {
+        Some(clip) => {
+            if clip.is_empty()
+                || min_x >= clip.max_x
+                || max_x <= clip.min_x
+                || min_y >= clip.max_y
+                || max_y <= clip.min_y
+            {
+                // Clipped text still advances the text matrix for the operators
+                // that follow.
+                state.tm = Matrix::translate(advance, 0.0).mul(state.tm);
+                return Ok(());
+            }
+            (
+                min_x.max(clip.min_x),
+                max_x.min(clip.max_x),
+                min_y.max(clip.min_y),
+                max_y.min(clip.max_y),
+            )
+        }
+        None => (min_x, max_x, min_y, max_y),
+    };
     let run_cost = text.capacity() as u64 + 2 * std::mem::size_of::<Run>() as u64;
     budget.run_bytes = budget.run_bytes.checked_sub(run_cost).ok_or_else(|| {
         anyhow::anyhow!("PDF positioned text exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES page budget")

@@ -4,6 +4,7 @@
 //! This is the main entry point for document processing.
 
 use crate::chunk::{self, ChunkStrategy};
+use crate::common::constants::ParseMethod;
 use crate::embed::Embedder;
 use crate::parser;
 use crate::parser::Parse;
@@ -74,6 +75,9 @@ pub struct Pipeline {
     /// 0-based half-open PDF parse range `[from_page, to_page)` matching
     /// RAGFlow task `from_page`/`to_page`; `MAXIMUM_PAGE_NUMBER` is whole doc.
     page_range: (usize, usize),
+    /// Explicit RAGFlow `parse_method` override for the external PDF adapters.
+    /// `None` derives the value from `config.chunk_method`.
+    parse_method: Option<ParseMethod>,
     chunker: Box<dyn ChunkStrategy>,
     embedder: Option<Box<dyn Embedder>>,
     store: Option<ZvecStore>,
@@ -98,6 +102,7 @@ impl Pipeline {
             chunker: chunk::chunker_for(&config),
             config,
             page_range: (0, crate::common::constants::MAXIMUM_PAGE_NUMBER as usize),
+            parse_method: None,
             embedder: None,
             store: None,
             ocr: None,
@@ -128,6 +133,16 @@ impl Pipeline {
     /// document-global page numbers.
     pub fn with_page_range(mut self, from_page: usize, to_page: usize) -> Self {
         self.page_range = (from_page, to_page);
+        self
+    }
+
+    /// Override the RAGFlow `parse_method` passed to the external PDF
+    /// adapters (Docling / MinerU / Mistral OCR / SoMark / OpenDataLoader).
+    /// By default it follows `config.chunk_method`: `manual` -> `manual`,
+    /// `paper` -> `paper`, MinerU with `naive` -> `naive`, otherwise `raw`.
+    /// Pass [`ParseMethod::Pipeline`] for the flow `Parser` contract.
+    pub fn with_parse_method(mut self, parse_method: ParseMethod) -> Self {
+        self.parse_method = Some(parse_method);
         self
     }
 
@@ -469,6 +484,13 @@ impl Pipeline {
     }
 
     async fn parse_document(&self, name: &str, mime: &str, data: &[u8]) -> Result<crate::Document> {
+        let parse_method = self.parse_method.unwrap_or_else(|| {
+            crate::parser_config::parse_method_for_chunk_method(&self.config.chunk_method)
+        });
+        // `rag/app/naive.py` passes `parse_method="naive"` only to MinerU.
+        let mineru_parse_method = self.parse_method.unwrap_or_else(|| {
+            crate::parser_config::mineru_parse_method_for_chunk_method(&self.config.chunk_method)
+        });
         // Email has its own wire format; other domain transforms run after extraction.
         if mime == "message/rfc822" {
             return crate::app_parsers::EmailParser::new().parse(name, data);
@@ -485,7 +507,7 @@ impl Pipeline {
             let options =
                 crate::parser::somark::SoMarkRequestOptions::from_parser_config(&self.config);
             let output = client
-                .parse_pdf(name, data, Some(&options))
+                .parse_pdf_with_method(name, data, Some(&options), parse_method)
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("SoMark parsing failed for {name}: {error}. {guidance}")
@@ -498,6 +520,7 @@ impl Pipeline {
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
             );
+            crate::parser::docling::attach_pdf_outline(&mut document, name, data);
             return Ok(document);
         }
 
@@ -514,7 +537,7 @@ impl Pipeline {
                 )
             })?;
             let output = client
-                .parse_pdf(
+                .parse_pdf_with_method(
                     name,
                     data,
                     self.page_range
@@ -525,6 +548,7 @@ impl Pipeline {
                         .1
                         .min(crate::parser::mistral_ocr::MAXIMUM_PAGE_NUMBER as usize)
                         as u32,
+                    parse_method,
                 )
                 .await
                 .map_err(|error| {
@@ -538,6 +562,7 @@ impl Pipeline {
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
             );
+            crate::parser::docling::attach_pdf_outline(&mut document, name, data);
             return Ok(document);
         }
 
@@ -596,7 +621,7 @@ impl Pipeline {
                         )
                     })?;
             let mut output = client
-                .parse_pdf(name, data, &options)
+                .parse_pdf_with_method(name, data, &options, mineru_parse_method)
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("MinerU parsing failed for {name}: {error}. {guidance}")
@@ -646,6 +671,7 @@ impl Pipeline {
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
             );
+            crate::parser::docling::attach_pdf_outline(&mut document, name, data);
             return Ok(document);
         }
 
@@ -662,7 +688,7 @@ impl Pipeline {
                 );
             }
             let output = client
-                .parse_pdf(
+                .parse_pdf_with_method(
                     name,
                     data,
                     &crate::parser::opendataloader::OpenDataLoaderOptions {
@@ -670,6 +696,7 @@ impl Pipeline {
                         image_output: self.config.opendataloader_image_output.clone(),
                         sanitize: self.config.opendataloader_sanitize,
                     },
+                    parse_method,
                 )
                 .await
                 .map_err(|error| {
@@ -680,6 +707,7 @@ impl Pipeline {
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
             );
+            crate::parser::docling::attach_pdf_outline(&mut document, name, data);
             return Ok(document);
         }
 
@@ -693,9 +721,12 @@ impl Pipeline {
                         "Docling availability check failed. Check DOCLING_SERVER_URL, DOCLING_API_KEY (if authentication is required), and access to /health, /openapi.json, /docs or /v1/convert/source from RayRAG, then reparse. 请检查 Docling 客户端地址、密钥及服务连接，修复后重新解析。"
                     );
                 }
-                let mut output = client.parse_file(name, data).await.map_err(|error| {
-                    anyhow::anyhow!("Docling parsing failed for {name}: {error}. {guidance}")
-                })?;
+                let mut output = client
+                    .parse_file_with_method(name, data, parse_method)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("Docling parsing failed for {name}: {error}. {guidance}")
+                    })?;
                 if mime == "application/pdf" {
                     output.content = self
                         .enrich_pdf_image_sections(name, data, output.content)
@@ -722,7 +753,11 @@ impl Pipeline {
                 %mime,
                 "Docling layout: using the embedded Rust Docling converter"
             );
-            match crate::parser::docling::DoclingParser::new().parse(name, data) {
+            match crate::parser::docling::DoclingParser::new().parse_with_method(
+                name,
+                data,
+                parse_method,
+            ) {
                 Ok(mut document) => {
                     if mime == "application/pdf" {
                         document.content = self
@@ -772,29 +807,20 @@ impl Pipeline {
         }
 
         if is_paddleocr_layout(&self.config.layout_recognize)
-            && (crate::ocr::supports_ocr(mime) || mime == "application/pdf")
+            && mime == "application/pdf"
         {
-            let guidance = "Configure RAYRAG_OCR_PROVIDER=paddleocr, PADDLEOCR_BASE_URL, PADDLEOCR_ACCESS_TOKEN (if required) and PADDLEOCR_ALGORITHM, verify the client connection and model availability, then reparse. 请配置 PaddleOCR 客户端地址、访问令牌和算法模型，检查服务连接后重新解析。";
             let ocr = self.ocr.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "PaddleOCR layout requested but RAYRAG_OCR_PROVIDER=paddleocr is not configured. {guidance}"
+                    "PaddleOCR layout requested but RAYRAG_OCR_PROVIDER=paddleocr is not configured. {PADDLEOCR_LAYOUT_GUIDANCE}"
                 )
             })?;
             let text = ocr.ocr_file(name, data).await.map_err(|error| {
-                anyhow::anyhow!("PaddleOCR parsing failed for {name}: {error}. {guidance}")
+                anyhow::anyhow!("PaddleOCR parsing failed for {name}: {error}. {PADDLEOCR_LAYOUT_GUIDANCE}")
             })?;
             if text.trim().is_empty() {
-                anyhow::bail!("PaddleOCR returned no text for {name}. {guidance}");
+                anyhow::bail!("PaddleOCR returned no text for {name}. {PADDLEOCR_LAYOUT_GUIDANCE}");
             }
-            let content = if crate::ocr::supports_ocr(mime) {
-                format!(
-                    "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: PaddleOCR]\n{}\n<!--IMAGE_END-->\n",
-                    text.trim()
-                )
-            } else {
-                text
-            };
-            return Ok(parser::new_document(name, content, mime, data.len()));
+            return Ok(parser::new_document(name, text, mime, data.len()));
         }
 
         // 视频（上游 `rag/app/picture.py` VIDEO_EXTS）：ffmpeg 抽帧 + 视觉模型
@@ -853,9 +879,38 @@ impl Pipeline {
             None
         };
         if crate::ocr::supports_ocr(mime) {
+            let paddleocr_layout = is_paddleocr_layout(&self.config.layout_recognize);
             let mut ocr_text: Option<String> = None;
             let mut ocr_failure: Option<String> = None;
-            if let Some(ocr) = &self.ocr {
+            if paddleocr_layout {
+                // Upstream `picture.py _try_paddleocr_image` attempts
+                // PaddleOCR for images first and falls back to local OCR / CV
+                // when it is unconfigured, fails or returns no text. RayRAG's
+                // fallback continues in this branch, never failing before the
+                // vision model/configuration guidance has been tried.
+                match self.ocr.as_ref() {
+                    Some(ocr) => match ocr.ocr_file(name, data).await {
+                        Ok(text) if !text.trim().is_empty() => {
+                            ocr_text = Some(text.trim().to_string());
+                        }
+                        Ok(_) => {
+                            ocr_failure = Some(format!(
+                                "PaddleOCR returned no text for {name}. {PADDLEOCR_LAYOUT_GUIDANCE}"
+                            ));
+                        }
+                        Err(error) => {
+                            ocr_failure = Some(format!(
+                                "PaddleOCR parsing failed for {name}: {error}. {PADDLEOCR_LAYOUT_GUIDANCE}"
+                            ));
+                        }
+                    },
+                    None => {
+                        ocr_failure = Some(format!(
+                            "PaddleOCR layout requested but RAYRAG_OCR_PROVIDER=paddleocr is not configured. {PADDLEOCR_LAYOUT_GUIDANCE}"
+                        ));
+                    }
+                }
+            } else if let Some(ocr) = &self.ocr {
                 match ocr.ocr(data).await {
                     Ok(text) if !text.trim().is_empty() => {
                         ocr_text = Some(text.trim().to_string());
@@ -864,31 +919,25 @@ impl Pipeline {
                     Err(error) => ocr_failure = Some(format!("OCR request failed: {error}")),
                 }
             }
-            let long_enough = match ocr_text.as_deref() {
-                Some(text) => {
-                    let tokens = crate::chunk::token_count(text);
-                    if text.chars().all(|c| {
-                        c.is_ascii()
-                            && (c.is_ascii_alphanumeric()
-                                || c.is_ascii_whitespace()
-                                || c.is_ascii_punctuation())
-                    }) {
-                        text.split_whitespace().count() > 32 || tokens > 32
-                    } else {
-                        text.chars().count() > 32 || tokens > 32
-                    }
-                }
-                None => false,
+            let long_enough = ocr_text
+                .as_deref()
+                .is_some_and(crate::parser::figure::ocr_text_is_long_enough);
+            let ocr_layout = if paddleocr_layout {
+                "PaddleOCR"
+            } else {
+                "VisionLLM"
             };
             if let Some(text) = ocr_text.as_deref()
                 && long_enough
             {
-                return Ok(parser::new_document(
-                    name,
-                    format!("<!--IMAGE_START-->\n{text}\n<!--IMAGE_END-->\n"),
-                    mime,
-                    data.len(),
-                ));
+                let content = if paddleocr_layout {
+                    format!(
+                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: PaddleOCR]\n{text}\n<!--IMAGE_END-->\n"
+                    )
+                } else {
+                    format!("<!--IMAGE_START-->\n{text}\n<!--IMAGE_END-->\n")
+                };
+                return Ok(parser::new_document(name, content, mime, data.len()));
             }
             let mut vision_text: Option<String> = None;
             if let Some(vision) = &self.vision {
@@ -918,7 +967,7 @@ impl Pipeline {
             if let Some(vision) = vision_text {
                 let content = match ocr_text {
                     Some(ocr) => format!(
-                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{ocr}\n{vision}\n<!--IMAGE_END-->\n"
+                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: {ocr_layout}]\n{ocr}\n{vision}\n<!--IMAGE_END-->\n"
                     ),
                     None => format!(
                         "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{vision}\n<!--IMAGE_END-->\n"
@@ -927,12 +976,14 @@ impl Pipeline {
                 return Ok(parser::new_document(name, content, mime, data.len()));
             }
             if let Some(ocr) = ocr_text {
-                return Ok(parser::new_document(
-                    name,
-                    format!("<!--IMAGE_START-->\n{ocr}\n<!--IMAGE_END-->\n"),
-                    mime,
-                    data.len(),
-                ));
+                let content = if paddleocr_layout {
+                    format!(
+                        "<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: PaddleOCR]\n{ocr}\n<!--IMAGE_END-->\n"
+                    )
+                } else {
+                    format!("<!--IMAGE_START-->\n{ocr}\n<!--IMAGE_END-->\n")
+                };
+                return Ok(parser::new_document(name, content, mime, data.len()));
             }
             if let Some(ocr_failure) = ocr_failure {
                 let vision_detail = vision_failure.as_deref().map_or(String::new(), |failure| {
@@ -1293,6 +1344,8 @@ fn is_paddleocr_layout(layout_recognize: &str) -> bool {
     let normalized = layout_recognize.trim().to_ascii_lowercase();
     normalized == "paddleocr" || normalized.ends_with("@paddleocr")
 }
+
+const PADDLEOCR_LAYOUT_GUIDANCE: &str = "Configure RAYRAG_OCR_PROVIDER=paddleocr, PADDLEOCR_BASE_URL, PADDLEOCR_ACCESS_TOKEN (if required) and PADDLEOCR_ALGORITHM, verify the client connection and model availability, then reparse. 请配置 PaddleOCR 客户端地址、访问令牌和算法模型，检查服务连接后重新解析。";
 
 fn is_opendataloader_layout(layout_recognize: &str) -> bool {
     let normalized = layout_recognize.trim().to_ascii_lowercase();

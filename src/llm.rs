@@ -776,6 +776,190 @@ fn baidu_chat_url(root: &str, model: &str) -> String {
     )
 }
 
+/// Generated fallback ids for BaiduYiyan `function_call` responses must stay
+/// unique across tool rounds so history mapping never confuses two calls.
+fn next_baidu_call_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "baidu_call_{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// Convert OpenAI-style function tool definitions to WenxinWorkshop `functions`
+/// entries (`{name, description, parameters}` without the `function` wrapper).
+fn baidu_tool_functions(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            let name = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            let description = function
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let parameters = function
+                .get("parameters")
+                .cloned()
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            Some(serde_json::json!({
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }))
+        })
+        .collect()
+}
+
+/// Build WenxinWorkshop `messages` for a tool round. Assistant `tool_calls`
+/// become the `function_call` history entry ERNIE expects, and `tool` results
+/// become `role: "function"` messages named after the called function.
+fn baidu_tool_messages(messages: &[ToolChatMessage]) -> (String, Vec<serde_json::Value>) {
+    let mut system = String::new();
+    let mut chat_messages = Vec::new();
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for message in messages {
+        let role = message.role.trim().to_ascii_lowercase();
+        let content = message.content.as_deref().unwrap_or_default();
+        match role.as_str() {
+            "system" | "developer" => {
+                if system.is_empty() && !content.trim().is_empty() {
+                    system = content.to_string();
+                }
+            }
+            "assistant" | "model" => {
+                if message.tool_calls.is_empty() {
+                    chat_messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": content,
+                    }));
+                    continue;
+                }
+                let mut first = true;
+                for call in &message.tool_calls {
+                    if !call.id.is_empty() {
+                        call_names.insert(call.id.clone(), call.function.name.clone());
+                    }
+                    let call_content = if first && !content.is_empty() {
+                        serde_json::Value::String(content.to_string())
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    first = false;
+                    chat_messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": call_content,
+                        "function_call": {
+                            "name": call.function.name,
+                            "arguments": call.function.arguments,
+                        },
+                    }));
+                }
+            }
+            "tool" | "function" => {
+                let call_id = message.tool_call_id.clone().unwrap_or_default();
+                let name = call_names
+                    .get(&call_id)
+                    .cloned()
+                    .or_else(|| (!call_id.is_empty()).then(|| call_id.clone()))
+                    .unwrap_or_else(|| "function".to_string());
+                chat_messages.push(serde_json::json!({
+                    "role": "function",
+                    "name": name,
+                    "content": content,
+                }));
+            }
+            _ => {
+                chat_messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": content,
+                }));
+            }
+        }
+    }
+    (system, chat_messages)
+}
+
+/// WenxinWorkshop native function-calling request body. Mirrors
+/// `baidu_chat_request_body` (system hoisted, `max_tokens` removed, penalty
+/// merged into `penalty_score`) and adds `functions` when tools are supplied.
+fn build_baidu_tool_request_body(
+    messages: &[ToolChatMessage],
+    tools: &[serde_json::Value],
+    generation: GenerationParams,
+) -> serde_json::Value {
+    let (system, chat_messages) = baidu_tool_messages(messages);
+    let mut body = serde_json::json!({
+        "messages": chat_messages,
+        "temperature": generation.temperature,
+        "top_p": generation.top_p,
+        "penalty_score": ((generation.presence_penalty + generation.frequency_penalty) / 2.0) + 1.0,
+    });
+    if !system.is_empty() {
+        body["system"] = serde_json::Value::String(system);
+    }
+    let functions = baidu_tool_functions(tools);
+    if !functions.is_empty() {
+        body["functions"] = serde_json::Value::Array(functions);
+    }
+    body
+}
+
+/// Parse a WenxinWorkshop function-calling response: `function_call`
+/// (`name`/`arguments`/`thoughts`) becomes a single OpenAI-style tool call, and
+/// `usage` is forwarded as exact provider token accounting.
+fn parse_baidu_tool_chat_completion(json: &serde_json::Value) -> Result<ToolChatCompletion> {
+    let result_present = json.get("result").is_some_and(|value| value.is_string());
+    let content = json
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(function_call) = json
+        .get("function_call")
+        .and_then(serde_json::Value::as_object)
+    {
+        let name = function_call
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !name.is_empty() {
+            let arguments = match function_call.get("arguments") {
+                Some(serde_json::Value::String(arguments)) => arguments.clone(),
+                Some(serde_json::Value::Null) | None => "{}".to_string(),
+                Some(arguments) => arguments.to_string(),
+            };
+            tool_calls.push(ToolCall {
+                id: next_baidu_call_id(),
+                kind: "function".into(),
+                function: ToolFunctionCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            });
+        }
+    }
+    if !result_present && tool_calls.is_empty() {
+        anyhow::bail!(
+            "BaiduYiyan chat response does not contain result or function_call. {BAIDU_CHAT_GUIDANCE}"
+        );
+    }
+    Ok(ToolChatCompletion {
+        content,
+        tool_calls,
+        usage: parse_token_usage(json),
+    })
+}
+
 const VERTEX_CHAT_GUIDANCE: &str =
     "Check the Google Cloud project id, region, service account key permissions (Vertex AI User / aiplatform.endpoints.predict) and network access, then retry.";
 
@@ -4998,6 +5182,53 @@ impl LlmClient {
         Ok(full)
     }
 
+    /// BaiduYiyan native function calling via WenxinWorkshop (qianfan
+    /// `ChatCompletion.do(..., functions=...)`): AK/SK OAuth token or plain
+    /// access token, POST `/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/{model}`.
+    /// The response carries `function_call: {name, arguments, thoughts}` plus
+    /// `result`/`usage`; follow-up turns send the assistant `function_call` entry
+    /// and a `function` message named after the called function, as ERNIE expects.
+    async fn baidu_tool_completion(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        generation: GenerationParams,
+    ) -> Result<ToolChatCompletion> {
+        let root = baidu_chat_root(&self.config.api_base);
+        let token = self.baidu_chat_access_token(&root).await?;
+        let url = baidu_chat_url(&root, &self.config.model);
+        let body = build_baidu_tool_request_body(messages, tools, generation);
+        let response = self
+            .client
+            .post(&url)
+            .query(&[("access_token", token.as_str())])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "BaiduYiyan chat request failed: {}. {BAIDU_CHAT_GUIDANCE}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            response,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "BaiduYiyan chat API",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "BaiduYiyan chat response could not be read as JSON (HTTP {status}): {error}. {BAIDU_CHAT_GUIDANCE}"
+            )
+        })?;
+        if let Some(error) = Self::baidu_chat_api_error(status, &json) {
+            anyhow::bail!("{error}");
+        }
+        parse_baidu_tool_chat_completion(&json)
+    }
+
     async fn vertex_access_token(&self, key: &VertexChatKey) -> Result<String> {
         if let Some(service) = key.service_account.as_ref() {
             return self.vertex_service_account_access_token(service).await;
@@ -6297,9 +6528,9 @@ impl LlmClient {
                     .await;
             }
             ChatProtocol::BaiduYiyan => {
-                anyhow::bail!(
-                    "BaiduYiyan chat models do not support native tool calling. Use an OpenAI-compatible, Anthropic, OpenAI Responses or AWS Bedrock provider for tools. {BAIDU_CHAT_GUIDANCE}"
-                );
+                return self
+                    .baidu_tool_completion(messages, tools, generation)
+                    .await;
             }
             ChatProtocol::Vertex => {
                 return self

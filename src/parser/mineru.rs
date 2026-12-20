@@ -7,6 +7,7 @@
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
+use crate::common::constants::ParseMethod;
 use crate::parser::pdf_render::{CROP_RENDER_DPI, POINTS_PER_INCH, PdfRenderer, TagPosition};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -320,9 +321,17 @@ pub struct MinerUImage {
 pub struct MinerUOutput {
     pub content: String,
     pub structured: bool,
+    /// Number of text sections emitted by `_transfer_to_sections`.
     pub block_count: usize,
     /// Image/chart resources aligned with the image markers in `content`.
     pub images: Vec<MinerUImage>,
+    /// Media sections routed through the `_transfer_to_tables` equivalent
+    /// when `parse_method` is `naive`/`manual`/`paper` (tables when
+    /// `table_enable`, plus every image/chart). `raw`/`pipeline` keep media in
+    /// `content` in source order and leave this empty. `content` always
+    /// contains the text sections followed by these media sections so image
+    /// marker indices and position tags stay aligned.
+    pub tables: Vec<String>,
 }
 
 /// HTTP client supporting both fixed RAGFlow MinerU service protocols.
@@ -397,6 +406,22 @@ impl MinerUClient {
         data: &[u8],
         options: &MinerURequestOptions,
     ) -> Result<MinerUOutput> {
+        self.parse_pdf_with_method(file_name, data, options, ParseMethod::Raw)
+            .await
+    }
+
+    /// Parse one PDF with RAGFlow's `parse_method` section contract. The
+    /// `naive`/`manual`/`paper` callers exclude images/charts and tables
+    /// (when `table_enable`) from text sections and receive them separately in
+    /// [`MinerUOutput::tables`]; `manual`/`pipeline`/`paper` also carry layout
+    /// types.
+    pub async fn parse_pdf_with_method(
+        &self,
+        file_name: &str,
+        data: &[u8],
+        options: &MinerURequestOptions,
+        parse_method: ParseMethod,
+    ) -> Result<MinerUOutput> {
         if data.is_empty() {
             anyhow::bail!("MinerU PDF content is empty");
         }
@@ -464,12 +489,13 @@ impl MinerUClient {
 
         if content_type.starts_with("application/zip") {
             let page_sizes = super::pdf_text::pdf_page_sizes(data);
-            let mut output = output_from_zip(
+            let mut output = output_from_zip_with_method(
                 &body,
                 &upload_name,
                 options.table_enable,
                 &page_sizes,
                 options.page_from,
+                parse_method,
             )?;
             // Upstream `__images__` renders every page at 72 DPI so image
             // blocks can be cropped even when the ZIP carries no readable
@@ -503,6 +529,7 @@ impl MinerUClient {
             structured: false,
             block_count: 0,
             images: Vec::new(),
+            tables: Vec::new(),
         })
     }
 
@@ -593,6 +620,24 @@ fn output_from_zip(
     table_enable: bool,
     page_sizes: &[Option<(f64, f64)>],
     page_from: usize,
+) -> Result<MinerUOutput> {
+    output_from_zip_with_method(
+        body,
+        upload_name,
+        table_enable,
+        page_sizes,
+        page_from,
+        ParseMethod::Raw,
+    )
+}
+
+fn output_from_zip_with_method(
+    body: &[u8],
+    upload_name: &str,
+    table_enable: bool,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+    parse_method: ParseMethod,
 ) -> Result<MinerUOutput> {
     let mut archive = zip::ZipArchive::new(Cursor::new(body))
         .map_err(|error| anyhow::anyhow!("MinerU ZIP decode: {error}"))?;
@@ -708,11 +753,25 @@ fn output_from_zip(
             images.insert(base_name.to_owned(), bytes);
         }
     }
-    convert_content_list_with_images_sized(outputs, table_enable, &images, page_sizes, page_from)
+    convert_content_list_with_images_sized_and_method(
+        outputs,
+        table_enable,
+        &images,
+        page_sizes,
+        page_from,
+        parse_method,
+    )
 }
 
 fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUOutput> {
-    convert_content_list_with_images(outputs, table_enable, &HashMap::new())
+    convert_content_list_with_images_sized_and_method(
+        outputs,
+        table_enable,
+        &HashMap::new(),
+        &[],
+        0,
+        ParseMethod::Raw,
+    )
 }
 
 /// Position tags attached to `<!--IMAGE_START-->...<!--IMAGE_END-->` sections,
@@ -846,7 +905,14 @@ fn convert_content_list_with_images(
     table_enable: bool,
     image_bytes: &HashMap<String, Vec<u8>>,
 ) -> Result<MinerUOutput> {
-    convert_content_list_with_images_sized(outputs, table_enable, image_bytes, &[], 0)
+    convert_content_list_with_images_sized_and_method(
+        outputs,
+        table_enable,
+        image_bytes,
+        &[],
+        0,
+        ParseMethod::Raw,
+    )
 }
 
 fn convert_content_list_with_images_sized(
@@ -856,9 +922,45 @@ fn convert_content_list_with_images_sized(
     page_sizes: &[Option<(f64, f64)>],
     page_from: usize,
 ) -> Result<MinerUOutput> {
+    convert_content_list_with_images_sized_and_method(
+        outputs,
+        table_enable,
+        image_bytes,
+        page_sizes,
+        page_from,
+        ParseMethod::Raw,
+    )
+}
+
+/// Typed-section prefix for `manual`/`pipeline`/`paper` callers, mirroring
+/// upstream `_transfer_to_sections`: `manual`/`pipeline` emit
+/// `(section, type, tag)` and `paper` emits `(section + tag, type)`; all three
+/// carry the layout type, which RayRAG serializes as a `[type] ` prefix.
+fn mineru_typed_prefix(parse_method: ParseMethod, layout_type: &str) -> String {
+    match parse_method {
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper => {
+            format!("[{layout_type}] ")
+        }
+        _ => String::new(),
+    }
+}
+
+fn convert_content_list_with_images_sized_and_method(
+    outputs: &[Value],
+    table_enable: bool,
+    image_bytes: &HashMap<String, Vec<u8>>,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+    parse_method: ParseMethod,
+) -> Result<MinerUOutput> {
     let mut blocks = Vec::new();
+    let mut tables = Vec::new();
     let mut images = Vec::new();
     let mut image_markers = 0usize;
+    // `_transfer_to_sections` routes image/chart blocks and table blocks (when
+    // table extraction is enabled) through `_transfer_to_tables` for the
+    // naive/manual/paper callers instead of the text-section list.
+    let excludes_media = parse_method.excludes_media();
     for output in outputs {
         let content_type = output
             .get("type")
@@ -957,11 +1059,21 @@ fn convert_content_list_with_images_sized(
         {
             continue;
         }
+        let media_excluded = excludes_media
+            && (matches!(content_type, "image" | "chart")
+                || (content_type == "table" && table_enable));
         match marker {
             Some("table") => {
-                blocks.push(format!(
-                    "<!--TABLE_START-->\n{section}{tag}\n<!--TABLE_END-->"
-                ))
+                if media_excluded {
+                    tables.push(format!(
+                        "<!--TABLE_START-->\n{section}{tag}\n<!--TABLE_END-->"
+                    ));
+                } else {
+                    blocks.push(format!(
+                        "<!--TABLE_START-->\n{}{section}{tag}\n<!--TABLE_END-->",
+                        mineru_typed_prefix(parse_method, "table")
+                    ));
+                }
             }
             Some("image") => {
                 let marker_index = image_markers;
@@ -977,19 +1089,49 @@ fn convert_content_list_with_images_sized(
                 } else {
                     format!("{section}{tag}")
                 };
-                blocks.push(format!("<!--IMAGE_START-->\n{content}\n<!--IMAGE_END-->"));
+                let block = if media_excluded {
+                    format!("<!--IMAGE_START-->\n{content}\n<!--IMAGE_END-->")
+                } else {
+                    let layout_type = if content_type == "chart" {
+                        "chart"
+                    } else {
+                        "image"
+                    };
+                    format!(
+                        "<!--IMAGE_START-->\n{}{content}\n<!--IMAGE_END-->",
+                        mineru_typed_prefix(parse_method, layout_type)
+                    )
+                };
+                if media_excluded {
+                    tables.push(block);
+                } else {
+                    blocks.push(block);
+                }
             }
-            _ => blocks.push(format!("{section}{tag}")),
+            _ => blocks.push(format!(
+                "{}{section}{tag}",
+                mineru_typed_prefix(
+                    parse_method,
+                    if content_type.is_empty() {
+                        "text"
+                    } else {
+                        content_type
+                    }
+                )
+            )),
         }
     }
-    if blocks.is_empty() {
+    if blocks.is_empty() && tables.is_empty() {
         anyhow::bail!("MinerU returned no usable content blocks");
     }
+    let text_section_count = blocks.len();
+    let content_blocks: Vec<String> = blocks.into_iter().chain(tables.iter().cloned()).collect();
     Ok(MinerUOutput {
-        block_count: blocks.len(),
-        content: blocks.join("\n\n"),
+        block_count: text_section_count,
+        content: content_blocks.join("\n\n"),
         structured: true,
         images,
+        tables,
     })
 }
 
