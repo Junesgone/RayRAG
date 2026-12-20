@@ -2473,6 +2473,7 @@ impl LlmClient {
             return Err(Self::bedrock_error(status, &text));
         }
         let mut full = String::new();
+        let mut stop_reason: Option<String> = None;
         let mut buffer: Vec<u8> = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -2486,7 +2487,22 @@ impl LlmClient {
                     full.push_str(delta);
                     on_chunk(delta);
                 }
+                if let Some(reason) = payload
+                    .pointer("/messageStop/stopReason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    stop_reason = Some(reason.to_string());
+                }
             }
+        }
+        if stop_reason.as_deref() == Some("max_tokens") && !full.is_empty() {
+            let notice = if is_chinese_ratio(&full) {
+                LENGTH_NOTIFICATION_CN
+            } else {
+                LENGTH_NOTIFICATION_EN
+            };
+            full.push_str(notice);
+            on_chunk(notice);
         }
         if full.is_empty() {
             anyhow::bail!("Bedrock stream returned no text");

@@ -2,6 +2,19 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.128] - 2026-12-20
+
+Bedrock streaming max_tokens responses include the truncation notice.
+
+### Bedrock stream truncation
+
+- **Converse stream**: streaming Bedrock responses now track
+  `messageStop.stopReason` and append/emit the Chinese/English truncation
+  notice when the stop reason is `max_tokens`, complementing the non-stream
+  and tool paths.
+- **Tests**: existing Bedrock/Responses notice tests pass; full library suite
+  2,803 passed.
+
 ## [0.130.127] - 2026-12-20
 
 Bedrock and Responses truncation also show the RAGFlow notice.
