@@ -3448,7 +3448,7 @@ pub async fn chat_to_provider_model(
         };
     }
     type Frame = Result<axum::response::sse::Event, std::convert::Infallible>;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(32);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Frame>();
     let model_for_log = model_name.clone();
     tokio::spawn(async move {
         let result = client
@@ -3460,7 +3460,7 @@ pub async fn chat_to_provider_model(
                     // `Event::data` emits exactly that line plus the blank separator.
                     let event =
                         axum::response::sse::Event::default().data(format!("[MESSAGE]{chunk}"));
-                    if tx.blocking_send(Ok(event)).is_err() {
+                    if tx.send(Ok(event)).is_err() {
                         tracing::warn!("chat_to_model stream receiver dropped");
                     }
                 },
@@ -3469,11 +3469,9 @@ pub async fn chat_to_provider_model(
         if let Err(error) = result {
             tracing::error!(%error, model = %model_for_log, "Chat to model stream failed");
         }
-        let _ = tx
-            .send(Ok(axum::response::sse::Event::default().data("[DONE]")))
-            .await;
+        let _ = tx.send(Ok(axum::response::sse::Event::default().data("[DONE]")));
     });
-    axum::response::Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+    axum::response::Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
 }

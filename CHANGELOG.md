@@ -2,6 +2,16 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.134] - 2026-12-20
+
+Chat-to-model streaming avoids blocking sends inside the async runtime.
+
+### Streaming safety
+
+- **chat_to_model SSE**: switched to an unbounded channel so provider chunk
+  callbacks never call `blocking_send` on a Tokio worker thread.
+- **Tests**: full library suite 2,883 passed.
+
 ## [0.130.133] - 2026-12-20
 
 Fourth multi-agent batch: request-context wiring, Vertex embeddings, MinerU middle.json positions and detail-page UI.
