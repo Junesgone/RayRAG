@@ -55,6 +55,10 @@ struct EmbedRequest {
     drop_params: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<Value>,
+    /// OpenAI-standard end-user identifier from the LLM request context
+    /// (upstream `openai_user_kwargs`); omitted when no context is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
 }
 
 impl OpenAIEmbedder {
@@ -374,6 +378,7 @@ impl OpenAIEmbedder {
             input_type: None,
             drop_params: None,
             provider: None,
+            user: crate::llm::current_llm_user(),
         };
         let mut builder = self.client.post(&url);
         if !value.is_empty() {
@@ -788,6 +793,42 @@ impl OpenAIEmbedder {
             || is_mistral_embed_base(&self.api_base)
     }
 
+    /// Google Cloud Vertex AI embeddings: the same service-account OAuth key
+    /// protocol as the native Vertex chat client.
+    fn uses_vertex_embed(&self) -> bool {
+        super::vertex_embed::is_vertex_endpoint(
+            self.provider.as_deref(),
+            &self.api_base,
+            &self.api_key,
+        )
+    }
+
+    /// Whether an OpenAI-compatible embeddings request forwards the
+    /// request-context `user` field (upstream `openai_user_kwargs`). Local
+    /// engines, MWS, Voyage and Zhipu use their own request bodies upstream
+    /// and omit it; OpenAI-compatible gateways (including this client's
+    /// Mistral /v1/embeddings path) forward it when a context is active.
+    fn forwards_embed_user(&self) -> bool {
+        let provider = self
+            .provider
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "localai" | "lm-studio" | "xinference" | "llmman" | "mws" | "zhipu-ai"
+        ) || provider.contains("voyage")
+            || is_voyage_embed_base(&self.api_base)
+            || is_zhipu_embed_base(&self.api_base)
+            || crate::mws::normalize_mws_project_url(Some(&self.api_base)).is_ok()
+        {
+            return false;
+        }
+        !(self.provider.is_none()
+            && crate::common::cmd_timeout::is_local_model_endpoint(&self.api_base))
+    }
+
     /// Token budget applied to each input before an OpenAI-compatible
     /// embeddings request, mirroring upstream per-provider truncation.
     /// Local servers (LocalAI/LM-Studio/Xinference, and local bases without a
@@ -808,6 +849,9 @@ impl OpenAIEmbedder {
             });
         }
         if provider == "gemini" || is_gemini_embed_base(&self.api_base) {
+            return Some(2048);
+        }
+        if self.uses_vertex_embed() {
             return Some(2048);
         }
         if provider == "mistral" || is_mistral_embed_base(&self.api_base) {
@@ -845,6 +889,7 @@ impl OpenAIEmbedder {
         ) || is_zhipu_embed_base(&self.api_base)
             || is_mistral_embed_base(&self.api_base)
             || is_gemini_embed_base(&self.api_base)
+            || self.uses_vertex_embed()
             || provider.contains("voyage")
             || is_voyage_embed_base(&self.api_base)
             || provider == "mws"
@@ -863,6 +908,14 @@ impl OpenAIEmbedder {
     /// Model id sent on the wire: Gemini native SDK receives embedding model
     /// ids without the models/ prefix (upstream GeminiEmbed).
     fn embed_request_model(&self) -> String {
+        if self.uses_vertex_embed() {
+            let trimmed = self.model.trim();
+            return trimmed
+                .strip_prefix("publishers/google/models/")
+                .or_else(|| trimmed.strip_prefix("models/"))
+                .unwrap_or(trimmed)
+                .to_string();
+        }
         let provider = self.provider.as_deref().unwrap_or_default();
         if provider.eq_ignore_ascii_case("Gemini") || is_gemini_embed_base(&self.api_base) {
             return self
@@ -2031,6 +2084,12 @@ fn embeddings_endpoint_for(provider: Option<&str>, api_base: &str) -> String {
     if normalized.ends_with("/embeddings") {
         return normalized;
     }
+    // Upstream NewAPIEmbed hands the configured base straight to the OpenAI
+    // client without ensure_v1: a bare-root base posts to {base}/embeddings
+    // instead of {base}/v1/embeddings.
+    if provider.is_some_and(|name| crate::providers::normalize_provider_name(name) == "newapi") {
+        return format!("{}/embeddings", normalized.trim_end_matches('/'));
+    }
     let ensure_version = provider.is_some()
         || !crate::common::cmd_timeout::is_local_model_endpoint(&normalized);
     let base = if ensure_version {
@@ -2190,7 +2249,8 @@ fn parse_bedrock_embed_key(object: &serde_json::Map<String, Value>) -> Result<Be
 #[async_trait::async_trait]
 impl Embedder for OpenAIEmbedder {
     fn batch_size(&self) -> usize {
-        if self.uses_mistral_embed() || self.uses_gemini_native_embed() {
+        if self.uses_mistral_embed() || self.uses_gemini_native_embed() || self.uses_vertex_embed()
+        {
             super::embedding_batch_size_for(16)
         } else {
             super::embedding_batch_size()
@@ -2203,6 +2263,16 @@ impl Embedder for OpenAIEmbedder {
         }
         if let Some(key) = bedrock_embed_key(&self.api_key) {
             return self.embed_bedrock(texts, key?).await;
+        }
+        if self.uses_vertex_embed() {
+            return super::vertex_embed::embed_texts(
+                &self.client,
+                &self.api_base,
+                &self.api_key,
+                &self.model,
+                texts,
+            )
+            .await;
         }
         if let Some(provider) = self.provider.as_deref() {
             if provider.eq_ignore_ascii_case("Ollama") {
@@ -2468,6 +2538,11 @@ impl OpenAIEmbedder {
                 None => (*text).to_string(),
             })
             .collect();
+        let user = if self.forwards_embed_user() {
+            crate::llm::current_llm_user()
+        } else {
+            None
+        };
         let req = EmbedRequest {
             model: self.embed_request_model(),
             input,
@@ -2477,6 +2552,7 @@ impl OpenAIEmbedder {
             provider: provider_order.map(|order| {
                 serde_json::json!({"order": order, "allow_fallbacks": false})
             }),
+            user,
         };
 
         let mut request = self

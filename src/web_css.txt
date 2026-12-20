@@ -1334,3 +1334,4 @@ select:disabled option{color:#8a8f98}
 @media(max-width:479px){.st{grid-template-columns:minmax(0,1fr)}}
 #graphQuestion{min-width:280px;max-width:100%;box-sizing:border-box}
 @media(max-width:767px){#graphQuestion{min-width:0;width:100%;max-width:100%}}
+@media (max-width:767px),(hover:none){.agent-explore-more{width:28px;height:28px}.memory-expand{display:inline-flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;padding:0}.doc-name-link,.chunk-breadcrumb-link{display:inline-flex;align-items:center;min-height:28px}.doc-sort,.doc-meta-btn,.doc-parse-method{min-height:28px;padding-top:4px;padding-bottom:4px}.doc-table .file-check{width:24px;height:24px;min-width:24px}.doc-enable-switch::before{content:'';position:absolute;inset:-5px}}

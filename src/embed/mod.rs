@@ -7,6 +7,7 @@
 
 pub mod candle;
 pub mod openai;
+mod vertex_embed;
 
 pub use candle::{CandleConfig, CandleEmbedder, PoolingStrategy};
 pub use openai::OpenAIEmbedder;

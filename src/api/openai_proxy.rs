@@ -144,8 +144,15 @@ pub async fn chat_completions(
         let msgs2 = messages.clone();
         let gen2 = body.generation;
         let id2 = id.clone();
+        let request_user = auth.user_id.clone();
         tokio::spawn(async move {
-            let full = match llm2.chat_stream(&msgs2, gen2, |_| {}).await {
+            let full = match crate::llm::with_llm_request_context(
+                None,
+                Some(request_user.as_str()),
+                llm2.chat_stream(&msgs2, gen2, |_| {}),
+            )
+            .await
+            {
                 Ok(text) => text,
                 Err(error) => {
                     let _ = tx
@@ -173,9 +180,12 @@ pub async fn chat_completions(
             .into_response();
     }
 
-    let completion = match llm
-        .chat_completion_with_generation(&messages, body.generation)
-        .await
+    let completion = match crate::llm::with_llm_request_context(
+        None,
+        Some(auth.user_id.as_str()),
+        llm.chat_completion_with_generation(&messages, body.generation),
+    )
+    .await
     {
         Ok(completion) => completion,
         Err(e) => {
@@ -402,6 +412,7 @@ pub async fn openai_rag_chat_completions(
             history: &history_msgs,
             generation: body.generation,
             metadata_condition: extra.metadata_condition.clone(),
+            session_id: Some(chat_id.as_str()),
         },
         None,
     )

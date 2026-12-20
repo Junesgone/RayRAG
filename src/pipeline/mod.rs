@@ -71,6 +71,9 @@ impl PipelineReport {
 /// The full RayRAG parsing pipeline.
 pub struct Pipeline {
     config: ParserConfig,
+    /// 0-based half-open PDF parse range `[from_page, to_page)` matching
+    /// RAGFlow task `from_page`/`to_page`; `MAXIMUM_PAGE_NUMBER` is whole doc.
+    page_range: (usize, usize),
     chunker: Box<dyn ChunkStrategy>,
     embedder: Option<Box<dyn Embedder>>,
     store: Option<ZvecStore>,
@@ -94,6 +97,7 @@ impl Pipeline {
         Self {
             chunker: chunk::chunker_for(&config),
             config,
+            page_range: (0, crate::common::constants::MAXIMUM_PAGE_NUMBER as usize),
             embedder: None,
             store: None,
             ocr: None,
@@ -113,6 +117,17 @@ impl Pipeline {
     /// Set a custom chunking strategy.
     pub fn with_chunker(mut self, chunker: Box<dyn ChunkStrategy>) -> Self {
         self.chunker = chunker;
+        self
+    }
+
+    /// Restrict page-addressed PDF providers (MinerU, Mistral OCR) to the
+    /// 0-based, half-open page range `[from_page, to_page)`, mirroring
+    /// RAGFlow's task `from_page`/`to_page` values. The default reads the
+    /// whole document; pass `MAXIMUM_PAGE_NUMBER` as the exclusive end for an
+    /// open-ended range. Position tags emitted by providers are moved back to
+    /// document-global page numbers.
+    pub fn with_page_range(mut self, from_page: usize, to_page: usize) -> Self {
+        self.page_range = (from_page, to_page);
         self
     }
 
@@ -499,8 +514,14 @@ impl Pipeline {
                 .parse_pdf(
                     name,
                     data,
-                    0,
-                    crate::parser::mistral_ocr::MAXIMUM_PAGE_NUMBER,
+                    self.page_range
+                        .0
+                        .min(crate::parser::mistral_ocr::MAXIMUM_PAGE_NUMBER as usize)
+                        as u32,
+                    self.page_range
+                        .1
+                        .min(crate::parser::mistral_ocr::MAXIMUM_PAGE_NUMBER as usize)
+                        as u32,
                 )
                 .await
                 .map_err(|error| {
@@ -560,6 +581,9 @@ impl Pipeline {
             })?;
             let options =
                 crate::parser::mineru::MinerURequestOptions::from_parser_config(&self.config)
+                    .map(|options| {
+                        options.with_page_range(self.page_range.0, self.page_range.1)
+                    })
                     .map_err(|error| {
                         anyhow::anyhow!(
                             "MinerU parser settings are invalid for {name}: {error}. {guidance}"

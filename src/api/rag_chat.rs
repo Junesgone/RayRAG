@@ -245,7 +245,7 @@ pub async fn chat_completions(
     let message_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
 
     if stream {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
         let state = state.clone();
         let auth = auth.clone();
         let question = question.clone();
@@ -310,7 +310,7 @@ pub async fn chat_completions(
                         payload
                     };
                     let event = serde_json::json!({ "code": 0, "message": "", "data": payload });
-                    let _ = sender.blocking_send(Ok(Event::default().data(event.to_string())));
+                    let _ = sender.send(Ok(Event::default().data(event.to_string())));
                 })
             };
             let generated = if session_id.is_empty() {
@@ -320,18 +320,21 @@ pub async fn chat_completions(
                     messages.insert(0, previous.clone());
                 }
                 match state.llm.as_ref() {
-                    Some(client) => client
-                        .chat_completion_with_generation(&messages, generation)
-                        .await
-                        .map(|answer| {
-                            on_chunk(&answer.content);
-                            crate::api::features::GeneratedChatAnswer {
-                                answer: answer.content,
-                                citations: Vec::new(),
-                                references: Vec::new(),
-                                usage: answer.usage,
-                            }
-                        }),
+                    Some(client) => crate::llm::with_llm_request_context(
+                        None,
+                        Some(auth.user_id.as_str()),
+                        client.chat_completion_with_generation(&messages, generation),
+                    )
+                    .await
+                    .map(|answer| {
+                        on_chunk(&answer.content);
+                        crate::api::features::GeneratedChatAnswer {
+                            answer: answer.content,
+                            citations: Vec::new(),
+                            references: Vec::new(),
+                            usage: answer.usage,
+                        }
+                    }),
                     None => Err(anyhow::anyhow!(
                         "No chat model is configured on this deployment"
                     )),
@@ -348,6 +351,7 @@ pub async fn chat_completions(
                         history: &history,
                         generation,
                         metadata_condition: None,
+                        session_id: Some(session_id.as_str()),
                     },
                     Some(on_chunk),
                 )
@@ -367,9 +371,7 @@ pub async fn chat_completions(
                         }
                     }
                     let event = serde_json::json!({ "code": 0, "message": "", "data": payload });
-                    let _ = sender
-                        .send(Ok(Event::default().data(event.to_string())))
-                        .await;
+                    let _ = sender.send(Ok(Event::default().data(event.to_string())));
                 }
                 Err(error) => {
                     // A failed generation that still ended with `data: true` would look like a
@@ -378,17 +380,13 @@ pub async fn chat_completions(
                     tracing::error!(%message, "chat completion failed");
                     let event =
                         serde_json::json!({ "code": 102, "message": message, "data": null });
-                    let _ = sender
-                        .send(Ok(Event::default().data(event.to_string())))
-                        .await;
+                    let _ = sender.send(Ok(Event::default().data(event.to_string())));
                 }
             }
             let done = serde_json::json!({ "code": 0, "message": "", "data": true });
-            let _ = sender
-                .send(Ok(Event::default().data(done.to_string())))
-                .await;
+            let _ = sender.send(Ok(Event::default().data(done.to_string())));
         });
-        return Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
             .keep_alive(KeepAlive::default())
             .into_response();
     }
@@ -407,9 +405,12 @@ pub async fn chat_completions(
         let messages = vec![crate::llm::ChatMessage::new("user", &question)];
         match match state.llm.as_ref() {
             Some(client) => {
-                client
-                    .chat_completion_with_generation(&messages, body.generation)
-                    .await
+                crate::llm::with_llm_request_context(
+                    None,
+                    Some(auth.user_id.as_str()),
+                    client.chat_completion_with_generation(&messages, body.generation),
+                )
+                .await
             }
             None => Err(anyhow::anyhow!(
                 "No chat model is configured on this deployment"
@@ -435,6 +436,7 @@ pub async fn chat_completions(
                 history: &history,
                 generation: body.generation,
                 metadata_condition: None,
+                session_id: Some(session_id.as_str()),
             },
             None,
         )

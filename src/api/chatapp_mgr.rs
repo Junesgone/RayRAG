@@ -451,9 +451,9 @@ pub async fn chatbot_completions(
         ..Default::default()
     };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
         Result<axum::response::sse::Event, std::convert::Infallible>,
-    >(16);
+    >();
     let state2 = state.clone();
     let question2 = question.clone();
     let kb_ids2 = kb_ids.clone();
@@ -471,7 +471,7 @@ pub async fn chatbot_completions(
                     "object": "chat.completion.chunk",
                     "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}],
                 });
-                let _ = tx.blocking_send(Ok(Event::default().data(event.to_string())));
+                let _ = tx.send(Ok(Event::default().data(event.to_string())));
             })
         };
         let generated = crate::api::features::generate_chat_answer(
@@ -486,6 +486,7 @@ pub async fn chatbot_completions(
                 generation,
 
                 metadata_condition: None,
+                session_id: None,
             },
             Some(on_chunk),
         )
@@ -503,7 +504,7 @@ pub async fn chatbot_completions(
                     })
                 })
                 .collect();
-            let _ = tx.blocking_send(Ok(Event::default().data(
+            let _ = tx.send(Ok(Event::default().data(
                 serde_json::json!({"object": "chat.completion.references", "references": refs})
                     .to_string(),
             )));
@@ -512,17 +513,17 @@ pub async fn chatbot_completions(
                 "object": "chat.completion.chunk",
                 "error": {"message": "generation failed"},
             });
-            let _ = tx.blocking_send(Ok(Event::default().data(err.to_string())));
+            let _ = tx.send(Ok(Event::default().data(err.to_string())));
         }
         let done = serde_json::json!({
             "object": "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         });
-        let _ = tx.blocking_send(Ok(Event::default().data(done.to_string())));
-        let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+        let _ = tx.send(Ok(Event::default().data(done.to_string())));
+        let _ = tx.send(Ok(Event::default().data("[DONE]")));
     });
 
-    Sse::new(ReceiverStream::new(rx))
+    Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
 }

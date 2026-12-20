@@ -652,7 +652,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::Embedding],
         models: &["mistral-large-latest", "mistral-embed"],
-        note: "Mistral（embedding 走 OpenAI 兼容 /v1/embeddings，16 条/批，瞬时失败最多重试 5 次）",
+        note: "Mistral（embedding 走 OpenAI 兼容 /v1/embeddings，16 条/批，瞬时失败最多重试 5 次；请求上下文存在时携带 user）",
     },
     ProviderPreset {
         id: "Cohere",
@@ -671,7 +671,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             "rerank-multilingual-v3.0",
             "embed-english-v3.0",
         ],
-        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank；验证 embedding 走原生 /v2/embed、rerank 走 /v1/rerank",
+        note: "Cohere chat/rerank/embedding; chat 走 OpenAI 兼容层 /compatibility/v1，embedding 走 /v2/embed，rerank 走 /v1/rerank（显式 return_documents: false）；验证 embedding 走原生 /v2/embed、rerank 走 /v1/rerank",
     },
     ProviderPreset {
         id: "Jina",
@@ -1044,7 +1044,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         domestic: false,
         kinds: &[ProviderKind::Chat, ProviderKind::Embedding],
         models: &["gemini-2.5-pro"],
-        note: "Google Vertex AI",
+        note: "Google Vertex AI（聊天走原生 generateContent；embedding 走原生 :predict，按区域生成 host，服务账号 JSON 换取 OAuth access_token 或回退 GOOGLE_APPLICATION_CREDENTIALS）",
     },
     ProviderPreset {
         id: "HuggingFace",
@@ -1196,7 +1196,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
             ProviderKind::SpeechToText,
         ],
         models: &[],
-        note: "New API 自托管网关：无默认地址，需在实例中填写 base URL（embedding/rerank 走 {base}/embeddings 与 {base}/rerank）",
+        note: "New API 自托管网关：无默认地址，需在实例中填写 base URL（embedding/rerank 直接把 base 与 /embeddings、/rerank 拼接，裸根 base 不自动补 /v1；请求上下文存在时 embedding 携带 user）",
     },
     ProviderPreset {
         id: "llmman",
@@ -1212,7 +1212,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
 ];
 
 /// Normalize a provider id/name for lookup: lowercase, strip spaces and hyphens.
-fn normalize_provider_name(value: &str) -> String {
+pub(crate) fn normalize_provider_name(value: &str) -> String {
     value
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')

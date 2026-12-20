@@ -326,6 +326,9 @@ enum RerankProtocol {
     /// `{query, texts, raw_scores: false, truncate: false}` in batches of 8 and
     /// a bare `[{index, score}]` response array.
     HuggingFace,
+    /// Cohere v1 rerank (upstream `CoHereRerank`): `/v1/rerank` with an
+    /// explicit `return_documents: false` flag (the Cohere SDK always sends it).
+    Cohere,
     /// Xinference rerank (upstream `XInferenceRerank`): `return_documents` /
     /// `return_len` flags instead of `top_n`, and no Authorization header when
     /// the key is empty or the placeholder `x`.
@@ -452,6 +455,17 @@ impl RemoteReranker {
             return RerankProtocol::Mws;
         }
         let base = self.base_url.to_ascii_lowercase();
+        // Upstream CoHereRerank always requests `return_documents=False`; Cohere
+        // hosts (including the /compatibility/v1 base) and the Cohere factory use
+        // that payload.
+        if base.contains("cohere.com")
+            || self
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("Cohere"))
+        {
+            return RerankProtocol::Cohere;
+        }
         // DashScope (Tongyi) rerank uses the native TextReRank REST API rather
         // than an OpenAI-compatible /rerank endpoint.
         if base.contains("dashscope") || base.contains("/services/rerank/") {
@@ -504,7 +518,9 @@ impl RemoteReranker {
             return crate::mws::mws_endpoint_if_project(&self.base_url, "cohere/v2/rerank")
                 .unwrap_or_default();
         }
-        if self.base_url.to_ascii_lowercase().contains("cohere.com") {
+        if self.protocol() == RerankProtocol::Cohere
+            && self.base_url.to_ascii_lowercase().contains("cohere.com")
+        {
             // Upstream `CoHereRerank` uses the Cohere v1 rerank endpoint.
             let origin = match self.base_url.split_once("://") {
                 Some((scheme, rest)) => {
@@ -573,6 +589,15 @@ impl RemoteReranker {
         if self.protocol() == RerankProtocol::HuggingFace {
             // Upstream HuggingfaceRerank appends "/rerank" directly to the base.
             return format!("{}/rerank", self.base_url);
+        }
+        // Upstream NewAPIRerank builds `urljoin(base + "/", "rerank")`: a
+        // bare-root base targets `/rerank` (no implicit `/v1`), while base
+        // paths such as `/v1` are preserved (`/v1/rerank`).
+        if crate::providers::normalize_provider_name(&provider) == "newapi" {
+            if lower_base.contains("/rerank") {
+                return self.base_url.clone();
+            }
+            return format!("{}/rerank", self.base_url.trim_end_matches('/'));
         }
         if self.base_url.ends_with("/v1") || base_has_version_segment(&self.base_url) {
             format!("{}/rerank", self.base_url)
@@ -1077,6 +1102,13 @@ impl Reranker for RemoteReranker {
                 // documents, then sorts and takes top-k locally.
                 "top_n": documents.len(),
             }),
+            RerankProtocol::Cohere => serde_json::json!({
+                "query": query,
+                "documents": documents,
+                "top_n": documents.len(),
+                // Upstream CoHereRerank always passes return_documents=False.
+                "return_documents": false,
+            }),
             RerankProtocol::Nvidia => serde_json::json!({
                 "model": self.nvidia_model().unwrap_or_default(),
                 "query": {"text": query},
@@ -1129,7 +1161,10 @@ impl Reranker for RemoteReranker {
         };
         if matches!(
             protocol,
-            RerankProtocol::OpenAi | RerankProtocol::Mws | RerankProtocol::Voyage
+            RerankProtocol::OpenAi
+                | RerankProtocol::Cohere
+                | RerankProtocol::Mws
+                | RerankProtocol::Voyage
         ) && let Some(model) = &self.model
         {
             body["model"] = serde_json::Value::String(model.clone());
@@ -1178,6 +1213,7 @@ impl Reranker for RemoteReranker {
 
         let mut ranked = match protocol {
             RerankProtocol::OpenAi
+            | RerankProtocol::Cohere
             | RerankProtocol::Voyage
             | RerankProtocol::SiliconFlow
             | RerankProtocol::Xinference => {

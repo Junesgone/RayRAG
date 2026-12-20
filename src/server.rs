@@ -3273,7 +3273,15 @@ fn document_executor_handler(state: Arc<AppState>) -> crate::task_executor::Task
                     ));
                 }
                 progress.set_progress(&task, 0.05, "Parsing document");
-                process_document(state.clone(), doc, path, task.id.clone()).await;
+                process_document_with_range(
+                    state.clone(),
+                    doc,
+                    path,
+                    task.id.clone(),
+                    task.from_page,
+                    task.to_page,
+                )
+                .await;
                 // process_document owns retry through the TaskQueue lease;
                 // classify the outcome for the executor's counters.
                 let status = state
@@ -3318,6 +3326,17 @@ async fn process_document(
     doc: crate::api::document::DocRecord,
     path: std::path::PathBuf,
     task_id: String,
+) {
+    process_document_with_range(state, doc, path, task_id, 0, -1).await
+}
+
+async fn process_document_with_range(
+    state: Arc<AppState>,
+    doc: crate::api::document::DocRecord,
+    path: std::path::PathBuf,
+    task_id: String,
+    from_page: usize,
+    to_page: i64,
 ) {
     let worker_id = format!("rayrag-worker-{}", uuid::Uuid::new_v4());
     if state.tasks.is_cancelled(&task_id) {
@@ -3400,8 +3419,14 @@ async fn process_document(
                     "{error}. Configure an embedding model in model providers, check its API URL, API key and model name, then select it in dataset Configuration and parse again."
                 ))?;
             // Attach the tenant image2text model when available; OCR may recover.
-            let mut pipeline_builder =
-                crate::pipeline::Pipeline::new(config.clone()).with_shared_embedder(embedder);
+            let end_page = if to_page < 0 {
+                crate::common::constants::MAXIMUM_PAGE_NUMBER as usize
+            } else {
+                to_page as usize
+            };
+            let mut pipeline_builder = crate::pipeline::Pipeline::new(config.clone())
+                .with_shared_embedder(embedder)
+                .with_page_range(from_page, end_page);
             match kb_vision_for(&state, std::slice::from_ref(&doc.kb_id)) {
                 Ok(Some(vision)) => pipeline_builder = pipeline_builder.with_vision_client(vision),
                 Ok(None) => {}
@@ -6276,6 +6301,27 @@ async fn chat_completion(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
     Json(b): Json<serde_json::Value>,
+) -> Response {
+    let session_id = b
+        .get("session_id")
+        .or_else(|| b.get("conversation_id"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let user_id = auth.user_id.clone();
+    crate::llm::with_llm_request_context(
+        session_id.as_deref(),
+        Some(user_id.as_str()),
+        chat_completion_inner(state, auth, b),
+    )
+    .await
+}
+
+async fn chat_completion_inner(
+    state: Arc<AppState>,
+    auth: AuthContext,
+    b: serde_json::Value,
 ) -> Response {
     let kb_ids: Vec<String> = b
         .get("kb_ids")

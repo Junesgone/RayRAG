@@ -209,6 +209,13 @@ pub struct MinerURequestOptions {
     pub method: String,
     pub formula_enable: bool,
     pub table_enable: bool,
+    /// 0-based first page to parse (RAGFlow task `from_page`), sent as
+    /// `start_page_id`. Pages reported by MinerU are relative to this slice.
+    pub page_from: usize,
+    /// Exclusive end page (RAGFlow task `to_page`). MinerU's `end_page_id` is
+    /// an inclusive 0-based page id, so it is translated at the API boundary;
+    /// `MAXIMUM_PAGE_NUMBER` keeps the whole-document sentinel `99999`.
+    pub page_to: usize,
 }
 
 impl Default for MinerURequestOptions {
@@ -218,6 +225,8 @@ impl Default for MinerURequestOptions {
             method: "auto".to_owned(),
             formula_enable: true,
             table_enable: true,
+            page_from: 0,
+            page_to: crate::common::constants::MAXIMUM_PAGE_NUMBER as usize,
         }
     }
 }
@@ -229,9 +238,34 @@ impl MinerURequestOptions {
             method: config.mineru_parse_method.clone(),
             formula_enable: config.mineru_formula_enable,
             table_enable: config.mineru_table_enable,
+            page_from: 0,
+            page_to: crate::common::constants::MAXIMUM_PAGE_NUMBER as usize,
         };
         options.validate()?;
         Ok(options)
+    }
+
+    /// Restrict the request to the 0-based, half-open page range
+    /// `[from_page, to_page)`, mirroring RAGFlow's task `from_page`/`to_page`
+    /// translation in `_run_mineru_api`.
+    pub fn with_page_range(mut self, from_page: usize, to_page: usize) -> Self {
+        self.page_from = from_page;
+        self.page_to = to_page;
+        self
+    }
+
+    fn effective_page_to(&self) -> usize {
+        self.page_to
+            .min(crate::common::constants::MAXIMUM_PAGE_NUMBER as usize)
+    }
+
+    fn end_page_id(&self) -> usize {
+        let end = self.effective_page_to();
+        if end >= crate::common::constants::MAXIMUM_PAGE_NUMBER as usize {
+            99_999
+        } else {
+            end.saturating_sub(1)
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -241,6 +275,12 @@ impl MinerURequestOptions {
                 self.method
             );
         }
+        anyhow::ensure!(
+            self.page_from < self.effective_page_to(),
+            "Invalid MinerU page range: start page {} must be before end page {} (end page is exclusive)",
+            self.page_from,
+            self.page_to
+        );
         Ok(())
     }
 
@@ -380,11 +420,19 @@ impl MinerUClient {
             .text("return_content_list", "True")
             .text("return_images", "True")
             .text("response_format_zip", "True")
-            .text("start_page_id", "0")
-            .text("end_page_id", "99999");
+            .text("start_page_id", options.page_from.to_string())
+            .text("end_page_id", options.end_page_id().to_string());
         if let Some(server_url) = self.config.server_url.as_deref() {
             form = form.text("server_url", server_url.to_owned());
         }
+        tracing::info!(
+            file = file_name,
+            page_from = options.page_from,
+            page_to = options.page_to,
+            start_page_id = options.page_from,
+            end_page_id = options.end_page_id(),
+            "MinerU resolved page range"
+        );
 
         let mut request = self
             .client
@@ -415,7 +463,13 @@ impl MinerUClient {
 
         if content_type.starts_with("application/zip") {
             let page_sizes = super::pdf_text::pdf_page_sizes(data);
-            return output_from_zip(&body, &upload_name, options.table_enable, &page_sizes);
+            return output_from_zip(
+                &body,
+                &upload_name,
+                options.table_enable,
+                &page_sizes,
+                options.page_from,
+            );
         }
 
         let payload: Value = serde_json::from_slice(&body)
@@ -522,6 +576,7 @@ fn output_from_zip(
     upload_name: &str,
     table_enable: bool,
     page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
 ) -> Result<MinerUOutput> {
     let mut archive = zip::ZipArchive::new(Cursor::new(body))
         .map_err(|error| anyhow::anyhow!("MinerU ZIP decode: {error}"))?;
@@ -547,12 +602,14 @@ fn output_from_zip(
             None
         };
         if let Some(rank) = rank
-            && selected.is_none_or(|(best_rank, _)| rank < best_rank)
+            && selected
+                .as_ref()
+                .is_none_or(|(best_rank, _, _)| rank < *best_rank)
         {
-            selected = Some((rank, index));
+            selected = Some((rank, index, name));
         }
     }
-    let (_, index) =
+    let (_, index, content_name) =
         selected.ok_or_else(|| anyhow::anyhow!("MinerU ZIP has no content_list JSON"))?;
     let mut entry = archive
         .by_index(index)
@@ -568,13 +625,33 @@ fn output_from_zip(
         .read_to_string(&mut json)
         .map_err(|error| anyhow::anyhow!("MinerU content-list read: {error}"))?;
     drop(entry);
-    let outputs: Value = serde_json::from_str(&json)
+    let mut outputs_json: Value = serde_json::from_str(&json)
         .map_err(|error| anyhow::anyhow!("MinerU content-list decode: {error}"))?;
-    let outputs = outputs
-        .as_array()
+    let outputs = outputs_json
+        .as_array_mut()
         .ok_or_else(|| anyhow::anyhow!("MinerU content-list root must be an array"))?;
+    // Upstream `_read_output` enriches table outputs with every middle-json
+    // table block that belongs to the same cross-page table before sections
+    // are built. Missing or malformed middle JSON is best-effort: keep the
+    // content-list position instead of failing the parse.
+    let safe_stem = mineru_safe_stem(stem);
+    if let Some(middle_index) =
+        find_middle_json_entry(&mut archive, &content_name, stem, &safe_stem)
+    {
+        match read_mineru_zip_json(&mut archive, middle_index, "MinerU middle JSON") {
+            Ok(middle) => {
+                enrich_outputs_with_middle_positions(outputs, &middle, page_sizes, page_from);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "MinerU middle JSON could not be read; keeping content-list positions"
+                );
+            }
+        }
+    }
     let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for output in outputs {
+    for output in outputs.iter() {
         let kind = output
             .get("type")
             .and_then(Value::as_str)
@@ -615,7 +692,7 @@ fn output_from_zip(
             images.insert(base_name.to_owned(), bytes);
         }
     }
-    convert_content_list_with_images_sized(outputs, table_enable, &images, page_sizes)
+    convert_content_list_with_images_sized(outputs, table_enable, &images, page_sizes, page_from)
 }
 
 fn convert_content_list(outputs: &[Value], table_enable: bool) -> Result<MinerUOutput> {
@@ -627,7 +704,7 @@ fn convert_content_list_with_images(
     table_enable: bool,
     image_bytes: &HashMap<String, Vec<u8>>,
 ) -> Result<MinerUOutput> {
-    convert_content_list_with_images_sized(outputs, table_enable, image_bytes, &[])
+    convert_content_list_with_images_sized(outputs, table_enable, image_bytes, &[], 0)
 }
 
 fn convert_content_list_with_images_sized(
@@ -635,6 +712,7 @@ fn convert_content_list_with_images_sized(
     table_enable: bool,
     image_bytes: &HashMap<String, Vec<u8>>,
     page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
 ) -> Result<MinerUOutput> {
     let mut blocks = Vec::new();
     let mut images = Vec::new();
@@ -724,7 +802,7 @@ fn convert_content_list_with_images_sized(
         // emitted section. MinerU content-list boxes are normalized to 0..1000,
         // rescaled into the 72-DPI PDF page box when the page was rendered (or
         // its PDF page box is known), and left raw otherwise.
-        let tag = mineru_line_tag(output, page_sizes).unwrap_or_default();
+        let tag = mineru_line_tag(output, page_sizes, page_from).unwrap_or_default();
         match marker {
             Some("table") => {
                 blocks.push(format!(
@@ -770,59 +848,598 @@ fn normalize_image_key(path: &str) -> String {
         .to_owned()
 }
 
-/// Upstream `_line_tag`: `@@page\tx0\tx1\ttop\tbott##` (1-based page).
-/// Content-list `bbox` is normalized to 0..1000 and rescaled to the rendered
-/// 72-DPI page image size when available (`_content_bbox_to_page_space`), which
-/// matches the PDF page box used by the other layout providers.
-fn mineru_line_tag(output: &Value, page_sizes: &[Option<(f64, f64)>]) -> Option<String> {
-    let page_idx = match output.get("page_idx") {
-        None | Some(Value::Null) => return None,
-        Some(value) => value
-            .as_i64()
-            .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
-            .or_else(|| {
-                value
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .map(|value| value as i64)
-            })?,
-    };
-    let mut coordinates = [0.0_f64; 4];
-    if let Some(bbox) = output.get("bbox").and_then(Value::as_array)
-        && bbox.len() >= 4
-    {
-        for (target, value) in coordinates.iter_mut().zip(bbox.iter().take(4)) {
-            *target = value
-                .as_f64()
-                .or_else(|| {
-                    value
-                        .as_str()
-                        .and_then(|text| text.trim().parse::<f64>().ok())
-                })
-                .filter(|value| value.is_finite())
-                .unwrap_or(0.0);
+/// Mirror MinerU's `_sanitize_filename` used for ZIP output names.
+fn mineru_safe_stem(stem: &str) -> String {
+    let chars: Vec<char> = stem.chars().collect();
+    let mut stripped = String::with_capacity(stem.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if matches!(chars[index], '/' | '\\' | '.') {
+            let start = index;
+            while index < chars.len() && matches!(chars[index], '/' | '\\' | '.') {
+                index += 1;
+            }
+            if index - start == 1 && chars[start] == '.' {
+                stripped.push('.');
+            }
+            continue;
+        }
+        stripped.push(chars[index]);
+        index += 1;
+    }
+    let mut mapped = String::with_capacity(stripped.len());
+    for character in stripped.chars() {
+        if character.is_alphanumeric() || matches!(character, '_' | '.' | '-') {
+            mapped.push(character);
+        } else {
+            mapped.push('_');
         }
     }
-    let [mut x0, mut top, mut x1, mut bott] = coordinates;
-    if x0 > x1 {
-        std::mem::swap(&mut x0, &mut x1);
+    if let Some(rest) = mapped.strip_prefix('.') {
+        mapped = format!("_{rest}");
     }
-    if top > bott {
-        std::mem::swap(&mut top, &mut bott);
+    if mapped.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        mapped
     }
-    if page_idx >= 0
-        && let Some(Some((page_width, page_height))) = page_sizes.get(page_idx as usize)
-        && *page_width > 0.0
-        && *page_height > 0.0
+}
+
+/// Locate the optional middle JSON that belongs to the selected content list,
+/// mirroring upstream `_find_middle_json` (same directory first, then the
+/// output root, then stem-matched fallbacks in sorted order).
+fn find_middle_json_entry(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    content_path: &str,
+    stem: &str,
+    safe_stem: &str,
+) -> Option<usize> {
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    for index in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(index) {
+            entries.push((index, entry.name().replace('\\', "/")));
+        }
+    }
+    let mut middle_names: Vec<String> = Vec::new();
+    for name in [
+        format!("{stem}_middle.json"),
+        format!("{safe_stem}_middle.json"),
+        "middle.json".to_owned(),
+    ] {
+        if !middle_names.contains(&name) {
+            middle_names.push(name);
+        }
+    }
+    let content_dir = content_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let mut dirs: Vec<&str> = Vec::new();
+    if !content_dir.is_empty() {
+        dirs.push(content_dir);
+    }
+    dirs.push("");
+    for dir in dirs {
+        for name in &middle_names {
+            let candidate = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if let Some((index, _)) = entries.iter().find(|(_, path)| *path == candidate) {
+                return Some(*index);
+            }
+        }
+    }
+    entries.sort_by(|left, right| left.1.cmp(&right.1));
+    for (index, path) in entries {
+        let base_name = path.rsplit('/').next().unwrap_or_default();
+        let matches_name = middle_names.iter().any(|name| name == base_name);
+        let in_stem_dir = path
+            .split('/')
+            .any(|component| component == stem || component == safe_stem);
+        let middle_name = base_name == "middle.json" || base_name.ends_with("_middle.json");
+        if middle_name && (matches_name || in_stem_dir) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn read_mineru_zip_json(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    what: &str,
+) -> Result<Value> {
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|error| anyhow::anyhow!("{what} ZIP entry: {error}"))?;
+    if entry.size() > MINERU_ZIP_JSON_LIMIT {
+        anyhow::bail!("{what} exceeds {MINERU_ZIP_JSON_LIMIT} bytes");
+    }
+    let mut json = String::new();
+    entry
+        .read_to_string(&mut json)
+        .map_err(|error| anyhow::anyhow!("{what} read: {error}"))?;
+    serde_json::from_str(&json).map_err(|error| anyhow::anyhow!("{what} decode: {error}"))
+}
+
+struct MinerUMiddleBlock {
+    page_idx: i64,
+    /// Page-space box in `[x0, top, x1, bott]` order.
+    bbox: [f64; 4],
+    text: String,
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|value| value as i64)
+        })
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+}
+
+fn json_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse::<f64>().ok()))
+        .filter(|value| value.is_finite())
+}
+
+fn json_bbox(value: Option<&Value>) -> Option<[f64; 4]> {
+    let values = value?.as_array()?;
+    if values.len() < 4 {
+        return None;
+    }
+    let mut bbox = [0.0_f64; 4];
+    for (target, value) in bbox.iter_mut().zip(values.iter().take(4)) {
+        *target = json_f64(value)?;
+    }
+    Some(bbox)
+}
+
+fn normalize_bbox(mut bbox: [f64; 4]) -> [f64; 4] {
+    if bbox[0] > bbox[2] {
+        bbox.swap(0, 2);
+    }
+    if bbox[1] > bbox[3] {
+        bbox.swap(1, 3);
+    }
+    bbox
+}
+
+fn global_page_index(page_idx: i64, page_from: usize) -> Option<usize> {
+    usize::try_from(page_idx).ok()?.checked_add(page_from)
+}
+
+/// Upstream `_content_bbox_to_page_space`: content-list boxes use 0..1000
+/// normalization; rescale into the selected PDF page box when it is known.
+fn content_bbox_to_page_space(
+    page_idx: i64,
+    bbox: [f64; 4],
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) -> [f64; 4] {
+    let [mut x0, mut top, mut x1, mut bott] = normalize_bbox(bbox);
+    if let Some(Some((page_width, page_height))) =
+        global_page_index(page_idx, page_from).and_then(|index| page_sizes.get(index).copied())
+        && page_width > 0.0
+        && page_height > 0.0
     {
         x0 = x0 / 1000.0 * page_width;
         x1 = x1 / 1000.0 * page_width;
         top = top / 1000.0 * page_height;
         bott = bott / 1000.0 * page_height;
     }
+    [x0, top, x1, bott]
+}
+
+/// Upstream `_middle_bbox_to_page_space`: middle-json boxes may be normalized
+/// 0..1, express page_size-scaled coordinates, or (without page metadata)
+/// already live in the rendered page space.
+fn middle_bbox_to_page_space(
+    page_idx: i64,
+    bbox: [f64; 4],
+    source_size: Option<(f64, f64)>,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) -> [f64; 4] {
+    let [mut x0, mut top, mut x1, mut bott] = normalize_bbox(bbox);
+    let target = global_page_index(page_idx, page_from)
+        .and_then(|index| page_sizes.get(index).copied())
+        .flatten()
+        .filter(|(width, height)| *width > 0.0 && *height > 0.0);
+    let Some((page_width, page_height)) = target else {
+        return [x0, top, x1, bott];
+    };
+    if [x0, top, x1, bott]
+        .iter()
+        .all(|value| value.abs() <= 1.0)
+    {
+        x0 *= page_width;
+        x1 *= page_width;
+        top *= page_height;
+        bott *= page_height;
+    } else if let Some((source_width, source_height)) =
+        source_size.filter(|(width, height)| *width > 0.0 && *height > 0.0)
+    {
+        x0 = x0 / source_width * page_width;
+        x1 = x1 / source_width * page_width;
+        top = top / source_height * page_height;
+        bott = bott / source_height * page_height;
+    }
+    [x0, top, x1, bott]
+}
+
+fn decode_html_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+        .filter(|hex| !hex.is_empty() && hex.len() <= 6)
+    {
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        return Some(
+            char::from_u32(value)
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+                .to_string(),
+        );
+    }
+    if let Some(decimal) = entity
+        .strip_prefix('#')
+        .filter(|decimal| !decimal.is_empty() && decimal.len() <= 7)
+    {
+        let value = decimal.parse::<u32>().ok()?;
+        return Some(
+            char::from_u32(value)
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+                .to_string(),
+        );
+    }
+    let decoded = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
+        "mdash" => "—",
+        "ndash" => "–",
+        "hellip" => "…",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "middot" => "·",
+        "bull" => "•",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "deg" => "°",
+        "plusmn" => "±",
+        "times" => "×",
+        "divide" => "÷",
+        "sect" => "§",
+        "para" => "¶",
+        "euro" => "€",
+        "pound" => "£",
+        "yen" => "¥",
+        "cent" => "¢",
+        "laquo" => "«",
+        "raquo" => "»",
+        _ => return None,
+    };
+    Some(decoded.to_owned())
+}
+
+fn unescape_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';').filter(|semi| *semi <= 32) else {
+            out.push('&');
+            continue;
+        };
+        if let Some(decoded) = decode_html_entity(&rest[..semi]) {
+            out.push_str(&decoded);
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Upstream `_normalize_match_text`: HTML-unescape, drop tags, remove all
+/// whitespace, lowercase.
+fn normalize_match_text(text: &str) -> String {
+    static TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let tags = TAGS.get_or_init(|| regex::Regex::new(r"(?is)<[^>]+>").expect("valid tag regex"));
+    let unescaped = unescape_html_entities(text);
+    let stripped = tags.replace_all(&unescaped, "");
+    let mut out = String::with_capacity(stripped.len());
+    for character in stripped.chars() {
+        if !character.is_whitespace() {
+            for lowered in character.to_lowercase() {
+                out.push(lowered);
+            }
+        }
+    }
+    out
+}
+
+fn mineru_table_match_text(output: &Value) -> String {
+    let mut combined = String::new();
+    combined.push_str(
+        output
+            .get("table_body")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    combined.push('\n');
+    combined.push_str(&mineru_string_list(output.get("table_caption")).join("\n"));
+    combined.push('\n');
+    combined.push_str(&mineru_string_list(output.get("table_footnote")).join("\n"));
+    normalize_match_text(&combined)
+}
+
+/// Upstream `_middle_block_text`: recursively collect strings, skipping
+/// structural keys, then normalize for matching.
+fn middle_block_text(value: &Value) -> String {
+    fn collect(node: &Value, parts: &mut Vec<String>) {
+        match node {
+            Value::String(text) => parts.push(text.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, parts);
+                }
+            }
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "type" | "bbox" | "page_idx" | "page_size") {
+                        continue;
+                    }
+                    collect(child, parts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    collect(value, &mut parts);
+    normalize_match_text(&parts.join(" "))
+}
+
+fn middle_table_blocks(
+    middle: &Value,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) -> Vec<MinerUMiddleBlock> {
+    let mut blocks = Vec::new();
+    let Some(pages) = middle.get("pdf_info").and_then(Value::as_array) else {
+        return blocks;
+    };
+    for (default_page_index, page) in pages.iter().enumerate() {
+        let Some(page) = page.as_object() else {
+            continue;
+        };
+        let page_idx = page
+            .get("page_idx")
+            .and_then(json_i64)
+            .unwrap_or(default_page_index as i64);
+        let source_size = page.get("page_size").and_then(|size| {
+            let sizes = size.as_array()?;
+            Some((json_f64(sizes.first()?)?, json_f64(sizes.get(1)?)?))
+        });
+        for key in ["para_blocks", "preproc_blocks"] {
+            let Some(entries) = page.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for block in entries {
+                let Some(block) = block.as_object() else {
+                    continue;
+                };
+                if block.get("type").and_then(Value::as_str) != Some("table") {
+                    continue;
+                }
+                let Some(raw_bbox) = json_bbox(block.get("bbox")) else {
+                    continue;
+                };
+                let value = Value::Object(block.clone());
+                blocks.push(MinerUMiddleBlock {
+                    page_idx,
+                    bbox: middle_bbox_to_page_space(
+                        page_idx,
+                        raw_bbox,
+                        source_size,
+                        page_sizes,
+                        page_from,
+                    ),
+                    text: middle_block_text(&value),
+                });
+            }
+        }
+    }
+    blocks
+}
+
+fn overlap_ratio(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let x0 = a[0].max(b[0]);
+    let x1 = a[2].min(b[2]);
+    let top = a[1].max(b[1]);
+    let bott = a[3].min(b[3]);
+    if x1 <= x0 || bott <= top {
+        return 0.0;
+    }
+    let area = (x1 - x0) * (bott - top);
+    let base = ((a[2] - a[0]) * (a[3] - a[1])).max(1.0);
+    area / base
+}
+
+fn rounded_bbox_key(bbox: [f64; 4]) -> (i64, i64, i64, i64) {
+    (
+        (bbox[0] * 1000.0).round() as i64,
+        (bbox[1] * 1000.0).round() as i64,
+        (bbox[2] * 1000.0).round() as i64,
+        (bbox[3] * 1000.0).round() as i64,
+    )
+}
+
+/// Upstream `_middle_positions_for_output`: anchors a content-list table to
+/// the overlapping middle-json table and collects contiguous cross-page table
+/// blocks whose text also matches.
+fn middle_positions_for_output(
+    output: &Value,
+    middle_blocks: &[MinerUMiddleBlock],
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) -> Vec<(i64, [f64; 4])> {
+    if output.get("type").and_then(Value::as_str) != Some("table") {
+        return Vec::new();
+    }
+    let Some(page_idx) = output.get("page_idx").and_then(json_i64) else {
+        return Vec::new();
+    };
+    let Some(raw_bbox) = json_bbox(output.get("bbox")) else {
+        return Vec::new();
+    };
+    let target_text = mineru_table_match_text(output);
+    let anchor_bbox = content_bbox_to_page_space(page_idx, raw_bbox, page_sizes, page_from);
+    let mut matches = Vec::new();
+    for (index, block) in middle_blocks.iter().enumerate() {
+        let is_anchor = block.page_idx == page_idx && overlap_ratio(anchor_bbox, block.bbox) >= 0.5;
+        let block_chars = block.text.chars().count();
+        let is_text_match = block_chars >= 4
+            && !target_text.is_empty()
+            && (target_text.contains(&block.text) || block.text.contains(&target_text));
+        if is_anchor || is_text_match {
+            matches.push((index, block, is_anchor, is_text_match));
+        }
+    }
+    let Some(first_anchor_idx) = matches
+        .iter()
+        .filter(|(_, _, is_anchor, _)| *is_anchor)
+        .map(|(index, _, _, _)| *index)
+        .min()
+    else {
+        return Vec::new();
+    };
+    let mut positions = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (index, block, is_anchor, is_text_match) in matches {
+        if !(is_anchor || (index >= first_anchor_idx && is_text_match)) {
+            continue;
+        }
+        if !seen.insert((block.page_idx, rounded_bbox_key(block.bbox))) {
+            continue;
+        }
+        positions.push((block.page_idx, block.bbox));
+    }
+    positions.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1[1].total_cmp(&right.1[1]))
+            .then_with(|| left.1[0].total_cmp(&right.1[0]))
+    });
+    positions
+}
+
+fn enrich_outputs_with_middle_positions(
+    outputs: &mut [Value],
+    middle: &Value,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) {
+    let blocks = middle_table_blocks(middle, page_sizes, page_from);
+    if blocks.is_empty() {
+        tracing::info!(
+            "MinerU middle JSON has no table blocks; skipping cross-page position enrichment"
+        );
+        return;
+    }
+    let mut enriched = 0usize;
+    for output in outputs.iter_mut() {
+        let positions = middle_positions_for_output(output, &blocks, page_sizes, page_from);
+        if positions.len() <= 1 {
+            continue;
+        }
+        let value = positions
+            .into_iter()
+            .map(|(page_idx, bbox)| {
+                serde_json::json!({
+                    "page_idx": page_idx,
+                    "bbox": [bbox[0], bbox[1], bbox[2], bbox[3]],
+                })
+            })
+            .collect();
+        if let Some(object) = output.as_object_mut() {
+            object.insert("_mineru_positions".to_owned(), Value::Array(value));
+            enriched += 1;
+        }
+    }
+    tracing::info!(
+        enriched,
+        "MinerU enriched table outputs with cross-page positions from middle JSON"
+    );
+}
+
+fn format_line_tag(global_page_idx: i64, bbox: [f64; 4]) -> String {
+    let [x0, top, x1, bott] = normalize_bbox(bbox);
+    format!(
+        "@@{}\t{x0:.1}\t{x1:.1}\t{top:.1}\t{bott:.1}##",
+        global_page_idx + 1
+    )
+}
+
+/// Upstream `_line_tag`: 1-based page position tags in
+/// `@@page\\tx0\\tx1\\ttop\\tbott##` form. Content-list boxes are
+/// normalized to 0..1000 and rescaled into the PDF page box when known;
+/// cross-page tables use the middle-json positions (`_mineru_positions`) when
+/// present. MinerU reports pages relative to the requested slice, so
+/// `page_from` moves both the page-box lookup and the emitted page number
+/// back into the document-global page domain.
+fn mineru_line_tag(
+    output: &Value,
+    page_sizes: &[Option<(f64, f64)>],
+    page_from: usize,
+) -> Option<String> {
+    if let Some(positions) = output.get("_mineru_positions").and_then(Value::as_array)
+        && !positions.is_empty()
+    {
+        let mut tags = String::new();
+        for position in positions {
+            let Some(page_idx) = position.get("page_idx").and_then(json_i64) else {
+                continue;
+            };
+            let Some(bbox) = json_bbox(position.get("bbox")) else {
+                continue;
+            };
+            let Some(global_page) = global_page_index(page_idx, page_from) else {
+                continue;
+            };
+            tags.push_str(&format_line_tag(global_page as i64, bbox));
+        }
+        if !tags.is_empty() {
+            return Some(tags);
+        }
+    }
+    let page_idx = match output.get("page_idx") {
+        None | Some(Value::Null) => return None,
+        Some(value) => json_i64(value)?,
+    };
+    let raw_bbox = json_bbox(output.get("bbox")).unwrap_or([0.0; 4]);
+    let [x0, top, x1, bott] =
+        content_bbox_to_page_space(page_idx, raw_bbox, page_sizes, page_from);
     Some(format!(
         "@@{}\t{x0:.1}\t{x1:.1}\t{top:.1}\t{bott:.1}##",
-        page_idx + 1
+        page_idx + page_from as i64 + 1
     ))
 }
 

@@ -4587,8 +4587,10 @@ function nodeRow(node,depth){
   var head=document.createElement('div');
   head.style.display='flex';head.style.alignItems='center';head.style.gap='8px';head.style.padding='4px 0';head.style.flexWrap='wrap';
   var toggle=document.createElement('button');
-  toggle.type='button';toggle.className='btn ghost';toggle.textContent=node.children_kwd&&node.children_kwd.length?'+':'-';
   toggle.setAttribute('data-testid','dataset-skill-toggle');
+  var hasKids=!!(node.children_kwd&&node.children_kwd.length);
+  toggle.type='button';toggle.className='btn ghost';toggle.textContent=hasKids?'+':'-';
+  if(!hasKids){toggle.hidden=true;toggle.disabled=true;toggle.setAttribute('aria-hidden','true');}
   toggle.addEventListener('click',function(){
     var kids=wrap.querySelector('[data-skill-children]');
     if(!kids)return;
@@ -13244,7 +13246,7 @@ pub async fn chat_app_detail_page(
     let mut b = String::new();
     // Header row: back + app identity + Settings button (RAGFlow chat-settings parity).
     b.push_str(&format!(
-        "<div style='display:flex;align-items:center;gap:12px;margin-bottom:20px'><a class='btn btn-o btn-sm' href='/chats' style='text-decoration:none'>←</a><div class='av' style='width:44px;height:44px;font-size:20px'>{}</div><div><h1 style='margin:0;font-size:18px'>{}</h1><p style='color:var(--tm);font-size:12px;margin:2px 0 0'>{}</p></div><button class='btn btn-p' style='margin-left:auto' onclick='newConv(\"{}\")'>+ {}</button><button class='btn btn-o' style='margin-left:8px' data-testid='chat-settings' onclick='toggleSettings()'>><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.4.47.73.88.88H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z'/></svg></button></div>",
+        "<div style='display:flex;align-items:center;gap:12px;margin-bottom:20px;flex-wrap:wrap'><a class='btn btn-o btn-sm' href='/chats' style='text-decoration:none'>←</a><div class='av' style='width:44px;height:44px;font-size:20px'>{}</div><div style='min-width:0;flex:1 1 120px'><h1 style='margin:0;font-size:18px;overflow-wrap:anywhere'>{}</h1><p style='color:var(--tm);font-size:12px;margin:2px 0 0'>{}</p></div><button class='btn btn-p' style='margin-left:auto' onclick='newConv(\"{}\")'>+ {}</button><button class='btn btn-o' style='margin-left:8px' data-testid='chat-settings' onclick='toggleSettings()'>><svg class=\"inline-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d='M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z'/><path d='M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.4.47.73.88.88H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z'/></svg></button></div>",
         icon, html_esc(&name, 40), html_esc(&desc, 60), app_id, t("New conversation", zh)
     ));
     b.push_str("<div class='chat-list'>");

@@ -681,9 +681,13 @@ pub async fn debug_agent_component(
         retriever: context.retriever,
         fallback_kb_ids: context.fallback_kb_ids,
     };
-    execute_node_with_timeout(&mut runtime, &node, context.llm, &run_input)
-        .await
-        .map_err(AgentComponentDebugError::Invoke)?;
+    crate::llm::with_llm_request_context(
+        None,
+        Some(context.authenticated_user_id),
+        execute_node_with_timeout(&mut runtime, &node, context.llm, &run_input),
+    )
+    .await
+    .map_err(AgentComponentDebugError::Invoke)?;
     Ok(runtime.outputs.remove(component_id).unwrap_or_default())
 }
 

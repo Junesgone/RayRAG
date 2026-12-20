@@ -227,6 +227,9 @@ pub(crate) struct ChatGenerationRequest<'a> {
     /// `extra_body.metadata_condition`: metadata filter applied to retrieval results before they
     /// reach the model or the citations.
     pub(crate) metadata_condition: Option<serde_json::Value>,
+    /// Chat session that originated this turn. Forwarded to the provider as the
+    /// OpenAI-standard `user` field (preferred over the caller's `user_id`).
+    pub(crate) session_id: Option<&'a str>,
 }
 
 /// POST /api/v1/chats — create new chat session
@@ -1410,6 +1413,7 @@ pub async fn search_complete(
                 history: &[],
                 generation,
                 metadata_condition: None,
+                session_id: None,
             },
             None,
         )
@@ -1461,6 +1465,7 @@ pub async fn search_complete(
                 history: &[],
                 generation,
                 metadata_condition: None,
+                session_id: None,
             },
             Some(on_chunk),
         )
@@ -1582,15 +1587,18 @@ pub async fn chat_mindmap(
          Question: {question}"
     );
     let messages = [crate::llm::ChatMessage::new("user", prompt)];
-    match llm
-        .chat_completion_with_generation(
+    match crate::llm::with_llm_request_context(
+        None,
+        Some(auth.user_id.as_str()),
+        llm.chat_completion_with_generation(
             &messages,
             crate::generation_params::GenerationParamsPatch {
                 temperature: Some(0.2),
                 ..Default::default()
             },
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(completion) => {
             let text = completion.content;
@@ -1775,6 +1783,7 @@ async fn complete_session(
         let history2 = history.messages.clone();
         let gen2 = body.generation;
         let id2 = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+        let session_id2 = session_id.clone();
         tokio::spawn(async move {
             let id3 = id2.clone();
             let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = {
@@ -1799,6 +1808,7 @@ async fn complete_session(
                     history: &history2,
                     generation: gen2,
                     metadata_condition: None,
+                    session_id: Some(session_id2.as_str()),
                 },
                 Some(on_chunk),
             )
@@ -1867,6 +1877,7 @@ async fn complete_session(
             history: &history.messages,
             generation: body.generation,
             metadata_condition: None,
+            session_id: Some(session_id.as_str()),
         },
         None,
     )
@@ -1975,6 +1986,7 @@ async fn regenerate_owned_message(
             generation: crate::generation_params::GenerationParamsPatch::default(),
 
             metadata_condition: None,
+            session_id: Some(session_id),
         },
         None,
     )
@@ -2019,7 +2031,25 @@ async fn regenerate_owned_message(
     }
 }
 
+/// Generate a RAG chat answer. The originating session/user is installed as the
+/// task-local LLM request context so the provider receives the OpenAI-standard
+/// `user` field (`current_llm_user`, upstream `set_llm_request_context`).
 pub(crate) async fn generate_chat_answer(
+    state: &AppState,
+    auth: &AuthContext,
+    request: ChatGenerationRequest<'_>,
+    on_chunk: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+) -> anyhow::Result<GeneratedChatAnswer> {
+    let session_id = request.session_id;
+    crate::llm::with_llm_request_context(
+        session_id,
+        Some(auth.user_id.as_str()),
+        generate_chat_answer_inner(state, auth, request, on_chunk),
+    )
+    .await
+}
+
+async fn generate_chat_answer_inner(
     state: &AppState,
     auth: &AuthContext,
     request: ChatGenerationRequest<'_>,
@@ -2033,6 +2063,7 @@ pub(crate) async fn generate_chat_answer(
         history,
         generation,
         metadata_condition,
+        session_id: _,
     } = request;
     let tenant_id = kb_ids
         .first()
@@ -7321,28 +7352,35 @@ async fn agent_complete_inner(
             retriever: Some(&workflow_retriever),
             fallback_kb_ids: kb_ids,
         };
-        let outcome = if let Some(claim) = checkpoint_claim.as_ref() {
-            let resume_data = body.resume_data.clone().unwrap_or_else(|| {
-                if body.inputs.is_empty() {
-                    serde_json::Value::String(body.question.clone())
+        let outcome = crate::llm::with_llm_request_context(
+            Some(conversation.id.as_str()),
+            Some(auth.user_id.as_str()),
+            async {
+                if let Some(claim) = checkpoint_claim.as_ref() {
+                    let resume_data = body.resume_data.clone().unwrap_or_else(|| {
+                        if body.inputs.is_empty() {
+                            serde_json::Value::String(body.question.clone())
+                        } else {
+                            serde_json::Value::Object(body.inputs.clone())
+                        }
+                    });
+                    workflow
+                        .resume_interactive_observed(
+                            llm,
+                            input,
+                            claim.record.checkpoint.clone(),
+                            resume_data,
+                            &trace_collector,
+                        )
+                        .await
                 } else {
-                    serde_json::Value::Object(body.inputs.clone())
+                    workflow
+                        .run_interactive_observed(llm, input, &trace_collector)
+                        .await
                 }
-            });
-            workflow
-                .resume_interactive_observed(
-                    llm,
-                    input,
-                    claim.record.checkpoint.clone(),
-                    resume_data,
-                    &trace_collector,
-                )
-                .await
-        } else {
-            workflow
-                .run_interactive_observed(llm, input, &trace_collector)
-                .await
-        };
+            },
+        )
+        .await;
         match outcome {
             Ok(outcome) => Some(outcome),
             Err(error) => {
@@ -7514,9 +7552,12 @@ async fn agent_complete_inner(
             let mut messages = vec![crate::llm::ChatMessage::new("system", prompt)];
             messages.extend(conversation.messages.clone());
             messages.push(crate::llm::ChatMessage::new("user", body.question.clone()));
-            match llm
-                .chat_completion_with_generation(&messages, body.generation)
-                .await
+            match crate::llm::with_llm_request_context(
+                Some(conversation.id.as_str()),
+                Some(auth.user_id.as_str()),
+                llm.chat_completion_with_generation(&messages, body.generation),
+            )
+            .await
             {
                 Ok(completion) => (completion, None, None, Vec::new(), None),
                 Err(error) => (
@@ -8328,14 +8369,17 @@ pub(crate) async fn run_agent_workflow_for_webhook(
         retriever: Some(&retriever),
         fallback_kb_ids: &agent.kb_ids,
     };
-    let outcome = match observer {
-        Some(observer) => {
-            workflow
-                .run_interactive_observed(llm, input, observer)
-                .await?
-        }
-        None => workflow.run_interactive(llm, input).await?,
-    };
+    let outcome = crate::llm::with_llm_request_context(
+        Some(agent.id.as_str()),
+        Some(owner_id.as_str()),
+        async {
+            match observer {
+                Some(observer) => workflow.run_interactive_observed(llm, input, observer).await,
+                None => workflow.run_interactive(llm, input).await,
+            }
+        },
+    )
+    .await?;
     match outcome {
         crate::agent::WorkflowRunOutcome::Completed(result) => Ok(result),
         crate::agent::WorkflowRunOutcome::WaitingForUser(waiting) => {

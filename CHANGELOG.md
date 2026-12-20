@@ -2,6 +2,44 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.133] - 2026-12-20
+
+Fourth multi-agent batch: request-context wiring, Vertex embeddings, MinerU middle.json positions and detail-page UI.
+
+### LLM / API request context
+
+- **current_llm_user wiring**: RAG chat, `/api/v1/chat/completions`, OpenAI
+  proxy, legacy `/api/v1/completions`, agent runs, webhook agents, mindmap
+  and debug components now install the task-local user context.
+- **Streaming safety**: chat and chatbot SSE handlers use unbounded channels
+  with non-blocking sends, fixing a panic when chunk callbacks ran inside the
+  async runtime.
+
+### Embedding / rerank
+
+- **Google Cloud Vertex embeddings**: service-account JWT/OAuth cache and
+  `:predict` with `RETRIEVAL_DOCUMENT`/title, 16-item batches and 2048-token
+  truncation.
+- **Rerank**: Cohere sends `return_documents:false`; New API bare roots use
+  `/rerank` while existing versioned paths are preserved; embedding requests
+  forward `user` when a request context is active.
+
+### Parser
+
+- **MinerU**: reads optional `middle.json`, enriches cross-page table
+  positions into line tags, and forwards task page ranges (including global
+  page offsets). Pipelines now accept task `from_page`/`to_page` ranges.
+
+### UI
+
+- **Detail pages**: dataset skill leaf rows no longer render dead `-` buttons;
+  `/chats/{id}` headers wrap on 320/390px screens; touch targets for explore,
+  memory, document and chunk controls are enlarged.
+
+### Verification
+
+- **Tests**: full library suite **2,883 passed / 0 failed** (34 ignored).
+
 ## [0.130.132] - 2026-12-20
 
 Third multi-agent batch: LLM error/retry/Vertex, Gemini native embeddings, parser position tags and touch UI.
