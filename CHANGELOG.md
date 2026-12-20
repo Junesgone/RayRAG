@@ -2,6 +2,21 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.120] - 2026-12-20
+
+Moonshot and Zhipu GLM reasoning requests enable provider thinking.
+
+### Moonshot / Zhipu thinking toggle
+
+- **Explicit reasoning**: when `reasoning` is enabled, Moonshot and Zhipu GLM
+  chat requests now send `thinking: {type: "enabled"}`; when reasoning is off
+  the field is omitted, matching upstream provider-native thinking controls.
+- **UI audit**: re-ran the page audit (0 console/page/network errors across all
+  routes) and click audit (no failing controls; only spinner/disabled
+  pagination/select-all/theme entries were non-navigating).
+- **Tests**: extended the sampling policy test with Zhipu enabled/off cases;
+  full library suite 2,798 passed.
+
 ## [0.130.119] - 2026-12-20
 
 Model ids with RAGFlow `___` instance suffixes resolve to the base model.

@@ -3431,6 +3431,18 @@ fn build_chat_request_body(
         body["presence_penalty"] = serde_json::json!(0.0);
         body["frequency_penalty"] = serde_json::json!(0.0);
     }
+    // Upstream moves the thinking toggle into provider-native fields for
+    // Moonshot and Zhipu GLM when reasoning is explicitly enabled.
+    if generation.reasoning && moonshot {
+        body["thinking"] = serde_json::json!({"type": "enabled"});
+    }
+    let zhipu = provider_lower.contains("zhipu")
+        || provider_lower.contains("bigmodel")
+        || base_lower.contains("bigmodel")
+        || model_lower.contains("glm");
+    if generation.reasoning && zhipu {
+        body["thinking"] = serde_json::json!({"type": "enabled"});
+    }
     // Upstream BaiChuanChat enables server-side web search via an extra tool
     // and sends only temperature/top_p plus messages/tools (no max_tokens or
     // penalty fields).
