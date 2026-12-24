@@ -103,14 +103,33 @@ impl HandlerSlot {
     /// isolating handler failures (RAGFlow `Channel._dispatch`).
     pub async fn dispatch(&self, message: IncomingMessage) {
         let Some(handler) = self.get() else {
+            warn!(
+                channel = %message.channel,
+                account_id = %message.account_id,
+                message_id = %message.message_id,
+                "dropping inbound message: no message handler is registered"
+            );
             return;
         };
-        if let Err(error) = tokio::task::spawn_blocking(move || handler(message))
-            .await
-            .map_err(|join| anyhow::anyhow!("handler task panicked: {join}"))
-        {
+        if let Err(error) = await_message_handler(handler, message).await {
             error!("channel handler error: {error:#}");
         }
+    }
+}
+
+/// Invoke `handler` and await the returned future to completion on the runtime.
+/// Panics inside the handler closure or in its future are captured through the
+/// JoinHandle and turned into an error for the caller to log.
+async fn await_message_handler(
+    handler: MessageHandler,
+    message: IncomingMessage,
+) -> anyhow::Result<()> {
+    match tokio::spawn(async move { handler(message).await }).await {
+        Ok(()) => Ok(()),
+        Err(join) if join.is_panic() => {
+            Err(anyhow::anyhow!("handler task panicked: {join}"))
+        }
+        Err(join) => Err(anyhow::anyhow!("handler task failed: {join}")),
     }
 }
 
@@ -140,12 +159,16 @@ pub trait Channel: Send + Sync {
     /// Framework boundary: deliver one inbound message to the handler,
     /// isolating handler failures (RAGFlow `Channel._dispatch`).
     async fn dispatch(&self, message: IncomingMessage) {
-        self.handler().map(|_| ()).unwrap_or(());
-        if let Some(handler) = self.handler()
-            && let Err(error) = tokio::task::spawn_blocking(move || handler(message))
-                .await
-                .map_err(|join| anyhow::anyhow!("handler task panicked: {join}"))
-        {
+        let Some(handler) = self.handler() else {
+            warn!(
+                channel = %self.channel_id(),
+                account_id = %self.account_id(),
+                message_id = %message.message_id,
+                "dropping inbound message: channel has no message handler"
+            );
+            return;
+        };
+        if let Err(error) = await_message_handler(handler, message).await {
             error!(
                 "[{}:{}] handler error: {error:#}",
                 self.channel_id(),

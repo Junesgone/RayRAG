@@ -2,6 +2,43 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.142] - 2026-12-25
+
+Reliability and memory hardening wave: runtime scheduling, request limits, OpenAI proxy errors/session history, Docling 2.117.3, PDF CMap/layout, and multi-viewport UI fixes.
+
+### Runtime, memory and limits
+
+- **Scheduling**: the legacy dispatcher and TaskExecutor now share one document concurrency semaphore; duplicate submissions are rejected/skipped; the executor keeps a bounded TTL history; document queue is bounded with explicit backpressure.
+- **Heartbeats**: heartbeat tasks abort through a drop guard; lost leases/claim failures reconcile the document back to a recoverable state instead of leaving it RUNNING.
+- **Ingestion logs**: parse reports store previews (64 KiB text, 20 chunks, 4 KiB/chunk) with counts and truncation flags; server-side log store enforces global 10,000-entry/64 MiB retention and avoids full-table cloning/rewriting on every insert.
+- **Network/env limits**: connector response bodies default to 256 MiB with explicit error logging for 0/invalid values; body-limit and client-build fallbacks log errors; vision error bodies are bounded; Embedding client batches via `embed_texts` and serializes local-endpoint concurrency while keeping remote parallelism.
+- **Channels**: inbound handler futures are awaited (not dropped), panics are contained, and missing handlers log a warning.
+
+### LLM and OpenAI-compatible API
+
+- **Request policy**: non-DeepSeek providers no longer send `max_tokens` by default (existing Mistral/GPT-5/MWS/Anthropic/Responses/Bedrock/Vertex/Replicate exceptions retained); DeepSeek `thinking` is applied at provider level for plain, streaming and tool calls.
+- **tool_choice**: `/v1/chat/completions` validates and forwards `auto`, `none`, `required`, and named-function choices (mapped for OpenAI-compatible, Anthropic and Responses protocols); `none` strips tools including DeepSeek server tools.
+- **OpenAI errors**: `/v1` and `/v1/*` now answer with standard OpenAI error envelopes for 401/404/405, including catch-all unmatched paths, while `/api/*` keeps the RAG envelope.
+- **Chat history**: streaming session completions and `/api/v1/chat/completions` guide turns now persist conversation history consistently.
+
+### Parsers and PDF
+
+- **Docling**: upgraded to docling.rs 2.117.3; model inventory preflight, clear warnings and safe text-layer fallback when optional ML models are absent; `docling-ml` stays opt-in and supports remote `docling-serve`.
+- **PDF Unicode**: fonts without `/ToUnicode` resolve Adobe CID to Unicode through system Ghostscript CMap resources (`Uni*-UCS2/UTF16/UTF8/UTF32`, GBK/RKSJ/B5/KSC legacy encodings, Adobe-GB1/Japan1/CNS1/Korea1 UCS2 tables, `usecmap` chains and embedded Encoding streams) with transactional fallback.
+- **PDF layout**: PaddleOCR layout results are rendered into typed title/text/table/figure sections with upstream markers; the PDF path uses it when a layout-capable OCR backend is configured and warns/falls back otherwise; image/table crops can be enriched with vision.
+- **Chunk context**: table/image context trimming uses UTF-8 character boundaries, fixing a panic with multibyte text and nonzero context sizes.
+
+### UI, build and docs
+
+- **UI**: narrow top bar no longer wraps into three rows at 320/360 px; legacy knowledge-base tabs wrap; tooltips clamp inside the viewport; menus and drawers close on Escape; ~98 additional Chinese translations; responsive audit covers 1280/390/320 px.
+- **Build**: Rust toolchain 1.101.0 and Rust Docker builder image updated; Docling dependency 2.117.3; interface registry regenerated (240 env vars / 427 routes).
+- **Docs**: README, Chinese README, advanced and provider docs rewritten/cleaned for end users; internal coverage ledgers, test-only variables and operator-only references removed from public docs and env template.
+
+### Verification
+
+- Full Rust library test suite and targeted parser/LLM/UI/API suites pass.
+- Docker deployment and fnOS FPK package validated on x86_64/aarch64; release assets published with SHA-256 checksums.
+
 ## [0.130.141] - 2026-12-24
 
 Twelve-agent integration wave: LLM/provider discovery, rerank, OpenAI proxy, parser/PDF/OCR parity, UI and docs; coverage converges to 3 partial rows.

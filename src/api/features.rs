@@ -1729,6 +1729,40 @@ pub async fn complete_chat_assistant(
     complete_session(&state, &auth, session_id, body).await
 }
 
+/// Persist one completed session turn under the session's own settings. Both the
+/// streaming and non-streaming completion paths go through this helper so a
+/// streamed answer is present for the next turn exactly like a JSON answer.
+#[allow(clippy::too_many_arguments)]
+fn persist_session_exchange(
+    conversations: &crate::llm::ConvStore,
+    session_id: &str,
+    owner_id: &str,
+    question: &str,
+    kb_ids: &[String],
+    chat_model: Option<&str>,
+    embedding_model: Option<&str>,
+    generated: &GeneratedChatAnswer,
+    duration_ms: u64,
+) -> crate::Result<Option<String>> {
+    conversations.append_exchange_with_settings(
+        session_id,
+        owner_id,
+        crate::llm::ConversationExchange {
+            question: question.to_string(),
+            answer: generated.answer.clone(),
+            citations: generated.citations.clone(),
+            references: generated.references.clone(),
+            settings: Some((
+                kb_ids.to_vec(),
+                chat_model.map(str::to_string),
+                embedding_model.map(str::to_string),
+            )),
+            duration_ms,
+            usage: generated.usage,
+        },
+    )
+}
+
 /// The shared body of both completion entry points: answer inside the resolved session.
 async fn complete_session(
     state: &Arc<AppState>,
@@ -1784,6 +1818,7 @@ async fn complete_session(
         let gen2 = body.generation;
         let id2 = format!("chatcmpl-{}", uuid::Uuid::new_v4());
         let session_id2 = session_id.clone();
+        let started_at_stream = started_at;
         tokio::spawn(async move {
             let id3 = id2.clone();
             let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = {
@@ -1813,45 +1848,71 @@ async fn complete_session(
                 Some(on_chunk),
             )
             .await;
-            if let Ok(generated) = generated {
-                let refs: Vec<serde_json::Value> = generated
-                    .references
-                    .iter()
-                    .map(|reference| {
-                        let mut chunk = serde_json::json!({
-                            "chunk_id": reference.id,
-                            "kb_id": reference.kb_id,
-                            "score": reference.similarity,
-                            "content": reference.content.chars().take(120).collect::<String>(),
-                        });
-                        if let Some(object) = chunk.as_object_mut() {
-                            for (key, value) in
-                                crate::api::chunk_citation::citation_fields_for_reference(reference)
-                            {
-                                object.entry(key).or_insert(value);
+            match generated {
+                Ok(generated) => {
+                    // Streaming used to send the answer without recording the turn, so a
+                    // follow-up on the same session saw an empty history. Persist the
+                    // exchange with the same settings the non-streaming branch stores.
+                    let appended = persist_session_exchange(
+                        &state2.conversations,
+                        &session_id2,
+                        &auth2.user_id,
+                        &question2,
+                        &kb_ids2,
+                        chat_model2.as_deref(),
+                        embedding_model2.as_deref(),
+                        &generated,
+                        started_at_stream.elapsed().as_millis() as u64,
+                    );
+                    match appended {
+                        Ok(Some(_)) => {}
+                        Ok(None) => tracing::warn!(
+                            session_id = %session_id2,
+                            "Chat session disappeared before its streamed exchange could be persisted"
+                        ),
+                        Err(error) => tracing::error!(
+                            %error,
+                            session_id = %session_id2,
+                            "Failed to persist streamed chat exchange"
+                        ),
+                    }
+                    let refs: Vec<serde_json::Value> = generated
+                        .references
+                        .iter()
+                        .map(|reference| {
+                            let mut chunk = serde_json::json!({
+                                "chunk_id": reference.id,
+                                "kb_id": reference.kb_id,
+                                "score": reference.similarity,
+                                "content": reference.content.chars().take(120).collect::<String>(),
+                            });
+                            if let Some(object) = chunk.as_object_mut() {
+                                for (key, value) in
+                                    crate::api::chunk_citation::citation_fields_for_reference(reference)
+                                {
+                                    object.entry(key).or_insert(value);
+                                }
                             }
-                        }
-                        chunk
-                    })
-                    .collect();
-                let _ = tx.send(Ok(Event::default().data(
-                    serde_json::json!({"object": "chat.completion.references", "references": refs})
-                        .to_string(),
-                )));
-            } else {
-                // The client only sees the stream: a failed generation that still ends
-                // with `finish_reason: "stop"` and `[DONE]` looks like a successful empty
-                // answer. Send the error frame, like the chat-app channel does.
-                let message = match &generated {
-                    Err(error) => error.to_string(),
-                    Ok(_) => "generation failed".to_string(),
-                };
-                tracing::error!(%message, "Agent chat generation failed");
-                let err = serde_json::json!({
-                    "object": "chat.completion.chunk",
-                    "error": {"message": message},
-                });
-                let _ = tx.send(Ok(Event::default().data(err.to_string())));
+                            chunk
+                        })
+                        .collect();
+                    let _ = tx.send(Ok(Event::default().data(
+                        serde_json::json!({"object": "chat.completion.references", "references": refs})
+                            .to_string(),
+                    )));
+                }
+                Err(error) => {
+                    // The client only sees the stream: a failed generation that still ends
+                    // with `finish_reason: "stop"` and `[DONE]` looks like a successful empty
+                    // answer. Send the error frame, like the chat-app channel does.
+                    let message = error.to_string();
+                    tracing::error!(%message, "Agent chat generation failed");
+                    let err = serde_json::json!({
+                        "object": "chat.completion.chunk",
+                        "error": {"message": message},
+                    });
+                    let _ = tx.send(Ok(Event::default().data(err.to_string())));
+                }
             }
             let done = serde_json::json!({
                 "id": id2,
@@ -1887,18 +1948,16 @@ async fn complete_session(
         Err(error) => return chat_bad_request(error),
     };
     let duration_ms = started_at.elapsed().as_millis() as u64;
-    let message_id = match state.conversations.append_exchange_with_settings(
+    let message_id = match persist_session_exchange(
+        &state.conversations,
         &session_id,
         &auth.user_id,
-        crate::llm::ConversationExchange {
-            question: body.question,
-            answer: generated.answer.clone(),
-            citations: generated.citations.clone(),
-            references: generated.references.clone(),
-            settings: Some((kb_ids, chat_model, embedding_model)),
-            duration_ms,
-            usage: generated.usage,
-        },
+        &body.question,
+        &kb_ids,
+        chat_model.as_deref(),
+        embedding_model.as_deref(),
+        &generated,
+        duration_ms,
     ) {
         Ok(Some(message_id)) => message_id,
         Ok(None) => {
@@ -8323,6 +8382,8 @@ fn agent_dsl_error(
     }))
     .into_response()
 }
+
+
 
 
 

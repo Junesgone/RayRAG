@@ -334,6 +334,66 @@ fn parse_tools(body: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Validate `tool_choice` and apply the two request-shaping rules the proxy owns:
+/// `required`/a named function need at least one tool definition, and `none`
+/// clears the definitions so an upstream provider cannot call a tool anyway.
+fn parse_tool_choice(
+    tools: &mut Vec<Value>,
+    value: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let choice = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(choice))
+            if matches!(choice.as_str(), "auto" | "none" | "required") =>
+        {
+            Value::String(choice.clone())
+        }
+        Some(Value::String(_)) => {
+            return Err(
+                "tool_choice must be 'auto', 'none', 'required' or a function object."
+                    .to_string(),
+            );
+        }
+        Some(Value::Object(object)) => {
+            if object.get("type").and_then(Value::as_str) != Some("function") {
+                return Err("tool_choice object must use type 'function'.".to_string());
+            }
+            let name = object
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name.trim().is_empty() {
+                return Err("tool_choice.function.name is required.".to_string());
+            }
+            Value::Object(object.clone())
+        }
+        Some(_) => {
+            return Err(
+                "tool_choice must be 'auto', 'none', 'required' or a function object."
+                    .to_string(),
+            );
+        }
+    };
+    let requires_tools = matches!(&choice, Value::String(choice) if choice == "required")
+        || choice.is_object();
+    if requires_tools && tools.is_empty() {
+        return Err("tool_choice requires at least one tool in `tools`.".to_string());
+    }
+    if matches!(&choice, Value::String(choice) if choice == "none") {
+        tools.clear();
+    }
+    Ok(Some(choice))
+}
+
+/// A `none` choice must still enter the tool protocol when the request carries
+/// tool history: that path is where upstream providers are told to disable their
+/// server-side tools, even though the local definitions were cleared.
+fn tool_choice_is_none(tool_choice: Option<&Value>) -> bool {
+    tool_choice.and_then(Value::as_str) == Some("none")
+}
+
 fn usage_json(usage: crate::llm::TokenUsage) -> Value {
     json!({
         "prompt_tokens": usage.prompt_tokens,
@@ -425,9 +485,10 @@ pub async fn chat_completions(
         Ok(tools) => tools,
         Err(error) => return invalid_request(error, Some("tools")),
     };
-    if body.get("tool_choice").and_then(Value::as_str) == Some("none") {
-        tools.clear();
-    }
+    let tool_choice = match parse_tool_choice(&mut tools, body.get("tool_choice")) {
+        Ok(tool_choice) => tool_choice,
+        Err(error) => return invalid_request(error, Some("tool_choice")),
+    };
     let generation = match crate::generation_params::GenerationParamsPatch::from_request(&body) {
         Ok(generation) => generation,
         Err(error) => return invalid_request(format!("Invalid generation parameter: {error}"), None),
@@ -473,7 +534,8 @@ pub async fn chat_completions(
         );
     };
 
-    let use_tool_protocol = !tools.is_empty()
+    let use_tool_protocol = tool_choice_is_none(tool_choice.as_ref())
+        || !tools.is_empty()
         || messages
             .iter()
             .any(|message| message.role == "tool" || !message.tool_calls.is_empty());
@@ -493,7 +555,12 @@ pub async fn chat_completions(
         let completion = match crate::llm::with_llm_request_context(
             None,
             Some(auth.user_id.as_str()),
-            llm.tool_chat_completion_with_generation(&tool_messages, &tools, generation),
+            llm.tool_chat_completion_with_choice(
+                &tool_messages,
+                &tools,
+                tool_choice.as_ref(),
+                generation,
+            ),
         )
         .await
         {
@@ -1512,5 +1579,7 @@ pub(crate) fn reference_entries(
         })
         .collect()
 }
+
+
 
 

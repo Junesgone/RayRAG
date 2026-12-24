@@ -2,36 +2,12 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-### Document Parsing Configuration
-
-- JPG/JPEG/PNG/WebP/GIF/BMP/TIFF require a working OCR client or a tenant default image-to-text model with image-input support, API base URL and credentials. BMP/TIFF are converted to PNG for vision requests with bounded decoding; valid small images are not skipped by file size. Missing clients, failed requests and empty output produce actionable errors instead of metadata-only chunks.
-- SVG parsing extracts text elements only. For path-only or outlined text images, export PNG/JPEG and configure OCR or an image-to-text model; marker-only SVG output is rejected.
-- The standalone `picture` parser also extracts image text and returns setup guidance when recognition is unavailable.
-- OCR proxy: `RAYRAG_OCR_PROVIDER=proxy` and `RAYRAG_OCR_BASE_URL`. PaddleOCR: `RAYRAG_OCR_PROVIDER=paddleocr`, `PADDLEOCR_BASE_URL`, `PADDLEOCR_ACCESS_TOKEN`. DeepSeek OCR: `RAYRAG_OCR_PROVIDER=deepseek`, `RAYRAG_OCR_BASE_URL`, `RAYRAG_OCR_API_KEY`. Restart the server after environment changes and reparse.
-- Explicit PaddleOCR layouts also use `PADDLEOCR_ALGORITHM`. OXR layouts require `OXR_BASE_URL` and `OXR_API_KEY` when authentication is required. Missing clients, request failures and empty responses include configuration and retry steps.
-- SoMark requires `SOMARK_BASE_URL` and `SOMARK_API_KEY` when authentication is required. Mistral OCR uses `MISTRAL_OCR_API_KEY`, `MISTRAL_OCR_BASE_URL` and `MISTRAL_OCR_MODEL`. Verify the parsing service and model permissions, then reparse.
-- MinerU uses `MINERU_APISERVER`, `MINERU_API_KEY` when authentication is required, and `MINERU_BACKEND`. Supported current backends are `pipeline`, `vlm-engine`, `hybrid-engine`, `vlm-http-client` and `hybrid-http-client`. Both HTTP model backends require `MINERU_SERVER_URL`. Legacy backend names remain accepted.
-- External PDF parsing failures include the provider name and configuration checks. Ensure RayRAG can reach the provider endpoint and its models are loaded, then retry parsing after correcting the settings.
-- Local/LAN vision endpoints have no connection or total request timeout; public endpoints use a 10-second connection timeout and `RAYRAG_MODEL_TIMEOUT`. Response-size limits still apply.
-- The built-in PDF parser reads text layers only. For scanned PDFs select an OCR layout backend in the dataset parser settings and configure its endpoint/credentials. A generic image OCR client does not add PDF page rendering.
-- Local PDF page rendering (scanned-page OCR, figure crops) uses Ghostscript (`gs`). The Docker image ships it; a bare Linux or FPK install needs Ghostscript on `PATH` (for example `apt-get install ghostscript`) or `RAYRAG_GS_BIN` pointing at the `gs` executable. `RAYRAG_GS_CMAP_DIR` overrides the CMap resource directory (defaults to the Ghostscript installation's `Resource/CMap`).
-- In mixed PDFs, a page with drawn image or Form content and no extracted text reports its page number and OCR layout setup steps. Configure a PDF-capable OCR backend and reparse the whole document.
-- Nested PDF Form text is extracted with its local fonts and coordinates. Broken or cyclic Form references report the page and resource name with repair or OCR setup steps. Full page rendering and text inside scanned images still require a PDF-capable OCR backend.
-- PDF single-quote and double-quote text operations retain their text, line spacing and character/word spacing during extraction.
-- If a PDF page or ToUnicode font mapping stream cannot be decoded, parsing fails with the page number and recovery guidance. Font mapping failures include the font name. Repair and export the PDF with embedded fonts, or select a configured OCR document parser and retry.
-- Convert legacy DOC to DOCX; legacy XLS workbooks are read natively through calamine. CLI `parse` loads environment clients, not the web tenant's vision model.
-- CSV, XLS and XLSX extraction includes rows beyond 1000 and all worksheets. Dates become readable datetime strings, booleans become True/False, and CSV read failures include UTF-8 repair and re-upload guidance.
-- Damaged or encrypted Office/PDF files report the file name, underlying error and repair steps. Repair and export an unencrypted DOCX/XLSX/PPTX/PDF, then upload it again. PDF errors also direct users to check the selected OCR client's URL, credentials and model settings.
-- Audio ingestion requires `RAYRAG_ASR_API_BASE` and `RAYRAG_ASR_MODEL`, plus `RAYRAG_ASR_API_KEY` when authentication is required. The endpoint must support `/audio/transcriptions`. Missing clients, request errors and empty transcriptions fail with configuration guidance instead of indexing audio metadata.
-- Video files (`.mp4`, `.mov`, `.avi`, `.flv`, `.mpeg`, `.mpg`, `.webm`, `.wmv`, `.3gp`, `.3gpp`, `.mkv`) are described by the default vision model: three frames (10% / 50% / 90% of the duration) are extracted with `ffmpeg`/`ffprobe` and summarized in one request. Set `parser_config.video_prompt` to customize the prompt; the Docker image ships `ffmpeg`, while a bare host or FPK install needs `ffmpeg` on `PATH` (missing binaries fail with install guidance).
-- YAML/YML, TOML and EML are accepted as text documents and indexed through the normal parsing pipeline. Office documents use DOCX/XLSX/XLS/PPTX; legacy DOC must be converted first.
-
 **In one sentence: throw your documents (PDF / Word / Excel / PPT / images / web pages) at it, then ask questions in plain language and get answers grounded in those documents.**
 
 - Written in **Rust**. It idles at **a few tens of MB of RAM** (RAGFlow needs ~1 GB to start).
 - The UI and feature set follow the open-source project RAGFlow, but RayRAG needs **no** MySQL,
   Elasticsearch, Redis or MinIO: vectors live in [zvec](https://github.com/zvec-ai/zvec-rust),
-  and state is mirrored into **PostgreSQL 18.7**.
+  and local JSON state is mirrored into **PostgreSQL 18.7** as a recovery copy.
 - **Optional Microsoft GraphRAG v3.3.0**: Light/Global/Local/DRIFT modes per knowledge base,
   exact hierarchical Leiden communities, persisted community-report/entity/relationship
   embeddings, and grounded graph answers.
@@ -142,7 +118,7 @@ docker compose up -d --build
    `http://127.0.0.1:9380`).
 
 > **Running RAGFlow on the same machine?** RayRAG's default port, 9380, is also RAGFlow's, so the
-> two cannot both hold it. Change one line in `.env` — `RAYRAG_PORT=9390` — and run
+> two cannot both hold it. Change one line in `.env` — `RAYRAG_PORT=9381` — and run
 > `docker compose up -d` again; the command above prints the URL that is actually in use, and
 > `docker compose port rayrag 8080` tells you the published port at any time.
 2. **Register** with your email and a password of at least 12 characters. The first registered
@@ -257,15 +233,15 @@ the `RAYRAG_MODEL_TIMEOUT` budget (default 300 s). Set it lower only if your rem
 Edit `.env`, then `docker compose up -d`:
 
 ```ini
-LLM_API_BASE=http://192.168.1.10:8088/v1     # chat model
+LLM_API_BASE=http://192.168.1.10:8000/v1     # chat model
 LLM_API_KEY=sk-xxxx
 LLM_MODEL=Qwen3.5-9B-Q4_K_M.gguf
 
-EMBED_API_BASE=http://192.168.1.10:8888/v1   # embedding model
+EMBED_API_BASE=http://192.168.1.10:8001/v1   # embedding model
 EMBED_API_KEY=
 EMBED_MODEL=Qwen3-Embedding-4B-Q4_K_M.gguf
 
-RERANK_API_BASE=http://192.168.1.10:8899/v1  # reranker (optional)
+RERANK_API_BASE=http://192.168.1.10:8002/v1  # reranker (optional)
 RERANK_MODEL=bge-reranker-v2-m3
 ```
 
@@ -278,9 +254,29 @@ RayRAG exposes an OpenAI-compatible API that existing tools can call directly:
 
 1. Avatar → **`API`** → **`Generate`** to create an API key.
 2. Point the client at `http://<your-host-ip>:9380/v1` and send the key as the Bearer token.
-3. Endpoints: `POST /v1/chat/completions` (streaming and tool calls), `POST /v1/embeddings`,
-   `POST /v1/rerank`, `GET /v1/models` — compatible with OpenAI SDKs, LangChain, OpenWebUI
-   and Dify.
+3. Endpoints:
+   - `POST /v1/chat/completions` — streaming SSE (`stream: true`, `stream_options.include_usage`),
+     `tools`/`tool_choice`, assistant `tool_calls` and `role=tool` messages, string or
+     content-part arrays. `model` accepts a selector from `/v1/models`
+     (`model@provider@instance`); the virtual id `rayrag-v1` or the literal `model` uses the
+     tenant default chat model. In a pure-environment deployment without tenant chat models,
+     any label falls back to the `LLM_*` environment model.
+   - `POST /v1/embeddings` — string or array `input`, `encoding_format` `float` (default) or
+     `base64`; omit `model` to use the default embedding model.
+   - `POST /v1/rerank` — `query`, `documents` and optional `top_n`; returns `index`,
+     `relevance_score`, and provider-reported `usage` when available.
+   - `GET /v1/models` — the tenant's chat model selectors (including factory models for
+     instances added with an empty model list) plus the virtual `rayrag-v1` id.
+4. Errors use the OpenAI `{ "error": { "message", "type", "param", "code" } }` envelope with
+   matching HTTP status codes.
+
+```bash
+curl http://<your-host>:9380/v1/chat/completions \
+  -H "Authorization: Bearer <api-key>" -H "Content-Type: application/json" \
+  -d '{"model":"rayrag-v1","messages":[{"role":"user","content":"Summarise the manual"}]}'
+```
+
+Compatible with OpenAI SDKs, LangChain, OpenWebUI and Dify.
 
 `POST /api/v1/chat/completions` is a different, guide-shaped endpoint (three RAG modes,
 `{code,message,data}` envelope); use the unversioned `/v1/...` paths for OpenAI clients.
@@ -331,10 +327,15 @@ Entirely in Docker volumes: `rayrag-state` (files and business data), `rayrag-zv
 (vector index), `rayrag-postgres-data` (database). Nothing is sent to a third party.
 
 **Q8 — can it handle images and scanned PDFs?**
-The embedded Rust Docling converter is the default parser for PDF/DOCX/PPTX/XLSX/HTML/Markdown;
-it needs no Python and no model download for text-layer PDFs. Building with the optional `docling-ml`
-Cargo feature enables Docling's full layout/TableFormer/OCR pipeline (install the Docling model files);
-scanned PDFs and images additionally
+New knowledge bases use the embedded Rust Docling converter as the default layout parser. The
+default build needs no Python, ONNX Runtime or model download for text-layer PDFs and
+Office/HTML/Markdown/email documents; scanned/image-only PDFs return a clear error. Building with
+the optional `docling-ml` Cargo feature enables Docling's full layout/TableFormer/OCR pipeline;
+that build downloads ONNX Runtime at build time and needs Docling ONNX models at runtime (not
+shipped with the default image or FPK package; look under `.models/` or set
+`DOCLING_RS_MODELS_DIR`). If the layout model is missing, local conversion warns and falls back
+to the text-layer-only PDF path. A stock install that needs full ML parsing can point
+`DOCLING_SERVER_URL` at a docling-serve instance instead. Scanned PDFs and images additionally
 need an OCR / vision model configured (`OCR` tab, or a `VLM` default model). Mainland-China OCR
 options include PaddleOCR, MinerU, SoMark, OpenDataLoader, a remote Docling service and OXR, or a
 local vision model. Knowledge bases impose no file-count cap; uploads follow `MAX_CONTENT_LENGTH`
@@ -369,8 +370,7 @@ dataset. Check it in this order:
 
 1. **Is the endpoint actually running?** From the host:
    `curl -s -o /dev/null -w '%{http_code}\n' "$LLM_API_BASE/models"` — `000` means nothing is
-   listening. RayRAG logs the reason (`wiki_gen_json: the chat call failed error=error sending request
-   for url (…)`) and reports the run as failed rather than pretending the dataset was empty.
+   listening. RayRAG logs `wiki_gen_json: the chat call failed error=error sending request for url (…)` and reports the run as failed instead of pretending the dataset was empty.
 2. **Is it reachable from inside the container?** A service on the machine running RayRAG is **not**
    `127.0.0.1` from inside the container; use the docker gateway address
    (`docker compose exec rayrag ip route` shows it). The embedding endpoint answering `200` proves the
@@ -450,15 +450,13 @@ Running it also needs `libzvec_c_api.so` to be findable. Building with `ZVEC_LIB
 directory into the binary's runpath (`readelf -d target/release/rayrag | grep RUNPATH` shows it), so
 no `LD_LIBRARY_PATH` is needed afterwards; if you build without it, or move the library, you will see
 `error while loading shared libraries: libzvec_c_api.so` — re-export `ZVEC_LIB_DIR` (this machine has
-0.9.0 under `$HOME/.local/lib/zvec/`) and rebuild, or run with
-`LD_LIBRARY_PATH=/path/to/zvec/lib`.
+0.9.0 under `$HOME/.local/lib/zvec/`) and rebuild, or run with `LD_LIBRARY_PATH=/path/to/zvec/lib`.
 
 `postgres-backend` and `zvec-backend` are the crate's default features, so the command above already
 builds the shipped configuration and the binaries use **zvec** unless asked otherwise: point it at a
 data directory with `RAYRAG_ZVEC_DIR=/var/lib/rayrag/zvec` (default `./zvec-data`). The resolved
 `ZVEC_LIB_DIR` is baked into the binary's runpath, so no `LD_LIBRARY_PATH` is needed to run it. For an
-environment without the native library, `cargo build --release --locked --no-default-features
---features postgres-backend` keeps the portable JSON index (`RAYRAG_VECTOR_BACKEND=json`).
+environment without the native library, `cargo build --release --locked --no-default-features --features postgres-backend` keeps the portable JSON index (`RAYRAG_VECTOR_BACKEND=json`).
 
 > Full environment reference, systemd units and private-deployment notes:
 > [`docs/advanced.md`](docs/advanced.md).
@@ -477,7 +475,8 @@ every runtime library it needs, and registers a desktop icon.
 3. Accept the wizard (the bundled PostgreSQL password defaults to `admin`), then open the app
    icon and **register the first account** (it becomes the administrator).
 4. The app listens on port **9395** by default (not 9380); if that port is busy it takes the next
-   free port and records `RAYRAG_PORT` in `/vol1/@appdata/rayrag/rayrag.env`.
+   free port and records `RAYRAG_PORT` in the app's runtime `rayrag.env`
+   (usually `/var/apps/rayrag/var/rayrag.env`).
 
 The database and user data live in the `rayrag` share on the volume you pick, so backups
 are a file-manager copy. An FPK install also needs `ffmpeg` and Ghostscript (`gs`) on `PATH`
@@ -494,7 +493,7 @@ Intel Celeron N5105/N5095/N6005). A no-zvec `rayrag-json` binary is still bundle
 the FPK start script and Docker entrypoint select it automatically when a
 non-AVX2 CPU is paired with a package that lacks the baseline library, or when
 `RAYRAG_FPK_FORCE_JSON=1` / `RAYRAG_FORCE_JSON=1` forces the portable JSON vector
-index (useful for testing).
+index (useful when troubleshooting zvec compatibility).
 
 ---
 
@@ -522,6 +521,20 @@ PostgreSQL + zvec, which makes deployment much lighter.
 
 ---
 
+### Document formats and parsing settings
+
+- **Default layout parser:** new knowledge bases use the embedded Rust Docling converter (`layout_recognize=Docling`). The default build handles DOCX, XLSX, PPTX, HTML, Markdown, email and text-layer PDFs without Python, PyTorch, ONNX Runtime or model downloads; scanned/image-only PDFs return a clear error instead of empty text. The optional `docling-ml` Cargo feature (`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`) enables Docling's full layout/TableFormer/OCR pipeline; it downloads ONNX Runtime at build time (`cdn.pyke.io`) and needs Docling ONNX models at runtime (roughly 270–430 MB for layout/TableFormer/OCR, not shipped with the repo, default image or FPK), resolved from `.models/` in the working directory, `DOCLING_RS_MODELS_DIR`, or the executable directory. If the layout model is missing, it logs a warning and falls back to the text-layer-only PDF path; missing TableFormer/OCR stages only degrade those stages. `DOCLING_LAYOUT_ONNX`, `DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`, `DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` and `DOCLING_CODE_FORMULA_DIR` override individual files/directories. A stock install that needs full ML parsing can point `DOCLING_SERVER_URL` at a docling-serve instance; for Docker, add `docling-ml` to `RAYRAG_FEATURES` (build needs `cdn.pyke.io`) and mount the models at `/app/.models` or point `DOCLING_RS_MODELS_DIR` at the mounted directory.
+- **PDF text layer and local OCR:** the built-in PDF parser extracts the text layer, outlines, nested Form text and CMap/CID-mapped fonts. Pages that contain only images, or a mix of text and images (hybrid pages), are rendered locally with Ghostscript (216 DPI) and sent to the configured OCR client (`RAYRAG_OCR_PROVIDER`, for example PaddleOCR, DeepSeek OCR or an OCR proxy); text-layer glyphs are clipped from the rendered image before OCR and the OCR text is merged with the text layer. Without an OCR client the page reports its page number and setup steps; alternatively select a PDF layout backend (`PaddleOCR`, `MinerU`, `Mistral OCR`, `SoMark`, `OpenDataLoader`, `MonkeyOCRv2`, `Docling` or `OXR`) in the dataset parser settings and configure its endpoint and credentials.
+- **Ghostscript:** local PDF page rendering (scanned-page OCR, figure/table crops) needs Ghostscript (`gs`). The Docker image ships it; a bare Linux or FPK install needs it on `PATH` (for example `apt-get install ghostscript`) or `RAYRAG_GS_BIN` pointing at the `gs` executable. `RAYRAG_GS_CMAP_DIR` overrides the CMap resource directory (defaults to the Ghostscript installation's `Resource/CMap`).
+- **Images:** JPG/JPEG/PNG/WebP/GIF/BMP/TIFF need a working OCR client or a tenant default image-to-text model with image-input support, API base URL and credentials. BMP/TIFF are converted to PNG for vision requests with bounded decoding; valid small images are not skipped by file size. Missing clients, failed requests and empty output produce actionable errors instead of metadata-only chunks. The standalone `picture` parser also extracts image text and returns setup guidance when recognition is unavailable.
+- **SVG:** parsing extracts text elements only. For path-only or outlined text images, export PNG/JPEG and configure OCR or an image-to-text model; marker-only SVG output is rejected.
+- **OCR and PDF layout providers:** `RAYRAG_OCR_PROVIDER=proxy` + `RAYRAG_OCR_BASE_URL`; `paddleocr` + `PADDLEOCR_BASE_URL`/`PADDLEOCR_ACCESS_TOKEN`/`PADDLEOCR_ALGORITHM`; `deepseek` + `RAYRAG_OCR_BASE_URL`/`RAYRAG_OCR_API_KEY`; `opendataloader` + `OPENDATALOADER_*`; or a PDF layout backend. OXR requires `OXR_BASE_URL` (and `OXR_API_KEY` when authentication is required). SoMark uses `SOMARK_BASE_URL`/`SOMARK_API_KEY`; Mistral OCR uses `MISTRAL_OCR_API_KEY`/`MISTRAL_OCR_BASE_URL`/`MISTRAL_OCR_MODEL`; MinerU uses `MINERU_APISERVER`, `MINERU_API_KEY` when authentication is required, `MINERU_BACKEND` (`pipeline`, `vlm-engine`, `hybrid-engine`, `vlm-http-client`, `hybrid-http-client`; legacy backend names are also accepted) and `MINERU_SERVER_URL` for the two HTTP model backends. Restart the server after environment changes and reparse. External PDF parsing failures include the provider name and configuration checks.
+- **Vision timeouts:** local/LAN vision endpoints have no connection or total request timeout; public endpoints use a 10-second connection timeout and `RAYRAG_MODEL_TIMEOUT`. Response-size limits still apply.
+- **PDF details:** pages with drawn image/Form content and no extracted text report their page number; nested PDF Forms are extracted with local fonts and coordinates, and broken or cyclic references report the page and resource name; single-quote and double-quote text operations retain line spacing and character/word spacing; unreadable page or font mapping streams fail with the page number, font name and repair guidance.
+- **Office, CSV and text:** legacy DOC must be converted to DOCX; legacy XLS workbooks are read natively through calamine; CSV, XLS and XLSX include rows beyond 1000 and all worksheets, readable datetime strings, True/False booleans, and CSV read failures include UTF-8 repair guidance. Damaged or encrypted Office/PDF files report the file name, underlying error and repair steps. YAML/YML, TOML and EML are accepted as text documents; Office formats are DOCX/XLSX/XLS/PPTX. CLI `parse` loads environment clients, not the web tenant's vision model.
+- **Audio:** requires `RAYRAG_ASR_API_BASE` and `RAYRAG_ASR_MODEL`, plus `RAYRAG_ASR_API_KEY` when authentication is required; the endpoint must support `/audio/transcriptions`. Missing clients, request errors and empty transcriptions fail with configuration guidance instead of indexing audio metadata.
+- **Video:** `.mp4`, `.mov`, `.avi`, `.flv`, `.mpeg`, `.mpg`, `.webm`, `.wmv`, `.3gp`, `.3gpp`, `.mkv` are described by the default vision model: three frames (10% / 50% / 90% of the duration) are extracted with `ffmpeg`/`ffprobe` and summarized in one request. Set `parser_config.video_prompt` to customize the prompt; the Docker image ships `ffmpeg`, while a bare host or FPK install needs it on `PATH` (missing binaries fail with install guidance).
+
 ### Data sources: WebDAV and local folders
 
 Add a **Data source** from the data-source page; WebDAV and local-folder sources sync
@@ -541,9 +554,10 @@ to allow a self-signed certificate for any other host.
 | Document | Content |
 |---|---|
 | [`README.zh-CN.md`](README.zh-CN.md) | this README in Chinese |
-| [`docs/advanced.md`](docs/advanced.md) | architecture, full environment reference, password/TLS, Agent canvas executor, parser integrations |
-| [`docs/providers-cn.md`](docs/providers-cn.md) | connectors and search sources for mainland-China networks |
-| [`CHANGELOG.md`](CHANGELOG.md) | what changed in every release |
+| [`docs/advanced.md`](docs/advanced.md) | architecture, key environment variables and defaults, password/TLS, Agent canvas executor, parser integrations |
+| [`docs/providers-cn.md`](docs/providers-cn.md) | mainland-China model endpoints, connectors and search sources |
+| [`.env.example`](.env.example) | complete configuration template with comments and defaults |
+| [`CHANGELOG.md`](CHANGELOG.md) | release history |
 | [`NOTICE`](NOTICE) | upstream attribution and third-party assets |
 
 ---

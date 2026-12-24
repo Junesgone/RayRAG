@@ -466,7 +466,21 @@ impl VisionClient {
             crate::llm::send_bedrock_request(&self.client, &url, &region, &auth, &payload).await?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            // Read the error body through the shared bounded reader: a misbehaving
+            // endpoint (or proxy) must not be able to buffer an unbounded body just
+            // because the request failed.
+            let text = crate::common::cmd_timeout::read_text_limited(
+                response,
+                crate::common::cmd_timeout::body_limit_bytes(),
+                "Bedrock vision API error",
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    "Bedrock vision API error body could not be read within the response limit: {error}"
+                );
+                String::new()
+            });
             return Err(crate::llm::bedrock_http_error(status, &text));
         }
         let json: Value = crate::common::cmd_timeout::read_json_limited(

@@ -459,9 +459,22 @@ fn is_deepseek_endpoint(api_base: &str) -> bool {
     api_base.to_ascii_lowercase().contains("api.deepseek.com")
 }
 
-/// The application API (server tools, safety, thinking) is documented for
-/// deepseek-flash; the V4 aliases are the same family. The legacy
-/// deepseek-chat / deepseek-reasoner names do not accept these fields.
+/// True when a chat request targets DeepSeek (the upstream LiteLLM provider
+/// `DeepSeek`): the configured provider names DeepSeek, or the base URL is
+/// DeepSeek's endpoint. Upstream keys both the `max_tokens` mapping and the
+/// provider-wide `thinking` payload on the provider, not on the model name.
+fn is_deepseek_chat_provider(provider: Option<&str>, api_base: &str) -> bool {
+    provider
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("deepseek")
+        || is_deepseek_endpoint(api_base)
+}
+
+/// The application API (server tools, safety) is documented for deepseek-flash;
+/// the V4 aliases are the same family. The legacy deepseek-chat /
+/// deepseek-reasoner names do not accept these application fields. The
+/// provider-wide `thinking` switch is handled separately, matching upstream.
 fn is_deepseek_app_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     model == "deepseek-flash"
@@ -5959,9 +5972,12 @@ impl LlmClient {
         &self,
         messages: &[ToolChatMessage],
         tools: &[serde_json::Value],
+        tool_choice: Option<&serde_json::Value>,
         generation: GenerationParams,
     ) -> Result<ToolChatCompletion> {
-        let body = build_anthropic_tool_request_body(&self.config, messages, tools, generation);
+        let mut body =
+            build_anthropic_tool_request_body(&self.config, messages, tools, generation);
+        apply_anthropic_tool_choice(&mut body, tools, tool_choice);
         let response = self
             .anthropic_request(&body)
             .send()
@@ -5993,9 +6009,12 @@ impl LlmClient {
         &self,
         messages: &[ToolChatMessage],
         tools: &[serde_json::Value],
+        tool_choice: Option<&serde_json::Value>,
         generation: GenerationParams,
     ) -> Result<ToolChatCompletion> {
-        let body = build_responses_tool_request_body(&self.config, messages, tools, generation);
+        let mut body =
+            build_responses_tool_request_body(&self.config, messages, tools, generation);
+        apply_responses_tool_choice(&mut body, tools, tool_choice);
         let response = self
             .responses_request(&body)
             .send()
@@ -6579,6 +6598,25 @@ impl LlmClient {
         tools: &[serde_json::Value],
         patch: GenerationParamsPatch,
     ) -> Result<ToolChatCompletion> {
+        self.tool_chat_completion_with_choice(messages, tools, None, patch)
+            .await
+    }
+
+    /// Tool-calling round with an explicit OpenAI-style `tool_choice`.
+    ///
+    /// `tool_choice` uses the OpenAI Chat Completions shape (`"auto"`,
+    /// `"none"`, `"required"` or
+    /// `{"type":"function","function":{"name":"..."}}`) and is translated to
+    /// the active protocol. `None` keeps the upstream RAGFlow default
+    /// `"auto"`. `"none"` removes `tools` and `tool_choice` entirely,
+    /// including DeepSeek server tools.
+    pub async fn tool_chat_completion_with_choice(
+        &self,
+        messages: &[ToolChatMessage],
+        tools: &[serde_json::Value],
+        tool_choice: Option<&serde_json::Value>,
+        patch: GenerationParamsPatch,
+    ) -> Result<ToolChatCompletion> {
         let generation = self.config.generation.merged(patch);
         match self.chat_protocol() {
             ChatProtocol::Replicate => {
@@ -6593,12 +6631,12 @@ impl LlmClient {
             }
             ChatProtocol::Anthropic => {
                 return self
-                    .anthropic_tool_completion(messages, tools, generation)
+                    .anthropic_tool_completion(messages, tools, tool_choice, generation)
                     .await;
             }
             ChatProtocol::Responses => {
                 return self
-                    .responses_tool_completion(messages, tools, generation)
+                    .responses_tool_completion(messages, tools, tool_choice, generation)
                     .await;
             }
             ChatProtocol::BaiduYiyan => {
@@ -6631,23 +6669,7 @@ impl LlmClient {
             validate_mws_chat_messages(&public_messages)?;
         }
         let mut body = build_chat_request_body(&self.config, public_messages, generation);
-        if !tools.is_empty() {
-            let object = body
-                .as_object_mut()
-                .expect("the static chat request body is an object");
-            // Keep any DeepSeek server tools the builder already declared; the
-            // function tools an agent supplies must not erase them.
-            let mut merged = match object.remove("tools") {
-                Some(serde_json::Value::Array(existing)) => existing,
-                _ => Vec::new(),
-            };
-            merged.extend(tools.iter().cloned());
-            object.insert("tools".into(), serde_json::Value::Array(merged));
-            object.insert(
-                "tool_choice".into(),
-                serde_json::Value::String("auto".into()),
-            );
-        }
+        apply_openai_tool_choice(&mut body, tools, tool_choice);
         let json = self.send_chat_request(&body).await?;
         let mut completion = parse_openai_tool_chat_completion(&json)?;
         if is_minimax_chat(self.config.provider.as_deref(), &self.config.api_base) {
@@ -6946,6 +6968,137 @@ impl LlmClient {
     }
 }
 
+/// True when an OpenAI-style `tool_choice` disables tools entirely
+/// (`"none"`, or an Anthropic-style `{"type":"none"}`).
+fn tool_choice_is_none(tool_choice: Option<&serde_json::Value>) -> bool {
+    match tool_choice {
+        Some(serde_json::Value::String(choice)) => choice == "none",
+        Some(serde_json::Value::Object(object)) => {
+            object.get("type").and_then(serde_json::Value::as_str) == Some("none")
+        }
+        _ => false,
+    }
+}
+
+/// Function name from an OpenAI-style named choice
+/// (`{"type":"function","function":{"name":"..."}}`).
+fn named_tool_choice(tool_choice: Option<&serde_json::Value>) -> Option<&str> {
+    let object = tool_choice?.as_object()?;
+    if object.get("type").and_then(serde_json::Value::as_str) != Some("function") {
+        return None;
+    }
+    object
+        .get("function")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|function| function.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+/// Apply an OpenAI-style `tool_choice` to an OpenAI-compatible request body.
+/// `None` keeps the upstream default `"auto"`; `"none"` removes `tools`
+/// (including DeepSeek server tools) and `tool_choice` entirely.
+fn apply_openai_tool_choice(
+    body: &mut serde_json::Value,
+    tools: &[serde_json::Value],
+    tool_choice: Option<&serde_json::Value>,
+) {
+    let object = body
+        .as_object_mut()
+        .expect("the static chat request body is an object");
+    if tool_choice_is_none(tool_choice) {
+        object.remove("tools");
+        object.remove("tool_choice");
+        return;
+    }
+    if tools.is_empty() {
+        return;
+    }
+    // Keep any DeepSeek server tools the builder already declared; the
+    // function tools an agent supplies must not erase them.
+    let mut merged = match object.remove("tools") {
+        Some(serde_json::Value::Array(existing)) => existing,
+        _ => Vec::new(),
+    };
+    merged.extend(tools.iter().cloned());
+    object.insert("tools".into(), serde_json::Value::Array(merged));
+    object.insert(
+        "tool_choice".into(),
+        tool_choice
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::String("auto".into())),
+    );
+}
+
+/// Translate an OpenAI-style `tool_choice` to the Anthropic Messages shape.
+/// `None` means tools must be omitted (`"none"`); the default is
+/// `{"type":"auto"}`.
+fn anthropic_tool_choice(tool_choice: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    if tool_choice_is_none(tool_choice) {
+        return None;
+    }
+    if let Some(name) = named_tool_choice(tool_choice) {
+        return Some(serde_json::json!({"type": "tool", "name": name}));
+    }
+    match tool_choice.and_then(serde_json::Value::as_str) {
+        Some("required") => Some(serde_json::json!({"type": "any"})),
+        _ => Some(serde_json::json!({"type": "auto"})),
+    }
+}
+
+/// Translate an OpenAI-style `tool_choice` to the Responses API shape.
+/// `None` means tools must be omitted (`"none"`); the default is `"auto"`.
+fn responses_tool_choice(tool_choice: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    if tool_choice_is_none(tool_choice) {
+        return None;
+    }
+    if let Some(name) = named_tool_choice(tool_choice) {
+        return Some(serde_json::json!({"type": "function", "name": name}));
+    }
+    match tool_choice.and_then(serde_json::Value::as_str) {
+        Some("required") => Some(serde_json::Value::String("required".into())),
+        _ => Some(serde_json::Value::String("auto".into())),
+    }
+}
+
+fn apply_anthropic_tool_choice(
+    body: &mut serde_json::Value,
+    tools: &[serde_json::Value],
+    tool_choice: Option<&serde_json::Value>,
+) {
+    match anthropic_tool_choice(tool_choice) {
+        Some(choice) if !tools.is_empty() => {
+            body["tool_choice"] = choice;
+        }
+        None => {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("tools");
+                object.remove("tool_choice");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_responses_tool_choice(
+    body: &mut serde_json::Value,
+    tools: &[serde_json::Value],
+    tool_choice: Option<&serde_json::Value>,
+) {
+    match responses_tool_choice(tool_choice) {
+        Some(choice) if !tools.is_empty() || body.get("tools").is_some() => {
+            body["tool_choice"] = choice;
+        }
+        None => {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("tools");
+                object.remove("tool_choice");
+            }
+        }
+        _ => {}
+    }
+}
+
 fn build_chat_request_body(
     config: &LlmConfig,
     messages: Vec<serde_json::Value>,
@@ -6964,15 +7117,36 @@ fn build_chat_request_body(
         });
     }
     let model = config.model.as_str();
+    let model_lower = model.to_ascii_lowercase();
+    let provider_lower = config
+        .provider
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base_lower = config.api_base.to_ascii_lowercase();
+    // Upstream `Base._clean_conf` drops `max_tokens` on every provider, and
+    // `LiteLLMBase._clean_conf` keeps it only for DeepSeek (mapping
+    // `max_completion_tokens`/`max_tokens` back to a positive `max_tokens`).
+    // MistralChat's own whitelist also keeps `max_tokens`. GPT-5/o-series,
+    // MWS and the Anthropic/Responses/Bedrock/Vertex builders below use their
+    // protocol-specific token fields instead.
+    let deepseek = is_deepseek_chat_provider(config.provider.as_deref(), &config.api_base);
+    let mistral_provider =
+        provider_lower.contains("mistral") || base_lower.contains("mistral.ai");
+    let mistral = mistral_provider
+        || model_lower.starts_with("mistral")
+        || model_lower.starts_with("codestral");
     let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
-        "max_tokens": generation.max_tokens,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
         "frequency_penalty": generation.frequency_penalty,
         "presence_penalty": generation.presence_penalty,
     });
+    if generation.max_tokens > 0 && (deepseek || mistral_provider) {
+        body["max_tokens"] = serde_json::json!(generation.max_tokens);
+    }
     // RAGFlow `_apply_model_family_policies`: the Qwen3 family disables
     // thinking via extra_body on non-stream chat requests so the raw
     // reasoning_content thinking chain is not emitted inline.
@@ -6988,13 +7162,6 @@ fn build_chat_request_body(
     // explicitly enabled for the Qwen3 family; for any other model the
     // chat_template_kwargs form is emitted so llama.cpp-served reasoning
     // models (DeepSeek-R1 style) honor the switch too.
-    let model_lower = model.to_ascii_lowercase();
-    let provider_lower = config
-        .provider
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let base_lower = config.api_base.to_ascii_lowercase();
     // Reasoning models (OpenAI o-series and GPT-5) accept
     // `max_completion_tokens` instead of the deprecated `max_tokens`.
     let model_leaf = model_lower.rsplit('/').next().unwrap_or(&model_lower);
@@ -7068,11 +7235,7 @@ fn build_chat_request_body(
         }
     }
     // Upstream MistralChat only sends temperature/top_p/max_tokens.
-    if provider_lower.contains("mistral")
-        || base_lower.contains("mistral.ai")
-        || model_lower.starts_with("mistral")
-        || model_lower.starts_with("codestral")
-    {
+    if mistral {
         if let Some(object) = body.as_object_mut() {
             object.remove("presence_penalty");
             object.remove("frequency_penalty");
@@ -7152,40 +7315,47 @@ fn apply_deepseek_options(
     config: &LlmConfig,
     generation: GenerationParams,
 ) {
-    if !is_deepseek_endpoint(&config.api_base) || !is_deepseek_app_model(&config.model) {
+    if !is_deepseek_chat_provider(config.provider.as_deref(), &config.api_base) {
         return;
     }
     let options = &config.deepseek;
-    let mut server_tools = Vec::new();
-    if options.web_search {
-        server_tools.push(serde_json::json!({"type": "deepseek_web_search"}));
-    }
-    if options.read_url {
-        server_tools.push(serde_json::json!({"type": "deepseek_read_url"}));
-    }
-    if !server_tools.is_empty() {
-        let object = body
-            .as_object_mut()
-            .expect("the static chat request body is an object");
-        // tool_choice=none means "no tools at all", including URL reading.
-        let tool_choice_is_none = object
-            .get("tool_choice")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| value == "none");
-        if !tool_choice_is_none {
-            match object.get_mut("tools") {
-                Some(serde_json::Value::Array(existing)) => existing.extend(server_tools),
-                _ => {
-                    object.insert("tools".into(), serde_json::Value::Array(server_tools));
+    // Server tools and the safety switch belong to the DeepSeek application
+    // models on api.deepseek.com. Forwarding them to another provider (or the
+    // legacy DeepSeek names) would be an unknown-field error.
+    if is_deepseek_endpoint(&config.api_base) && is_deepseek_app_model(&config.model) {
+        let mut server_tools = Vec::new();
+        if options.web_search {
+            server_tools.push(serde_json::json!({"type": "deepseek_web_search"}));
+        }
+        if options.read_url {
+            server_tools.push(serde_json::json!({"type": "deepseek_read_url"}));
+        }
+        if !server_tools.is_empty() {
+            let object = body
+                .as_object_mut()
+                .expect("the static chat request body is an object");
+            // tool_choice=none means "no tools at all", including URL reading.
+            let tool_choice_is_none = object
+                .get("tool_choice")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value == "none");
+            if !tool_choice_is_none {
+                match object.get_mut("tools") {
+                    Some(serde_json::Value::Array(existing)) => existing.extend(server_tools),
+                    _ => {
+                        object.insert("tools".into(), serde_json::Value::Array(server_tools));
+                    }
                 }
             }
         }
+        if let Some(level) = &options.safety_check {
+            body["safety_check"] = serde_json::json!({"level": level});
+        }
     }
-    if let Some(level) = &options.safety_check {
-        body["safety_check"] = serde_json::json!({"level": level});
-    }
-    // RAGFlow's reasoning toggle maps onto DeepSeek's thinking switch; an
-    // explicit DEEPSEEK_THINKING value wins.
+    // Upstream `_apply_model_family_policies` sends the `thinking` switch on
+    // every DeepSeek-provider LiteLLM call (ordinary, streaming and tool
+    // rounds), defaulting to disabled. RAGFlow's reasoning toggle maps onto
+    // it; an explicit DEEPSEEK_THINKING value wins.
     let thinking = options.thinking.clone().unwrap_or_else(|| {
         if generation.reasoning {
             "enabled".to_string()

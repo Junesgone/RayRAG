@@ -3204,11 +3204,17 @@ pub(crate) fn queue_document_processing(
         &doc.kb_id,
         priority,
     )?;
-    if created
-        && let Err(error) =
-            state
-                .docs
-                .update_status(&doc.id, "UNSTARTED", 0.0, "Queued for parsing")
+    if !created {
+        // The durable TaskQueue already holds a live (pending/running) task for
+        // this document. Re-submitting it to the executor would hand the same
+        // task to the executor and the legacy dispatcher simultaneously, so a
+        // repeated parse request is a no-op that returns the existing task id.
+        return Ok(task_id);
+    }
+    if let Err(error) =
+        state
+            .docs
+            .update_status(&doc.id, "UNSTARTED", 0.0, "Queued for parsing")
     {
         if let Err(cancel_error) = state.tasks.request_cancel(&task_id) {
             tracing::error!(%cancel_error, %task_id, "Failed to cancel the queued task after a status write failure");
@@ -3219,7 +3225,7 @@ pub(crate) fn queue_document_processing(
     // the executor's worker pool runs `process_document` off the request path.
     // The TaskQueue lease makes this execution exclusive with the legacy
     // dispatcher, so queueing here is idempotent with `dispatch_pending_document_tasks`.
-    state
+    if let Err(error) = state
         .task_executor
         .submit(crate::task_executor::ExecTask {
             id: task_id.clone(),
@@ -3239,11 +3245,22 @@ pub(crate) fn queue_document_processing(
                 .unwrap_or_default()
                 .as_millis() as u64,
         })
-        .map_err(|error| {
+    {
+        if error.is_queue_full() {
+            // The task is already durable in TaskQueue and the legacy dispatcher
+            // still drains it, so backpressure from the executor queue is logged
+            // instead of turning a successfully queued parse into an error.
+            tracing::warn!(
+                %task_id,
+                %error,
+                "Task executor queue is full; leaving the durable task to the legacy dispatcher"
+            );
+        } else {
             // Answering "queued for parsing" while the executor is shut down leaves the
             // document UNSTARTED for ever with nothing to explain why.
-            anyhow::anyhow!("Failed to queue the parse task: {error}")
-        })?;
+            return Err(anyhow::anyhow!("Failed to queue the parse task: {error}"));
+        }
+    }
     Ok(task_id)
 }
 
@@ -3261,6 +3278,18 @@ fn document_executor_handler(state: Arc<AppState>) -> crate::task_executor::Task
               progress: crate::task_executor::ProgressCallback| {
             let state = state.clone();
             Box::pin(async move {
+                // The legacy dispatcher and this executor both scan TaskQueue. The
+                // queue's local activation guard lets only one of them execute a
+                // given task at a time (the persisted lease covers other
+                // processes), so a duplicate submission is skipped instead of
+                // consuming a second worker permit.
+                let Some(_active_guard) = state.tasks.activate(&task.id) else {
+                    tracing::debug!(
+                        task_id = %task.id,
+                        "Document task is already active in another worker; skipping duplicate executor submission"
+                    );
+                    return Ok(0);
+                };
                 let Some(doc) = state.docs.get(&task.doc_id) else {
                     return Err(crate::task_executor::TaskError::permanent(
                         "Document metadata is missing",
@@ -3330,6 +3359,116 @@ async fn process_document(
     process_document_with_range(state, doc, path, task_id, 0, -1).await
 }
 
+/// Aborts the detached progress-heartbeat task on every exit path, including a
+/// dropped processing future (lease loss / cancellation), so the heartbeat can
+/// never outlive the attempt it belongs to and keep rewriting a stale row.
+struct HeartbeatTask(Option<tokio::task::JoinHandle<()>>);
+
+impl HeartbeatTask {
+    fn spawn(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for HeartbeatTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Repair a document row that would otherwise stay RUNNING after this worker
+/// lost its TaskQueue lease (renew failure, claim race or lease-token mismatch):
+/// - a live worker owning the task keeps responsibility for the row;
+/// - a pending/expired task is reset to UNSTARTED so the dispatcher retries;
+/// - a cancelled/failed task maps to CANCELLED/FAILED;
+/// - a missing task maps to FAILED with `fallback_message`.
+fn reconcile_document_status_after_lease_loss(
+    state: &AppState,
+    task_id: &str,
+    doc_id: &str,
+    fallback_message: &str,
+) {
+    if state.docs.get(doc_id).map(|doc| doc.run).as_deref() != Some("RUNNING") {
+        // Missing document, or another worker already moved it to a terminal /
+        // recoverable state: there is no stuck RUNNING row to repair.
+        return;
+    }
+    let task = state.tasks.get(task_id);
+    let (run, progress, message) = match task.as_ref() {
+        Some(task)
+            if task.status == "running"
+                && state.tasks.owns_lease(task_id, &task.lease_token) =>
+        {
+            tracing::warn!(
+                %task_id,
+                %doc_id,
+                "Task lease lost to another live worker; leaving the document status to the new owner"
+            );
+            return;
+        }
+        Some(task) if task.status == "pending" => {
+            let message = if task.message.trim().is_empty() {
+                "Queued for retry".to_string()
+            } else {
+                task.message.clone()
+            };
+            ("UNSTARTED", 0.0, message)
+        }
+        Some(task) if task.status == "running" => (
+            "UNSTARTED",
+            0.0,
+            format!("Recovering expired worker lease: {fallback_message}"),
+        ),
+        Some(task) if task.status == "cancelled" => {
+            let message = if task.message.trim().is_empty() {
+                "Processing cancelled".to_string()
+            } else {
+                task.message.clone()
+            };
+            ("CANCELLED", 1.0, message)
+        }
+        Some(task) if task.status == "failed" => {
+            let message = if task.message.trim().is_empty() {
+                fallback_message.to_string()
+            } else {
+                task.message.clone()
+            };
+            ("FAILED", 1.0, message)
+        }
+        Some(task) if task.status == "done" => ("DONE", 1.0, "Indexed document".to_string()),
+        _ => ("FAILED", 1.0, fallback_message.to_string()),
+    };
+    match state.docs.update_status(doc_id, run, progress, &message) {
+        Ok(true) => tracing::warn!(
+            %doc_id,
+            %task_id,
+            run,
+            "Reconciled document status after task lease loss"
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::error!(
+            %error,
+            %doc_id,
+            %task_id,
+            "Failed to reconcile document status after task lease loss"
+        ),
+    }
+}
+
+/// Persist an explicit FAILED document row when the task-state write failed and
+/// the normal failure/retry branch could not record the outcome.
+fn mark_document_failed(state: &AppState, doc_id: &str, message: &str) {
+    if let Err(error) = state.docs.update_status(doc_id, "FAILED", 1.0, message) {
+        tracing::error!(%error, %doc_id, "Failed to persist FAILED document status");
+    }
+}
+
 async fn process_document_with_range(
     state: Arc<AppState>,
     doc: crate::api::document::DocRecord,
@@ -3359,6 +3498,21 @@ async fn process_document_with_range(
         Ok(None) => return,
         Err(error) => {
             tracing::error!(%task_id, %error, "Failed to persist task attempt");
+            // The claim failed, so the task stays queued (or claimed elsewhere);
+            // reset a stale RUNNING row to a recoverable state instead of leaving
+            // the document parsing for ever.
+            if let Err(status_error) = state.docs.update_status(
+                &doc.id,
+                "UNSTARTED",
+                0.0,
+                "Failed to claim parse task; it stays queued for retry",
+            ) {
+                tracing::error!(
+                    doc_id = %doc.id,
+                    %status_error,
+                    "Failed to reset document status after claim failure"
+                );
+            }
             return;
         }
     };
@@ -3376,7 +3530,7 @@ async fn process_document_with_range(
     let heartbeat_state = state.clone();
     let heartbeat_doc_id = doc.id.clone();
     let heartbeat_started = std::time::Instant::now();
-    let heartbeat = tokio::spawn(async move {
+    let mut progress_heartbeat = HeartbeatTask::spawn(tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             let elapsed = heartbeat_started.elapsed().as_secs();
@@ -3402,7 +3556,7 @@ async fn process_document_with_range(
                 ),
             );
         }
-    });
+    }));
     let processing = async {
         let kb = state
             .kbs
@@ -3457,7 +3611,7 @@ async fn process_document_with_range(
             })?;
             Ok::<_, anyhow::Error>((config, chunks, report))
         }.await;
-        heartbeat.abort();
+        progress_heartbeat.abort();
         let (config, chunks, report) = match parsed {
             Ok(result) => result,
             Err(error) => {
@@ -3617,9 +3771,21 @@ async fn process_document_with_range(
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::warn!(%task_id, "Discarding result after task lease was lost");
+                    reconcile_document_status_after_lease_loss(
+                        &state,
+                        &task_id,
+                        &doc.id,
+                        "Task lease was lost before the completed task could be recorded",
+                    );
                 }
                 Err(error) => {
                     tracing::error!(%task_id, %error, "Failed to persist completed task");
+                    reconcile_document_status_after_lease_loss(
+                        &state,
+                        &task_id,
+                        &doc.id,
+                        &format!("Failed to persist completed task: {error}"),
+                    );
                 }
             }
         }
@@ -3645,9 +3811,26 @@ async fn process_document_with_range(
                 .update_claimed(&task_id, &lease.token, "pending", 0.0, &message)
             {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => {
+                    tracing::warn!(
+                        %task_id,
+                        "Task lease was lost before the retry state could be recorded"
+                    );
+                    reconcile_document_status_after_lease_loss(
+                        &state,
+                        &task_id,
+                        &doc.id,
+                        &message,
+                    );
+                    return;
+                }
                 Err(save_error) => {
                     tracing::error!(%task_id, %save_error, "Failed to persist retry state");
+                    mark_document_failed(
+                        &state,
+                        &doc.id,
+                        &format!("Failed to persist retry state: {save_error}"),
+                    );
                     return;
                 }
             }
@@ -3669,9 +3852,26 @@ async fn process_document_with_range(
                 .update_claimed(&task_id, &lease.token, "failed", 1.0, &message)
             {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => {
+                    tracing::warn!(
+                        %task_id,
+                        "Task lease was lost before the failure could be recorded"
+                    );
+                    reconcile_document_status_after_lease_loss(
+                        &state,
+                        &task_id,
+                        &doc.id,
+                        &message,
+                    );
+                    return;
+                }
                 Err(save_error) => {
                     tracing::error!(%task_id, %save_error, "Failed to persist failed task");
+                    mark_document_failed(
+                        &state,
+                        &doc.id,
+                        &format!("Failed to persist parse failure: {save_error}; {message}"),
+                    );
                     return;
                 }
             }
@@ -4487,7 +4687,10 @@ fn start_mirror_repair(state: Arc<AppState>) {
 }
 
 fn start_document_task_dispatcher(state: Arc<AppState>) {
-    let task_slots = Arc::new(tokio::sync::Semaphore::new(max_concurrent_document_tasks()));
+    // Share the TaskExecutor's semaphore: the legacy dispatcher and the async
+    // executor are two consumers of one TaskQueue, so they must also share one
+    // concurrency pool instead of each acquiring up to the limit separately.
+    let task_slots = state.task_executor.semaphore();
     dispatch_pending_document_tasks(state.clone(), task_slots.clone());
     tokio::spawn(async move {
         let mut interval =
@@ -5545,6 +5748,15 @@ async fn logout(
 /// masquerading as a session problem. Page paths keep the friendly HTML 404.
 async fn unrouted_path(req: axum::http::Request<axum::body::Body>) -> axum::response::Response {
     let path = req.uri().path().to_string();
+    if is_openai_api_path(&path) {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            format!("No such OpenAI endpoint: {path}"),
+            "invalid_request_error",
+            Some("not_found"),
+            None,
+        );
+    }
     if path.starts_with("/api/") {
         tracing::warn!(%path, "unrouted API path answered with JSON 404");
         return (
@@ -6578,7 +6790,7 @@ async fn require_api_auth(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let protected_path = path.starts_with("/api/v1/") || path == "/v1" || path.starts_with("/v1/");
+    let protected_path = path.starts_with("/api/v1/") || is_openai_api_path(path);
     if request.method() == Method::OPTIONS
         || !protected_path
         || public_api_request(request.method(), path)
@@ -6638,6 +6850,20 @@ async fn require_api_auth(
         });
         next.run(request).await
     } else {
+        if is_openai_api_path(path) {
+            let mut response = openai_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "authentication_error",
+                Some("invalid_api_key"),
+                None,
+            );
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+            return response;
+        }
         (
             StatusCode::UNAUTHORIZED,
             Json(ApiResponse {
@@ -6648,6 +6874,47 @@ async fn require_api_auth(
         )
             .into_response()
     }
+}
+
+/// OpenAI-compatible endpoints live outside `/api/v1` under `/v1`.
+fn is_openai_api_path(path: &str) -> bool {
+    path == "/v1" || path.starts_with("/v1/")
+}
+
+/// Catch-all for `/v1/*` paths the router did not match: OpenAI clients need a
+/// JSON `not_found` envelope for every method, not the SPA HTML 404 page.
+async fn unmatched_openai_endpoint(req: Request) -> Response {
+    let path = req.uri().path();
+    openai_error_response(
+        StatusCode::NOT_FOUND,
+        format!("No such OpenAI endpoint: {path}"),
+        "invalid_request_error",
+        Some("not_found"),
+        None,
+    )
+}
+
+/// One OpenAI-style error body (`{error:{message,type,param,code}}`) with an HTTP
+/// status, matching `api::openai_proxy`'s hand-written replies.
+fn openai_error_response(
+    status: StatusCode,
+    message: impl Into<String>,
+    kind: &str,
+    code: Option<&str>,
+    param: Option<&str>,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message.into(),
+                "type": kind,
+                "param": param,
+                "code": code,
+            }
+        })),
+    )
+        .into_response()
 }
 
 async fn prometheus_metrics() -> Response {
@@ -6783,9 +7050,11 @@ async fn api_timing_middleware(req: Request, next: Next) -> Response {
 }
 
 async fn normalize_api_error_response(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/v1/");
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/v1/");
+    let is_openai = is_openai_api_path(&path);
     let response = next.run(req).await;
-    if !is_api {
+    if !is_api && !is_openai {
         return response;
     }
     let status = response.status();
@@ -6794,6 +7063,9 @@ async fn normalize_api_error_response(req: Request, next: Next) -> Response {
     // and typed extractors answer 422 text/plain. Normalise the whole class.
     if !status.is_client_error() {
         return response;
+    }
+    if is_openai {
+        return normalize_openai_error_response(response, status, &path).await;
     }
     let already_json = response
         .headers()
@@ -6822,6 +7094,62 @@ async fn normalize_api_error_response(req: Request, next: Next) -> Response {
         Json(json!({ "code": status.as_u16(), "message": message })),
     )
         .into_response()
+}
+
+/// Axum wire-level rejections (404/405/415/422/400) are HTML, plain text, or
+/// empty. OpenAI clients parse `{error:{message,type,param,code}}`, so rewrite
+/// any non-envelope 4xx under `/v1` into that shape while preserving the HTTP
+/// status and routing headers (`Allow`, `WWW-Authenticate`).
+async fn normalize_openai_error_response(
+    response: Response,
+    status: StatusCode,
+    path: &str,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Response::from_parts(parts, Body::empty()),
+    };
+    let already_envelope = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("error").cloned())
+        .is_some_and(|error| error.is_object());
+    if already_envelope {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = if status == StatusCode::NOT_FOUND {
+        format!("No such OpenAI endpoint: {path}")
+    } else if status == StatusCode::METHOD_NOT_ALLOWED {
+        format!("Method not allowed for OpenAI endpoint: {path}")
+    } else if detail.is_empty() || detail.starts_with('<') {
+        status
+            .canonical_reason()
+            .unwrap_or("request rejected")
+            .to_string()
+    } else {
+        detail.chars().take(600).collect()
+    };
+    let (kind, code) = match status {
+        StatusCode::UNAUTHORIZED => ("authentication_error", "invalid_api_key"),
+        StatusCode::FORBIDDEN => ("permission_error", "permission_denied"),
+        StatusCode::NOT_FOUND => ("invalid_request_error", "not_found"),
+        StatusCode::METHOD_NOT_ALLOWED => ("invalid_request_error", "method_not_allowed"),
+        StatusCode::TOO_MANY_REQUESTS => ("rate_limit_error", "rate_limit_exceeded"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => ("invalid_request_error", "unsupported_media_type"),
+        StatusCode::PAYLOAD_TOO_LARGE => ("invalid_request_error", "payload_too_large"),
+        _ => ("invalid_request_error", "invalid_request"),
+    };
+    let mut normalized = openai_error_response(status, message, kind, Some(code), None);
+    for name in [
+        axum::http::header::ALLOW,
+        axum::http::header::WWW_AUTHENTICATE,
+    ] {
+        if let Some(value) = parts.headers.get(&name) {
+            normalized.headers_mut().insert(name, value.clone());
+        }
+    }
+    normalized
 }
 
 fn configure_cors(router: Router) -> Router {
@@ -7969,6 +8297,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/embeddings", post(crate::api::openai_proxy::embeddings))
         .route("/v1/rerank", post(crate::api::openai_proxy::rerank))
         .route("/v1/models", get(crate::api::openai_proxy::list_models))
+        // Unmatched OpenAI endpoints answer JSON 404 for every method instead
+        // of falling through to the SPA HTML fallback service.
+        .route("/v1", axum::routing::any(unmatched_openai_endpoint))
+        .route("/v1/{*rest}", axum::routing::any(unmatched_openai_endpoint))
         .route(
             "/api/v1/models",
             get(crate::api::tenant_models::list_ragflow_models),
@@ -8938,6 +9270,11 @@ pub async fn run(
     // built-in builders (webhook, feishu) self-register here; enabled channels
     // from the environment config are started below and stopped on shutdown.
     let channels = crate::channels::bootstrap_registry().await;
+    // One shared concurrency budget for every document worker path: the legacy
+    // dispatcher and the async TaskExecutor both acquire from this semaphore,
+    // so their pools cannot add up to twice the configured limit.
+    let max_document_tasks = max_concurrent_document_tasks();
+    let document_task_slots = Arc::new(tokio::sync::Semaphore::new(max_document_tasks));
     let state = Arc::new(AppState {
         static_dir: static_dir.into(),
         port,
@@ -8999,10 +9336,13 @@ pub async fn run(
             &chat_channels_path,
         )?),
         tasks: Arc::new(crate::api::features::TaskQueue::new(&t)?),
-        task_executor: Arc::new(crate::task_executor::TaskExecutor::new(
-            "task_executor_0",
-            max_concurrent_document_tasks(),
-        )),
+        task_executor: Arc::new(
+            crate::task_executor::TaskExecutor::new_with_semaphore(
+                "task_executor_0",
+                max_document_tasks,
+                document_task_slots,
+            ),
+        ),
         agents: Arc::new(crate::api::features::AgentStore::new(&agents_path)?),
         agent_runs: Arc::new(crate::api::features::AgentRunRegistry::default()),
         agent_checkpoints: Arc::new(crate::agent_checkpoint::AgentCheckpointStore::new(

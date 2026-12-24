@@ -2,35 +2,11 @@
 
 [English](README.md) · **简体中文**
 
-### 文档解析配置
-
-- JPG/JPEG/PNG/WebP/GIF/BMP/TIFF 需要可用的 OCR 客户端，或在模型设置中配置支持图片输入的提供商（API 地址、密钥、模型名），并选择租户默认“图像转文本”模型。BMP/TIFF 在限制解码尺寸和内存的前提下转为 PNG 发送；有效小图不再按文件字节数跳过。缺少配置、请求失败或返回空内容会提示错误，不再将图片元数据占位符当作正文。
-- 独立 `picture` 解析入口也执行 OCR／文字提取，缺少识别配置时返回配置指引。
-- SVG 目前仅提取文字元素；仅含路径或已转曲文字的图片请先导出为 PNG/JPEG，再配置 OCR 客户端或图像转文本模型。仅有图片标记而没有正文的 SVG 不会被视为解析成功。
-- 本地/局域网视觉模型不设连接超时或总请求超时；公网视觉模型使用 10 秒连接超时和 `RAYRAG_MODEL_TIMEOUT`。响应体大小限制仍保留。
-- OCR 代理使用 `RAYRAG_OCR_PROVIDER=proxy` 和 `RAYRAG_OCR_BASE_URL`；PaddleOCR 使用 `RAYRAG_OCR_PROVIDER=paddleocr`、`PADDLEOCR_BASE_URL`、`PADDLEOCR_ACCESS_TOKEN`；DeepSeek OCR 使用 `RAYRAG_OCR_PROVIDER=deepseek`、`RAYRAG_OCR_BASE_URL`、`RAYRAG_OCR_API_KEY`。修改服务端环境配置后重启并重新解析。
-- 显式选择 PaddleOCR 布局时还使用 `PADDLEOCR_ALGORITHM`；OXR 布局需配置 `OXR_BASE_URL`，服务要求认证时填写 `OXR_API_KEY`。客户端缺失、请求失败或空响应均附配置检查与重新解析步骤。
-- SoMark 使用 `SOMARK_BASE_URL`，服务要求认证时填写 `SOMARK_API_KEY`。Mistral OCR 使用 `MISTRAL_OCR_API_KEY`、`MISTRAL_OCR_BASE_URL`、`MISTRAL_OCR_MODEL`。确认解析服务可用且有对应模型权限后重新解析。
-- MinerU 使用 `MINERU_APISERVER`、`MINERU_BACKEND`，服务要求认证时填写 `MINERU_API_KEY`。当前后端包括 `pipeline`、`vlm-engine`、`hybrid-engine`、`vlm-http-client`、`hybrid-http-client`，两个 HTTP 模型后端均需 `MINERU_SERVER_URL`，既有后端名称继续兼容。
-- 外部 PDF 解析失败会附带提供商名称和配置检查步骤。请确认 RayRAG 能访问服务端点、后端模型已加载，修正配置后重新解析。
-- 内置 PDF 解析器只读取文本层。扫描 PDF 需在知识库解析配置中选择 OCR 布局后端（如 PaddleOCR）并配置其服务地址和凭据；仅配置普通图片 OCR 不会给内置 PDF 解析器增加页面渲染能力。
-- PDF 本地页面渲染（扫描页 OCR、图片裁剪）使用 Ghostscript（`gs`）。Docker 镜像已内置；纯 Linux 或 FPK 安装需将 Ghostscript 放入 `PATH`（如 `apt-get install ghostscript`），或用 `RAYRAG_GS_BIN` 指向 `gs` 可执行文件。`RAYRAG_GS_CMAP_DIR` 可覆盖 CMap 资源目录（默认自动探测 Ghostscript 安装目录的 `Resource/CMap`）。
-- 扫描／文本混合 PDF 中，绘制了图像或 Form 内容却未提取到文字的页面会报告页码和 OCR 配置步骤。请配置支持 PDF 的 OCR 解析后端后重新解析全文。
-- PDF 嵌套 Form 中的文字按局部字体和坐标提取。Form 损坏或循环引用时显示页码、资源名和修复／OCR 配置步骤。完整页面渲染与扫描图片内文字仍需支持 PDF 的 OCR 后端。
-- PDF 单引号、双引号文本操作符保留文字、换行、字符间距及单词间距，避免换行文字遗漏。
-- PDF 任一页内容流或 ToUnicode 字体映射流解码失败时，解析会报告页码和恢复建议；字体映射错误同时包含字体名称。请修复并嵌入字体重新导出上传，或配置 OCR 文档解析客户端后重新解析。
-- Word/Excel 使用 DOCX/XLSX；旧版 DOC 请先转换为 DOCX，旧版 XLS 通过 calamine 原生读取。CLI `parse` 使用环境客户端配置，不会自动加载网页租户的视觉模型。
-- CSV／XLSX 正文提取包含 1000 行之后的数据及 XLSX 全部工作表。CSV 读取失败会提示修复、另存为 UTF-8 CSV 并重新上传。
-- 损坏或加密的 Office/PDF 会显示文件名、底层错误和修复步骤。请修复并导出未加密的 DOCX/XLSX/PPTX/PDF 后重新上传；PDF 错误同时提示检查所选 OCR 客户端的地址、密钥和模型配置。
-- 音频解析需要配置 `RAYRAG_ASR_API_BASE`、`RAYRAG_ASR_MODEL`，需要鉴权时填写 `RAYRAG_ASR_API_KEY`；服务须支持 `/audio/transcriptions`。缺少客户端、请求失败或转写为空均提示配置建议，不再把音频元数据当正文入库。
-
-- YAML/YML、TOML 和 EML 可作为文本类文档进入完整解析与检索管道。Office 文档使用 DOCX/XLSX/PPTX；旧版 DOC 请先转换。
-
 **一句话：把你的一堆文档（PDF / Word / Excel / PPT / 图片 / 网页）丢进去，就能用大白话提问，它从你的文档里找答案。**
 
 - 用 **Rust** 写，启动后只占 **几十 MB 内存**（RAGFlow 启动约 1 GB）。
 - 界面和功能对标开源项目 RAGFlow，但**不需要** MySQL、Elasticsearch、Redis、MinIO：
-  向量库用 [zvec](https://github.com/zvec-ai/zvec-rust)，状态以本地 JSON 为准并镜像到 **PostgreSQL 18.7**。
+  向量库用 [zvec](https://github.com/zvec-ai/zvec-rust)，状态以本地 JSON 为运行真源并镜像到 **PostgreSQL 18.7**。
 - 全程**国内网络可用**：镜像、依赖源、联网搜索都用国内可达的地址。
 - **可选 Microsoft GraphRAG v3.3.0**：每个知识库可选 Light/Global/Local/DRIFT，
   精确 hierarchical Leiden 社区、持久化社区报告/实体/关系向量，并提供有依据的图谱问答。
@@ -197,15 +173,15 @@ docker compose up -d --build
 编辑 `.env`，填这几行，然后 `docker compose up -d`：
 
 ```ini
-LLM_API_BASE=http://192.168.1.10:8088/v1     # 大语言模型地址
+LLM_API_BASE=http://192.168.1.10:8000/v1     # 大语言模型地址
 LLM_API_KEY=sk-xxxx
 LLM_MODEL=Qwen3.5-9B-Q4_K_M.gguf
 
-EMBED_API_BASE=http://192.168.1.10:8888/v1   # 向量模型地址
+EMBED_API_BASE=http://192.168.1.10:8001/v1   # 向量模型地址
 EMBED_API_KEY=
 EMBED_MODEL=Qwen3-Embedding-4B-Q4_K_M.gguf
 
-RERANK_API_BASE=http://192.168.1.10:8899/v1  # 重排模型（可选）
+RERANK_API_BASE=http://192.168.1.10:8002/v1  # 重排模型（可选）
 RERANK_MODEL=bge-reranker-v2-m3
 ```
 
@@ -218,8 +194,28 @@ RayRAG 提供 OpenAI 兼容接口，现成的客户端和工具可以直接指�
 
 1. 头像 → **`API`** → **`Generate`** 生成 API Key。
 2. 客户端 Base URL 填 `http://你的主机IP:9380/v1`，API Key 作为 Bearer Token。
-3. 可用接口：`POST /v1/chat/completions`（流式与工具调用）、`POST /v1/embeddings`、
-   `POST /v1/rerank`、`GET /v1/models`，兼容 OpenAI SDK、LangChain、OpenWebUI、Dify。
+3. 可用接口：
+   - `POST /v1/chat/completions` —— SSE 流式（`stream: true`、`stream_options.include_usage`）、
+     `tools`/`tool_choice`、assistant `tool_calls` 与 `role=tool` 消息、字符串或 content parts
+     数组；`model` 可填 `/v1/models` 返回的 `model@provider@instance` 选择器，虚拟 id
+     `rayrag-v1` 或字面量 `model` 使用租户默认对话模型。纯环境变量部署且未配置租户对话模型时，
+     任意名称都会回退到 `LLM_*` 环境模型。
+   - `POST /v1/embeddings` —— 字符串或数组 `input`，`encoding_format` 为 `float`（默认）或
+     `base64`；省略 `model` 时使用默认向量模型。
+   - `POST /v1/rerank` —— `query`、`documents` 与可选 `top_n`，返回 `index`、
+     `relevance_score`，提供商上报时附带 `usage`。
+   - `GET /v1/models` —— 租户对话模型选择器（空模型列表的实例会展开工厂模型）以及虚拟
+     `rayrag-v1`。
+4. 错误沿用 OpenAI `{ "error": { "message", "type", "param", "code" } }` 结构与对应 HTTP
+   状态码。
+
+```bash
+curl http://<你的主机>:9380/v1/chat/completions \
+  -H "Authorization: Bearer <api-key>" -H "Content-Type: application/json" \
+  -d '{"model":"rayrag-v1","messages":[{"role":"user","content":"总结这份手册"}]}'
+```
+
+兼容 OpenAI SDK、LangChain、OpenWebUI、Dify。
 
 `POST /api/v1/chat/completions` 是另一种 RAG 指南形状的接口（三种模式、`{code,message,data}` 包装），
 OpenAI 客户端请使用未带 `/api` 前缀的 `/v1/...` 路径。
@@ -266,9 +262,16 @@ RAYRAG_MIRROR_PROFILE=cn docker compose build rayrag
 `rayrag-postgres-data`（数据库）。不会上传到任何第三方服务器。
 
 **Q8：能处理图片、扫描件 PDF 吗？**
-能，需要配一个 OCR / 视觉模型（`OCR` 页签或 `Vision` 模型）。
-国内可选 PaddleOCR、MinerU、SoMark、OpenDataLoader、Docling 和 OXR，也可以接本机的视觉大模型。
-知识库不限制文件数量；上传受 `MAX_CONTENT_LENGTH`（默认 1 GiB，`RAYRAG_MAX_UPLOAD_BYTES=0` 可取消单文件/请求上限）约束。
+新建知识库默认使用内置 Rust Docling 转换器作为版面解析器（`layout_recognize=Docling`）。默认
+构建处理文本层 PDF 以及 Office/HTML/Markdown/邮件文档不需要 Python、ONNX Runtime 或模型下载；
+扫描件/纯图片 PDF 会返回明确错误。启用可选 `docling-ml` Cargo 特性（`--features postgres-backend,zvec-backend,docling-ml`）可打开 Docling 完整版面/TableFormer/OCR 流水线，
+该构建在编译期下载 ONNX Runtime，运行期需要 Docling ONNX 模型（默认镜像和 FPK 包不随附，
+约 270–430 MB，放在 `.models/` 或由 `DOCLING_RS_MODELS_DIR` 指定）；缺少 layout 模型时会
+warning 并回退到 text-layer-only PDF 路径。标准安装如需完整 ML 解析，也可将
+`DOCLING_SERVER_URL` 指向 docling-serve 实例。扫描 PDF 和图片还需要配置 OCR / 视觉模型
+（`OCR` 页签或默认 `VLM` 模型）。国内可选 PaddleOCR、MinerU、SoMark、OpenDataLoader、
+远程 Docling 和 OXR，也可以接本机的视觉大模型。知识库不限制文件数量；上传受
+`MAX_CONTENT_LENGTH`（默认 1 GiB，`RAYRAG_MAX_UPLOAD_BYTES=0` 可取消单文件/请求上限）约束。
 
 **Q9：为什么我的 reranker 用不了？**
 本机显卡被大语言模型占满时，reranker 会加载失败。要么把 reranker 放到另一台机器/另一个端口，
@@ -286,6 +289,26 @@ curl http://127.0.0.1:9380/api/v1/system/healthz
 
 **Q12：支持 Windows / macOS 吗？**
 Docker 部署两个系统都能跑（Apple Silicon / arm64 也支持）。纯二进制模式目前只提供 Linux。
+
+---
+
+## 4b. 知识编译 / 导航树生成没有结果
+
+如果 "Build navigation tree" 或知识编译的 **Generate** 按钮返回 `extracts: 0` / `failed: n`
+而不是页面，通常问题在**对话模型端点**而不是知识库本身。按顺序检查：
+
+1. **端点是否在运行？** 在宿主机执行：
+   `curl -s -o /dev/null -w '%{http_code}\n' "$LLM_API_BASE/models"` —— 返回 `000` 表示没有服务监听。
+   RayRAG 会在日志中记录原因（`wiki_gen_json: the chat call failed error=error sending request for url (…)`），
+   并把本次运行标为失败。
+2. **容器内能访问吗？** 运行 RayRAG 的机器上的服务在容器里**不是** `127.0.0.1`；请用 Docker
+   网关地址（`docker compose exec rayrag ip route` 可查看）。向量端点返回 `200` 说明链路可用；
+   若它可用而对话端点不可用，说明对话服务未启动或地址填错。
+3. **不要把 `LLM_API_BASE` 指向向量端口。** 向量服务对 `/v1/chat/completions` 也会返回 HTTP 200
+   和无意义文本（`systemsystemsystem…`），看起来像“模型没有抽取到实体”，实际是模型选错。
+   `EMBED_API_BASE` 用于向量，`LLM_API_BASE` 用于对话。
+
+修正后重新运行知识编译；`extracts > 0` 说明模型确实生效。
 
 ---
 
@@ -313,6 +336,10 @@ docker compose down
 # 卸载并删除全部数据（不可恢复！）
 docker compose down -v
 ```
+
+### 版本说明
+
+RayRAG 以 `0.x.y` 小版本发布；同一 `0.x` 系列内升级会保留现有数据卷与配置。`1.0.0` 保留给维护者明确批准之后。
 
 ---
 
@@ -360,7 +387,7 @@ Rust 服务、PostgreSQL 18.7、zvec 和全部运行库，安装后桌面会出�
 3. 按安装向导确认（内置 PostgreSQL 密码默认 `admin`），然后打开应用图标并**注册第一个账号**
    （自动成为管理员）；
 4. 应用默认监听 **9395** 端口（不是 9380）；若该端口被占用会自动顺延到下一个空闲端口，
-   并把 `RAYRAG_PORT` 记录在 `/vol1/@appdata/rayrag/rayrag.env`。
+   并把 `RAYRAG_PORT` 记录在应用运行目录的 `rayrag.env`（通常为 `/var/apps/rayrag/var/rayrag.env`）。
 
 数据库和用户数据保存在安装时选择的存储空间里的 `rayrag` 共享目录中，备份时直接复制该目录即可。
 FPK 安装同样需要 `PATH` 中有 `ffmpeg` 与 Ghostscript（`gs`），用于视频描述与本地 PDF 页面渲染
@@ -374,7 +401,7 @@ aarch64 安装包使用 `RAYRAG_FPK_ARCH=aarch64` 构建；便携版 PostgreSQL 
 （例如 Intel Celeron N5105/N5095/N6005）上也能直接使用 zvec 向量检索。
 安装包同时保留不含 zvec 的 `rayrag-json` 后备二进制：当无 AVX2 的机器使用
 未内置基线库的旧包时会自动切换，也可通过 `RAYRAG_FPK_FORCE_JSON=1` 或
-`RAYRAG_FORCE_JSON=1` 强制使用便携 JSON 向量索引（便于测试）。
+`RAYRAG_FORCE_JSON=1` 强制使用便携 JSON 向量索引（用于排查 zvec 兼容性问题）。
 
 ---
 
@@ -402,6 +429,20 @@ PostgreSQL + zvec，部署更轻。
 
 ---
 
+### 文档格式与解析配置
+
+- **默认版面解析器：** 新建知识库默认使用内置 Rust Docling 转换器（`layout_recognize=Docling`）。默认构建处理 DOCX、XLSX、PPTX、HTML、Markdown、邮件与带文本层 PDF，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误而不是空正文。启用可选 Cargo 特性 `docling-ml`（`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`）可打开 Docling 完整版面/TableFormer/OCR 流水线；该构建在编译期下载 ONNX Runtime（`cdn.pyke.io`），运行期需要 Docling ONNX 模型（layout/TableFormer/OCR 约 270–430 MB，仓库、默认镜像与 FPK 包均不随附），按工作目录 `.models/` → `DOCLING_RS_MODELS_DIR` → 可执行文件目录解析；缺少 layout 模型时会 warning 并回退到 text-layer-only PDF 路径，缺少 TableFormer/OCR 阶段仅降级对应阶段。可用 `DOCLING_LAYOUT_ONNX`、`DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`、`DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` 与 `DOCLING_CODE_FORMULA_DIR` 单独覆盖模型文件/目录。标准安装如需完整 ML 解析，可将 `DOCLING_SERVER_URL` 指向 docling-serve 实例；Docker 可将 `docling-ml` 加入 `RAYRAG_FEATURES`（构建需访问 `cdn.pyke.io`），并把模型挂载到 `/app/.models` 或让 `DOCLING_RS_MODELS_DIR` 指向挂载目录。
+- **PDF 文本层与本地 OCR：** 内置 PDF 解析器提取文本层、大纲、嵌套 Form 文本与 CMap/CID 字体映射。仅含图像或图文混排（混合页）的页面由 Ghostscript 在本地渲染（216 DPI）后交给已配置的 OCR 客户端（`RAYRAG_OCR_PROVIDER`，如 PaddleOCR、DeepSeek OCR 或 OCR 代理）；OCR 前会从渲染图中裁掉文本层字形，再与文本层合并。未配置 OCR 客户端时页面会报告页码和配置步骤；也可以在知识库解析配置中选择 PDF 版面后端（`PaddleOCR`、`MinerU`、`Mistral OCR`、`SoMark`、`OpenDataLoader`、`MonkeyOCRv2`、`Docling` 或 `OXR`）并配置地址与凭据。
+- **Ghostscript：** 本地 PDF 页面渲染（扫描页 OCR、图片/表格裁剪）需要 Ghostscript（`gs`）。Docker 镜像已内置；纯 Linux 或 FPK 安装需将其放入 `PATH`（例如 `apt-get install ghostscript`），或用 `RAYRAG_GS_BIN` 指向 `gs` 可执行文件。`RAYRAG_GS_CMAP_DIR` 覆盖 CMap 资源目录（默认自动探测 Ghostscript 安装目录的 `Resource/CMap`）。
+- **图片：** JPG/JPEG/PNG/WebP/GIF/BMP/TIFF 需要可用的 OCR 客户端，或租户默认“图像转文本”模型支持图片输入且已配置 API 地址与凭据。BMP/TIFF 在限制解码的前提下转为 PNG 发送；有效小图不会按文件大小跳过。缺少配置、请求失败或返回空内容会提示明确错误，不再把图片元数据占位符当正文。独立 `picture` 解析入口同样提取图片文字，缺少识别配置时返回配置指引。
+- **SVG：** 仅提取文字元素；仅含路径或已转曲文字的图片请导出 PNG/JPEG 后配置 OCR 或图像转文本模型；仅有图片标记而没有正文的 SVG 不会解析成功。
+- **OCR 与 PDF 版面后端：** `RAYRAG_OCR_PROVIDER=proxy` + `RAYRAG_OCR_BASE_URL`；`paddleocr` + `PADDLEOCR_BASE_URL`/`PADDLEOCR_ACCESS_TOKEN`/`PADDLEOCR_ALGORITHM`；`deepseek` + `RAYRAG_OCR_BASE_URL`/`RAYRAG_OCR_API_KEY`；`opendataloader` + `OPENDATALOADER_*`；或 PDF 版面后端。OXR 需要 `OXR_BASE_URL`（要求认证时另配 `OXR_API_KEY`）。SoMark 使用 `SOMARK_BASE_URL`/`SOMARK_API_KEY`；Mistral OCR 使用 `MISTRAL_OCR_API_KEY`/`MISTRAL_OCR_BASE_URL`/`MISTRAL_OCR_MODEL`；MinerU 使用 `MINERU_APISERVER`、`MINERU_API_KEY`（如需要）、`MINERU_BACKEND`（`pipeline`、`vlm-engine`、`hybrid-engine`、`vlm-http-client`、`hybrid-http-client`；也兼容既有后端名称）以及用于两个 HTTP 模型后端的 `MINERU_SERVER_URL`。修改服务端环境后请重启并重新解析；外部 PDF 解析失败会附带提供商名称与配置检查。
+- **视觉模型超时：** 本地/局域网视觉端点不设连接超时或总请求超时；公网端点使用 10 秒连接超时与 `RAYRAG_MODEL_TIMEOUT`，响应体大小限制仍然生效。
+- **PDF 细节：** 绘制了图像/Form 内容却未提取到文字的页面会报告页码；嵌套 PDF Form 按局部字体与坐标提取，损坏或循环引用会报告页码与资源名；单引号/双引号文本操作保留换行、字符间距与单词间距；页面或字体映射流无法解码时报告页码、字体名与修复建议。
+- **Office、CSV 与文本：** 旧版 DOC 请先转换为 DOCX；旧版 XLS 通过 calamine 原生读取；CSV/XLS/XLSX 包含 1000 行之后的数据和全部工作表、可读日期时间与 True/False 布尔值，CSV 读取失败会提示修复并另存为 UTF-8。损坏或加密的 Office/PDF 会报告文件名、底层错误与修复步骤。YAML/YML、TOML 和 EML 作为文本类文档进入完整解析与检索管道；Office 格式为 DOCX/XLSX/XLS/PPTX。CLI `parse` 使用环境客户端，不加载网页租户的视觉模型。
+- **音频：** 需要 `RAYRAG_ASR_API_BASE` 与 `RAYRAG_ASR_MODEL`，需要鉴权时填写 `RAYRAG_ASR_API_KEY`；服务须支持 `/audio/transcriptions`。缺少客户端、请求失败或转写为空会给出配置建议，不把音频元数据当正文入库。
+- **视频：** `.mp4`、`.mov`、`.avi`、`.flv`、`.mpeg`、`.mpg`、`.webm`、`.wmv`、`.3gp`、`.3gpp`、`.mkv` 由默认视觉模型描述：用 `ffmpeg`/`ffprobe` 抽取时长 10% / 50% / 90% 处的三帧并合并为一次请求。可用 `parser_config.video_prompt` 自定义提示词；Docker 镜像已内置 `ffmpeg`，纯主机或 FPK 需在 `PATH` 中安装（缺失时会给出安装指引）。
+
 ### 数据源：WebDAV 与本地目录
 
 在数据源页面添加 **Data source**；WebDAV 与本地目录数据源会递归遍历配置目标下的所有子目录，并保留文件原始字节。
@@ -417,9 +458,10 @@ WebDAV 通过 HTTPS 连接本地局域网主机（私网 IP、单标签主机名
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md) | 本 README 的英文版 |
-| [`docs/advanced.md`](docs/advanced.md) | 架构、完整环境变量、密码与 TLS、Agent 画布执行器、各解析器接入 |
-| [`docs/providers-cn.md`](docs/providers-cn.md) | 国内网络环境下的连接器与搜索源选择 |
-| [`CHANGELOG.md`](CHANGELOG.md) | 每个版本改了什么 |
+| [`docs/advanced.md`](docs/advanced.md) | 架构、关键环境变量与默认值、密码与 TLS、Agent 画布执行器、各解析器接入 |
+| [`docs/providers-cn.md`](docs/providers-cn.md) | 国内网络环境下的模型端点、连接器与搜索源选择 |
+| [`.env.example`](.env.example) | 带注释与默认值的完整配置模板 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本更新历史 |
 | [`NOTICE`](NOTICE) | 对标来源与第三方资产说明 |
 
 ---

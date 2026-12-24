@@ -2257,6 +2257,10 @@ impl Embedder for OpenAIEmbedder {
         }
     }
 
+    fn uses_local_embedding_limiter(&self) -> bool {
+        crate::common::cmd_timeout::is_local_model_endpoint(&self.api_base)
+    }
+
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());

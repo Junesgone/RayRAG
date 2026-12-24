@@ -60,6 +60,50 @@ pub const INTERNAL_ENV: &[(&str, &str)] = &[
         "test-only disposable PostgreSQL rotation target; never deployment configuration",
     ),
     (
+        "RAYRAG_POSTGRES_TEST_URL",
+        "test-only PostgreSQL DSN for ignored integration tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_LLM_BASE",
+        "test-only local chat endpoint for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_LLM_MODEL",
+        "test-only local chat model for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_LLM_KEY",
+        "test-only local chat key for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_EMBEDDING_BASE",
+        "test-only local embedding endpoint for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_EMBEDDING_MODEL",
+        "test-only local embedding model for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_RERANKER_BASE",
+        "test-only local reranker endpoint for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_RERANKER_KEY",
+        "test-only local reranker key for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_VISION_BASE",
+        "test-only local vision endpoint for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_VISION_MODEL",
+        "test-only local vision model for ignored live tests; never deployment configuration",
+    ),
+    (
+        "RAYRAG_TEST_PDF_OUTLINE",
+        "test-only PDF fixture path for outline tests; never deployment configuration",
+    ),
+    (
         "RAGFLOW_CRYPTO_KEY",
         "upstream-compatible crypto key of the parity tooling only",
     ),
@@ -99,6 +143,10 @@ pub const TOOLING_ONLY_ENV: &[(&str, &str)] = &[
     (
         "RAYRAG_POSTGRES_USER",
         "compose sets the postgres user and builds the DSN from it",
+    ),
+    (
+        "RAYRAG_POSTGRES_DATABASE",
+        "compose selects the PostgreSQL database name (default rayrag)",
     ),
     ("RAYRAG_TIMEZONE", "compose sets the container TZ"),
     ("POSTGRES_IMAGE", "compose image tag"),

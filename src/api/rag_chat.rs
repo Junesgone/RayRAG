@@ -121,6 +121,40 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Persist one completed guide chat turn. The streaming and non-streaming frames
+/// both expose `message_id`; storing the exchange under that id keeps regenerate
+/// and feedback calls addressed to the id the client was given. A session-less
+/// request (`session_id == ""`) has nowhere to persist and is a no-op.
+#[allow(clippy::too_many_arguments)]
+fn persist_guide_exchange(
+    conversations: &crate::llm::ConvStore,
+    session_id: &str,
+    owner_id: &str,
+    message_id: &str,
+    question: &str,
+    generated: &crate::api::features::GeneratedChatAnswer,
+    settings: Option<(Vec<String>, Option<String>, Option<String>)>,
+    duration_ms: u64,
+) -> crate::Result<Option<String>> {
+    if session_id.is_empty() {
+        return Ok(None);
+    }
+    conversations.append_exchange_with_settings_id(
+        session_id,
+        owner_id,
+        crate::llm::ConversationExchange {
+            question: question.to_string(),
+            answer: generated.answer.clone(),
+            citations: generated.citations.clone(),
+            references: generated.references.clone(),
+            settings,
+            duration_ms,
+            usage: generated.usage,
+        },
+        message_id.to_string(),
+    )
+}
+
 /// `POST /api/v1/chat/completions`.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
@@ -243,6 +277,7 @@ pub async fn chat_completions(
     };
     let chat_id = assistant.as_ref().map(|app| app.id.clone());
     let message_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let started_at = std::time::Instant::now();
 
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
@@ -261,6 +296,10 @@ pub async fn chat_completions(
                 .unwrap_or_default()
         };
         let generation = body.generation;
+        let persist_kb_ids = kb_ids.clone();
+        let persist_chat_model = chat_model.clone();
+        let persist_embedding_model = body.embedding_model.clone();
+        let started_at_stream = started_at;
         tokio::spawn(async move {
             let sender = tx.clone();
             // `legacy` reports the whole answer so far; otherwise only the new text, with the
@@ -359,6 +398,24 @@ pub async fn chat_completions(
             };
             match generated {
                 Ok(generated) => {
+                    // Streaming used to end after `data: true` without recording the turn,
+                    // so continuing the same session never saw this question or answer.
+                    if let Err(error) = persist_guide_exchange(
+                        &state.conversations,
+                        &session_id,
+                        &auth.user_id,
+                        &message_id,
+                        &question,
+                        &generated,
+                        Some((persist_kb_ids, persist_chat_model, persist_embedding_model)),
+                        started_at_stream.elapsed().as_millis() as u64,
+                    ) {
+                        tracing::error!(
+                            %error,
+                            session_id = %session_id,
+                            "Failed to persist streamed chat exchange"
+                        );
+                    }
                     let mut payload = frame("", &message_id, &session_id, chat_id.as_deref(), None);
                     if let Some(object) = payload.as_object_mut() {
                         object.insert(
@@ -444,6 +501,40 @@ pub async fn chat_completions(
     };
     match generated {
         Ok(generated) => {
+            let persisted = persist_guide_exchange(
+                &state.conversations,
+                &session_id,
+                &auth.user_id,
+                &message_id,
+                &question,
+                &generated,
+                Some((
+                    kb_ids.clone(),
+                    chat_model.clone(),
+                    body.embedding_model.clone(),
+                )),
+                started_at.elapsed().as_millis() as u64,
+            );
+            match persisted {
+                Ok(Some(_)) => {}
+                Ok(None) if !session_id.is_empty() => {
+                    return crate::server::api_error_code(
+                        axum::http::StatusCode::NOT_FOUND,
+                        crate::server::code::INVALID_OR_MISSING_DATA,
+                        "Session not found!",
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let message = error.to_string();
+                    tracing::error!(%message, session_id = %session_id, "Failed to persist chat exchange");
+                    return crate::server::api_error_code(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        crate::server::code::CONNECTION_ERROR,
+                        &message,
+                    );
+                }
+            }
             let mut data = serde_json::json!({
                 "answer": generated.answer,
                 "reference": crate::api::features::reference_payload(&generated.references),

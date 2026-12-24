@@ -69,6 +69,22 @@ impl PipelineReport {
     }
 }
 
+/// Preview bounds for the ingestion-log `StageReport.outputs` embedded in the
+/// dataflow-result DSL. The log is a status/UI record, not a second copy of
+/// the parsed document: the parser text and chunk contents are stored as
+/// bounded previews while the counts and status fields stay exact.
+pub const STAGE_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+pub const STAGE_CHUNK_CONTENT_PREVIEW_BYTES: usize = 4 * 1024;
+pub const STAGE_CHUNK_PREVIEW_COUNT: usize = 20;
+
+/// UTF-8-safe preview of at most `max_bytes` bytes and whether `text` was
+/// truncated. Reuses the character-boundary-safe prefix helper so multi-byte
+/// text (Chinese, emoji, …) can never panic or be split mid-character.
+pub(crate) fn preview_text(text: &str, max_bytes: usize) -> (&str, bool) {
+    let preview = head_context(text, max_bytes);
+    (preview, preview.len() < text.len())
+}
+
 /// The full RayRAG parsing pipeline.
 pub struct Pipeline {
     config: ParserConfig,
@@ -372,6 +388,9 @@ impl Pipeline {
             doc.content = organized.content;
         }
         tracing::info!("Parsed: {} ({} bytes)", doc.name, doc.size);
+        let (parser_preview, parser_truncated) =
+            preview_text(&doc.content, STAGE_TEXT_PREVIEW_BYTES);
+        let parser_text_bytes = doc.content.len();
         stages.push(StageReport {
             id: "parser",
             component: "Parser",
@@ -379,7 +398,12 @@ impl Pipeline {
             elapsed_seconds: parse_started.elapsed().as_secs_f64(),
             outputs: serde_json::json!({
                 "output_format": {"type": "string", "value": "text"},
-                "text": {"type": "string", "value": doc.content},
+                "text": {
+                    "type": "string",
+                    "value": parser_preview,
+                    "truncated": parser_truncated,
+                    "original_bytes": parser_text_bytes
+                },
                 "_elapsed_time": {
                     "type": "number",
                     "value": parse_started.elapsed().as_secs_f64()
@@ -391,22 +415,37 @@ impl Pipeline {
         let chunk_started = std::time::Instant::now();
         let mut chunks = self.chunker.chunk(&doc, &self.config)?;
         tracing::info!("Chunked: {} chunks", chunks.len());
+        let chunk_preview_count = chunks.len().min(STAGE_CHUNK_PREVIEW_COUNT);
+        let mut chunk_content_truncated = false;
+        let chunk_previews: Vec<serde_json::Value> = chunks
+            .iter()
+            .take(chunk_preview_count)
+            .map(|chunk| {
+                let (content_preview, content_truncated) =
+                    preview_text(&chunk.content, STAGE_CHUNK_CONTENT_PREVIEW_BYTES);
+                chunk_content_truncated |= content_truncated;
+                serde_json::json!({
+                    "content": content_preview,
+                    "content_bytes": chunk.content.len(),
+                    "content_truncated": content_truncated,
+                    "docnm_kwd": chunk.metadata.get("docnm_kwd").cloned().unwrap_or_default(),
+                    "important_kwd": chunk
+                        .metadata
+                        .get("important_kwd")
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
         let chunk_outputs = serde_json::json!({
             "output_format": {"type": "string", "value": "chunks"},
             "chunks": {
                 "type": "array",
-                "value": chunks
-                    .iter()
-                    .map(|chunk| serde_json::json!({
-                        "content": chunk.content,
-                        "docnm_kwd": chunk.metadata.get("docnm_kwd").cloned().unwrap_or_default(),
-                        "important_kwd": chunk
-                            .metadata
-                            .get("important_kwd")
-                            .cloned()
-                            .unwrap_or_default(),
-                    }))
-                    .collect::<Vec<_>>()
+                "value": chunk_previews,
+                "total": chunks.len(),
+                "preview_count": chunk_preview_count,
+                "truncated": chunks.len() > chunk_preview_count,
+                "content_truncated": chunk_content_truncated
             },
             "chunk_count": {"type": "number", "value": chunks.len()},
             "token_count": {
@@ -821,6 +860,29 @@ impl Pipeline {
                     "PaddleOCR layout requested but RAYRAG_OCR_PROVIDER=paddleocr is not configured. {PADDLEOCR_LAYOUT_GUIDANCE}"
                 )
             })?;
+            if ocr.is_paddleocr() {
+                // The RAGFlow PaddleOCR backend returns layout blocks
+                // (`title`/`text`/`table`/`figure`) with bboxes; the PDF
+                // parser renders the pages and emits upstream-typed sections
+                // with position tags, falling back to the text layer with a
+                // warning when layout recognition is unavailable.
+                let mut document = crate::parser::pdf::PdfParser::with_ocr(ocr.clone())
+                    .with_layout_parse_method(paddleocr_layout_method(parse_method))
+                    .parse(name, data)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "PaddleOCR parsing failed for {name}: {error}. {PADDLEOCR_LAYOUT_GUIDANCE}"
+                        )
+                    })?;
+                if document.content.trim().is_empty() {
+                    anyhow::bail!(
+                        "PaddleOCR returned no text for {name}. {PADDLEOCR_LAYOUT_GUIDANCE}"
+                    );
+                }
+                document = self.enrich_pdf_media(name, data, document).await;
+                crate::parser::docling::attach_pdf_outline(&mut document, name, data);
+                return Ok(document);
+            }
             let text = ocr.ocr_file(name, data).await.map_err(|error| {
                 anyhow::anyhow!("PaddleOCR parsing failed for {name}: {error}. {PADDLEOCR_LAYOUT_GUIDANCE}")
             })?;
@@ -1028,10 +1090,20 @@ impl Pipeline {
                 data.len(),
             ));
         }
-        let result = if mime == "application/pdf"
-            && let Some(ocr) = self.ocr.as_ref().filter(|ocr| !ocr.is_opendataloader())
-        {
-            crate::parser::pdf::PdfParser::with_ocr(ocr.clone()).parse(name, data)
+        let result = if mime == "application/pdf" {
+            let parsed = match self.ocr.as_ref().filter(|ocr| !ocr.is_opendataloader()) {
+                Some(ocr) => {
+                    crate::parser::pdf::PdfParser::with_ocr(ocr.clone()).parse(name, data)
+                }
+                None => crate::parser::pdf::PdfParser::new().parse(name, data),
+            };
+            match parsed {
+                Ok(document) => {
+                    let document = self.enrich_pdf_media(name, data, document).await;
+                    Ok(document)
+                }
+                Err(error) => Err(error),
+            }
         } else {
             parser::get_parser(mime)
                 .ok_or_else(|| anyhow::anyhow!("No parser for MIME: {}", mime))?
@@ -1065,6 +1137,35 @@ impl Pipeline {
                 chunk.metadata.remove(key);
             }
         }
+    }
+
+    /// Apply PDF figure/table crop + vision enrichment when the parsed content
+    /// carries typed marker sections (`<!--TABLE_START-->` /
+    /// `<!--IMAGE_START-->`), keeping position-tag metadata in sync.
+    ///
+    /// Plain text-layer output (the default when no layout recognizer is
+    /// configured) has no marker sections and passes through untouched, so
+    /// this never changes the historical built-in PDF parser output.
+    async fn enrich_pdf_media(
+        &self,
+        name: &str,
+        data: &[u8],
+        mut document: crate::Document,
+    ) -> crate::Document {
+        if document.content.contains("<!--TABLE_START-->")
+            || document.content.contains("<!--IMAGE_START-->")
+        {
+            document.content = self
+                .enrich_pdf_image_sections(name, data, document.content)
+                .await;
+            if !crate::parser::pdf_render::extract_positions(&document.content).is_empty() {
+                document.metadata.insert(
+                    crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
+                    "true".to_string(),
+                );
+            }
+        }
+        document
     }
 
     /// Crop image/figure blocks out of locally rendered PDF pages and describe
@@ -1303,8 +1404,7 @@ impl Pipeline {
                 for chunk in &chunks[pre_start..i] {
                     if chunk.content_type == "text" {
                         let snippet = &chunk.content;
-                        let start = snippet.len().saturating_sub(context_size);
-                        context.push_str(&snippet[start..]);
+                        context.push_str(tail_context(snippet, context_size));
                         context.push(' ');
                     }
                 }
@@ -1320,8 +1420,7 @@ impl Pipeline {
                 for chunk in &chunks[(i + 1)..(i + 4).min(chunk_count)] {
                     if chunk.content_type == "text" {
                         let snippet = &chunk.content;
-                        let end = snippet.len().min(context_size);
-                        after.push_str(&snippet[..end]);
+                        after.push_str(head_context(snippet, context_size));
                         after.push(' ');
                         break;
                     }
@@ -1355,6 +1454,48 @@ fn is_oxr_layout(layout_recognize: &str) -> bool {
 fn is_paddleocr_layout(layout_recognize: &str) -> bool {
     let normalized = layout_recognize.trim().to_ascii_lowercase();
     normalized == "paddleocr" || normalized.ends_with("@paddleocr")
+}
+
+/// Map the pipeline `parse_method` to the typed-section shape used by the
+/// PaddleOCR layout renderer (`manual`/`pipeline` keep `[label] ` prefixes and
+/// `paper` concatenates content and position tag; `naive`/`raw` stay bare).
+fn paddleocr_layout_method(
+    method: ParseMethod,
+) -> crate::parser::paddleocr_layout::ParseMethod {
+    match method {
+        ParseMethod::Manual => crate::parser::paddleocr_layout::ParseMethod::Manual,
+        ParseMethod::Paper => crate::parser::paddleocr_layout::ParseMethod::Paper,
+        ParseMethod::Pipeline => crate::parser::paddleocr_layout::ParseMethod::Pipeline,
+        ParseMethod::Raw | ParseMethod::Naive => {
+            crate::parser::paddleocr_layout::ParseMethod::Raw
+        }
+    }
+}
+
+/// Last at most `max_bytes` bytes of `text`, snapped to a UTF-8 character
+/// boundary so multi-byte text (Chinese, emoji, …) can never panic on slicing.
+fn tail_context(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// First at most `max_bytes` bytes of `text`, snapped to a UTF-8 character
+/// boundary so multi-byte text (Chinese, emoji, …) can never panic on slicing.
+fn head_context(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 const PADDLEOCR_LAYOUT_GUIDANCE: &str = "Configure RAYRAG_OCR_PROVIDER=paddleocr, PADDLEOCR_BASE_URL, PADDLEOCR_ACCESS_TOKEN (if required) and PADDLEOCR_ALGORITHM, verify the client connection and model availability, then reparse. 请配置 PaddleOCR 客户端地址、访问令牌和算法模型，检查服务连接后重新解析。";

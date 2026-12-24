@@ -85,6 +85,7 @@ impl TaskState {
 #[derive(Debug, Clone)]
 pub struct TaskError {
     retryable: bool,
+    queue_full: bool,
     message: String,
 }
 
@@ -92,6 +93,7 @@ impl TaskError {
     pub fn retryable(message: impl Into<String>) -> Self {
         Self {
             retryable: true,
+            queue_full: false,
             message: message.into(),
         }
     }
@@ -99,7 +101,20 @@ impl TaskError {
     pub fn permanent(message: impl Into<String>) -> Self {
         Self {
             retryable: false,
+            queue_full: false,
             message: message.into(),
+        }
+    }
+
+    /// Backpressure signal: the bounded executor queue is full. Callers must
+    /// not keep pushing work without waiting for the queue to drain.
+    pub fn queue_full(capacity: usize) -> Self {
+        Self {
+            retryable: false,
+            queue_full: true,
+            message: format!(
+                "Task executor queue is full (capacity {capacity}); apply backpressure and retry later"
+            ),
         }
     }
 
@@ -109,6 +124,10 @@ impl TaskError {
 
     pub fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    pub fn is_queue_full(&self) -> bool {
+        self.queue_full
     }
 }
 
@@ -253,41 +272,99 @@ pub struct ExecutorStatus {
     pub current: Vec<ExecTask>,
 }
 
-/// Async task executor: an unbounded queue (`tokio::mpsc`) drained by a
+/// Maximum number of tasks waiting in the executor queue before `submit`
+/// reports backpressure instead of growing without bound.
+pub const TASK_QUEUE_CAPACITY: usize = 1024;
+
+/// How long a finished or retry-parked task stays visible to
+/// [`TaskExecutor::current`] / [`TaskExecutor::status`].
+const TASK_HISTORY_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// Maximum number of finished/retry-parked tasks retained for status
+/// inspection; active (`Processing`) entries are never evicted.
+const TASK_HISTORY_MAX: usize = 256;
+
+/// Upper bound on the number of tasks cloned into one [`ExecutorStatus`]
+/// snapshot (raised if the executor's concurrency limit is larger).
+const STATUS_SNAPSHOT_LIMIT: usize = 100;
+
+/// One entry in the executor's live/history table.
+struct TrackedTask {
+    task: ExecTask,
+    updated_at: u64,
+}
+
+/// Async task executor: a bounded queue (`tokio::mpsc`) drained by a
 /// management loop that dispatches each task to a worker with bounded
 /// concurrency (`task_manager` + semaphore in RAGFlow).
 pub struct TaskExecutor {
     name: String,
     boot_at: u64,
-    tx: Mutex<Option<mpsc::UnboundedSender<ExecTask>>>,
-    rx: Mutex<Option<mpsc::UnboundedReceiver<ExecTask>>>,
+    tx: Mutex<Option<mpsc::Sender<ExecTask>>>,
+    rx: Mutex<Option<mpsc::Receiver<ExecTask>>>,
+    queue_capacity: usize,
     semaphore: Arc<Semaphore>,
     max_concurrent: usize,
     pending: AtomicU64,
     running: AtomicU64,
     done: AtomicU64,
     failed: AtomicU64,
-    current: Mutex<HashMap<String, ExecTask>>,
+    current: Mutex<HashMap<String, TrackedTask>>,
+    history_ttl_ms: u64,
+    history_max: usize,
 }
 
 impl TaskExecutor {
     /// Create an executor with the given worker concurrency. The management
     /// loop is not started until [`TaskExecutor::spawn`] is called.
     pub fn new(name: &str, max_concurrent: usize) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        Self::new_with_semaphore(name, max_concurrent, semaphore)
+    }
+
+    /// Create an executor that shares `semaphore` with other workers (e.g. the
+    /// legacy document dispatcher), so every execution path draws from one
+    /// concurrency budget instead of each path owning its own pool.
+    pub fn new_with_semaphore(
+        name: &str,
+        max_concurrent: usize,
+        semaphore: Arc<Semaphore>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(TASK_QUEUE_CAPACITY);
         Self {
             name: name.to_string(),
             boot_at: now_ms(),
             tx: Mutex::new(Some(tx)),
             rx: Mutex::new(Some(rx)),
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            queue_capacity: TASK_QUEUE_CAPACITY,
+            semaphore,
             max_concurrent: max_concurrent.max(1),
             pending: AtomicU64::new(0),
             running: AtomicU64::new(0),
             done: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             current: Mutex::new(HashMap::new()),
+            history_ttl_ms: TASK_HISTORY_TTL_MS,
+            history_max: TASK_HISTORY_MAX,
         }
+    }
+
+    /// Override how long finished/retry-parked tasks are kept and how many of
+    /// them are retained (used by tests; defaults are conservative constants).
+    pub fn with_history_limits(mut self, ttl: Duration, max: usize) -> Self {
+        self.history_ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
+        self.history_max = max.max(1);
+        self
+    }
+
+    /// The semaphore shared by this executor's workers and any other caller
+    /// (the legacy dispatcher) that acquires a document processing slot.
+    pub fn semaphore(&self) -> Arc<Semaphore> {
+        self.semaphore.clone()
+    }
+
+    pub fn queue_capacity(&self) -> usize {
+        self.queue_capacity
     }
 
     /// Enqueue a task. Returns `Err` if the executor has been shut down.
@@ -299,11 +376,18 @@ impl TaskExecutor {
             .as_ref()
             .ok_or_else(|| TaskError::permanent("Task executor has been shut down"))?
             .clone();
-        sender
-            .send(task)
-            .map_err(|_| TaskError::permanent("Task executor has been shut down"))?;
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        match sender.try_send(task) {
+            Ok(()) => {
+                self.pending.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(TaskError::queue_full(self.queue_capacity))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(TaskError::permanent("Task executor has been shut down"))
+            }
+        }
     }
 
     pub fn stats(&self) -> ExecutorStats {
@@ -325,7 +409,7 @@ impl TaskExecutor {
             running: self.running.load(Ordering::Relaxed),
             done: self.done.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
-            current: self.current.lock().unwrap().values().cloned().collect(),
+            current: self.snapshot_current(),
         }
     }
 
@@ -365,12 +449,82 @@ impl TaskExecutor {
 
     /// Look up a task's live state (used by tests and status tooling).
     pub fn current(&self, id: &str) -> Option<ExecTask> {
-        self.current.lock().unwrap().get(id).cloned()
+        let now = now_ms();
+        let mut current = self.current.lock().unwrap();
+        Self::prune_history(&mut current, now, self.history_ttl_ms, self.history_max);
+        current.get(id).map(|tracked| tracked.task.clone())
+    }
+
+    /// Record a live/terminal/retry state in the bounded table.
+    fn record_current(&self, task: ExecTask) {
+        let now = now_ms();
+        let mut current = self.current.lock().unwrap();
+        current.insert(
+            task.id.clone(),
+            TrackedTask {
+                task,
+                updated_at: now,
+            },
+        );
+        Self::prune_history(&mut current, now, self.history_ttl_ms, self.history_max);
+    }
+
+    /// Drop expired history entries and cap retained history to `max_history`,
+    /// keeping in-flight (`Processing`) tasks regardless of age or count.
+    fn prune_history(
+        current: &mut HashMap<String, TrackedTask>,
+        now: u64,
+        ttl_ms: u64,
+        max_history: usize,
+    ) {
+        current.retain(|_, tracked| {
+            tracked.task.state == TaskState::Processing
+                || now.saturating_sub(tracked.updated_at) <= ttl_ms
+        });
+        let mut history: Vec<(String, u64)> = current
+            .iter()
+            .filter(|(_, tracked)| tracked.task.state != TaskState::Processing)
+            .map(|(id, tracked)| (id.clone(), tracked.updated_at))
+            .collect();
+        if history.len() > max_history {
+            history.sort_by(|left, right| {
+                left.1
+                    .cmp(&right.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            let excess = history.len() - max_history;
+            for (id, _) in history.into_iter().take(excess) {
+                current.remove(&id);
+            }
+        }
+    }
+
+    /// Clone at most `STATUS_SNAPSHOT_LIMIT` tasks into a status snapshot,
+    /// preferring live tasks and the most recently updated history.
+    fn snapshot_current(&self) -> Vec<ExecTask> {
+        let now = now_ms();
+        let mut current = self.current.lock().unwrap();
+        Self::prune_history(&mut current, now, self.history_ttl_ms, self.history_max);
+        let mut entries: Vec<&TrackedTask> = current.values().collect();
+        entries.sort_by(|left, right| {
+            let left_live = left.task.state == TaskState::Processing;
+            let right_live = right.task.state == TaskState::Processing;
+            right_live
+                .cmp(&left_live)
+                .then_with(|| right.updated_at.cmp(&left.updated_at))
+                .then_with(|| left.task.id.cmp(&right.task.id))
+        });
+        let limit = STATUS_SNAPSHOT_LIMIT.max(self.max_concurrent);
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|tracked| tracked.task.clone())
+            .collect()
     }
 
     async fn management_loop(
         self: Arc<Self>,
-        mut rx: mpsc::UnboundedReceiver<ExecTask>,
+        mut rx: mpsc::Receiver<ExecTask>,
         handler: TaskHandler,
         retry_backoff: Duration,
     ) {
@@ -404,15 +558,13 @@ impl TaskExecutor {
             let task_id = task.id.clone();
             ProgressCallback::new(move |prog, message| {
                 if let Some(current) = this.current.lock().unwrap().get_mut(&task_id) {
-                    current.progress = prog;
-                    current.message = message;
+                    current.task.progress = prog;
+                    current.task.message = message;
+                    current.updated_at = now_ms();
                 }
             })
         };
-        self.current.lock().unwrap().insert(
-            task.id.clone(),
-            task.clone_with_state(TaskState::Processing),
-        );
+        self.record_current(task.clone_with_state(TaskState::Processing));
 
         let result = handler(task.clone(), progress).await;
         let retry = match result {
@@ -421,7 +573,7 @@ impl TaskExecutor {
                 done.state = TaskState::Done;
                 done.progress = 1.0;
                 done.message = format!("Indexed {chunk_count} chunks");
-                self.current.lock().unwrap().insert(done.id.clone(), done);
+                self.record_current(done);
                 self.done.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -431,10 +583,7 @@ impl TaskExecutor {
                 retry.state = TaskState::Pending;
                 retry.progress = 0.0;
                 retry.message = format!("Attempt {} failed: {}; retrying", retry.attempts, error);
-                self.current
-                    .lock()
-                    .unwrap()
-                    .insert(retry.id.clone(), retry.clone());
+                self.record_current(retry.clone());
                 Some(retry)
             }
             Err(error) => {
@@ -442,10 +591,7 @@ impl TaskExecutor {
                 failed.state = TaskState::Failed;
                 failed.progress = 1.0;
                 failed.message = error.to_string();
-                self.current
-                    .lock()
-                    .unwrap()
-                    .insert(failed.id.clone(), failed);
+                self.record_current(failed);
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(task_id = %task.id, %error, "Task failed");
                 None
@@ -457,7 +603,23 @@ impl TaskExecutor {
         drop(_permit);
         if let Some(retry) = retry {
             tokio::time::sleep(retry_backoff * retry.attempts as u32).await;
-            let _ = self.submit(retry);
+            if let Err(error) = self.submit(retry.clone()) {
+                // The retry could not re-enter the bounded queue (backpressure
+                // or shutdown): surface it as a terminal failure instead of
+                // silently dropping the task.
+                tracing::error!(
+                    executor = %self.name,
+                    task_id = %retry.id,
+                    %error,
+                    "Failed to requeue task for retry"
+                );
+                let mut failed = retry;
+                failed.state = TaskState::Failed;
+                failed.progress = 1.0;
+                failed.message = format!("Failed to requeue for retry: {error}");
+                self.record_current(failed);
+                self.failed.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

@@ -18,6 +18,16 @@ use crate::{Document, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Layout recognition renders pages at the same zoom (`PaddleOcrLayoutParser`
+/// divides provider bboxes by `ZOOMIN = 2`) so page-image coordinates divided
+/// by `ZOOMIN` land back in 72-DPI PDF points, matching position tags.
+const LAYOUT_RENDER_DPI: u32 =
+    crate::parser::paddleocr_layout::ZOOMIN as u32 * POINTS_PER_INCH as u32;
+
+/// Pages rendered and submitted to the layout recognizer per batch, matching
+/// upstream `PDF_PARSER_PAGE_BATCH_SIZE`'s default of 50.
+const LAYOUT_BATCH_PAGES: usize = 50;
+
 /// One PDF outline (bookmark) entry, mirroring RAGFlow's
 /// `{"title": ..., "depth": ...}` dicts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -33,6 +43,11 @@ pub struct OutlineEntry {
 pub struct PdfParser {
     ocr: Option<OcrClient>,
     renderer: PdfRenderer,
+    /// Typed-section mode used for layout blocks returned by a layout-capable
+    /// OCR client (mirrors upstream `parse_method`: `raw` keeps bare tagged
+    /// text, `manual`/`pipeline` prefix each text section with `[label] `,
+    /// `paper` concatenates content and tag).
+    layout_method: crate::parser::paddleocr_layout::ParseMethod,
 }
 
 impl Default for PdfParser {
@@ -46,6 +61,7 @@ impl PdfParser {
         Self {
             ocr: None,
             renderer: PdfRenderer::from_env(),
+            layout_method: crate::parser::paddleocr_layout::ParseMethod::Raw,
         }
     }
 
@@ -54,7 +70,19 @@ impl PdfParser {
         Self {
             ocr: Some(ocr_client),
             renderer: PdfRenderer::from_env(),
+            layout_method: crate::parser::paddleocr_layout::ParseMethod::Raw,
         }
+    }
+
+    /// Select the upstream `parse_method` typed-section shape used when a
+    /// layout-capable OCR client returns pages of `title`/`text`/`table`/
+    /// `figure` blocks.
+    pub fn with_layout_parse_method(
+        mut self,
+        method: crate::parser::paddleocr_layout::ParseMethod,
+    ) -> Self {
+        self.layout_method = method;
+        self
     }
 
     /// Override the local page renderer (used by tests to exercise the
@@ -115,13 +143,156 @@ impl PdfParser {
         Ok(entries)
     }
 
+    /// Layout-first PDF structure recognition when the configured OCR client
+    /// exposes a layout recognizer (PaddleOCR): render pages at `ZOOMIN` scale,
+    /// ask the layout model for `title`/`text`/`table`/`figure` blocks, and
+    /// render them as upstream-typed sections with position tags.
+    ///
+    /// Returns `None` (after an explicit log) whenever the layout recognizer is
+    /// unconfigured, page rendering is unavailable, the model request fails or
+    /// yields no usable blocks, so callers safely fall back to the text layer.
+    async fn extract_layout_content(&self, name: &str, data: &[u8]) -> Option<String> {
+        let Some(ocr) = self.ocr.as_ref() else {
+            tracing::info!(
+                %name,
+                "No PDF layout recognizer is configured; using the PDF text layer"
+            );
+            return None;
+        };
+        if !ocr.is_paddleocr() {
+            tracing::info!(
+                %name,
+                "Configured OCR client does not expose layout blocks; using the PDF text layer"
+            );
+            return None;
+        }
+        if let Err(error) = self.renderer.check() {
+            tracing::warn!(
+                %name,
+                %error,
+                "PDF page rendering is unavailable for layout recognition; falling back to the PDF text layer. Install Ghostscript (`gs`) or set RAYRAG_GS_BIN to enable page-rendered layout recognition."
+            );
+            return None;
+        }
+        let page_count = match crate::parser::pdf_render::page_count(data) {
+            Ok(page_count) => page_count,
+            Err(error) => {
+                tracing::warn!(
+                    %name,
+                    %error,
+                    "Cannot read the PDF page count for layout recognition; falling back to the PDF text layer"
+                );
+                return None;
+            }
+        };
+        if page_count == 0 {
+            tracing::warn!(
+                %name,
+                "PDF has no pages for layout recognition; falling back to the PDF text layer"
+            );
+            return None;
+        }
+
+        let mut blocks = Vec::new();
+        let mut first_page = 0usize;
+        while first_page < page_count {
+            let last_page = (first_page + LAYOUT_BATCH_PAGES).min(page_count);
+            let indices: Vec<usize> = (first_page..last_page).collect();
+            let rendered = match self
+                .renderer
+                .render_pages(data, &indices, LAYOUT_RENDER_DPI)
+            {
+                Ok(rendered) => rendered,
+                Err(error) => {
+                    tracing::warn!(
+                        %name,
+                        %error,
+                        "PDF page rendering failed for layout recognition; falling back to the PDF text layer"
+                    );
+                    return None;
+                }
+            };
+            let mut rendered_by_page: HashMap<usize, _> = rendered
+                .into_iter()
+                .map(|page| (page.page_index, page))
+                .collect();
+            for index in &indices {
+                let Some(page) = rendered_by_page.remove(index) else {
+                    tracing::warn!(
+                        %name,
+                        page = *index + 1,
+                        "PDF page rendering did not produce an image for layout recognition; falling back to the PDF text layer"
+                    );
+                    return None;
+                };
+                let page_number = (*index as u32) + 1;
+                let file_name = format!("page-{page_number}.png");
+                match ocr.paddleocr_layout_file(&file_name, &page.png).await {
+                    Ok(mut page_blocks) => {
+                        // A single rendered page is submitted as its own job, so
+                        // the provider reports page 1; restore the document page.
+                        for block in &mut page_blocks {
+                            block.page = page_number;
+                        }
+                        blocks.extend(page_blocks);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %name,
+                            page = page_number,
+                            "PDF layout recognition failed; falling back to the PDF text layer"
+                        );
+                        return None;
+                    }
+                }
+            }
+            first_page = last_page;
+        }
+
+        if blocks.is_empty() {
+            tracing::warn!(
+                %name,
+                "PDF layout recognition returned no blocks; falling back to the PDF text layer"
+            );
+            return None;
+        }
+        let content = crate::parser::paddleocr_layout::render_layout_content(
+            &blocks,
+            self.layout_method,
+        );
+        if content.trim().is_empty() {
+            tracing::warn!(
+                %name,
+                "PDF layout recognition produced no usable blocks; falling back to the PDF text layer"
+            );
+            return None;
+        }
+        tracing::info!(
+            %name,
+            pages = page_count,
+            blocks = blocks.len(),
+            "Using layout-recognized PDF structure (title/text/table/figure sections with position tags)"
+        );
+        Some(content)
+    }
+
     /// Extract text from PDF bytes using lopdf.
     ///
     /// The positioned pass (`pdf_text`) wins whenever it finds text, because it
     /// decodes subset fonts through `/ToUnicode` and keeps each line's box, which
     /// the chunker projects into `position_int`. The raw operator walk stays as
     /// the fallback for streams the interpreter cannot follow.
-    async fn extract_text(&self, data: &[u8]) -> Result<String> {
+    ///
+    /// When the configured OCR client exposes a layout recognizer (PaddleOCR),
+    /// [`Self::extract_layout_content`] runs first and its structured sections
+    /// become the document content, mirroring upstream
+    /// `RAGFlowPdfParser.__call__` layout-then-table/figure extraction. Every
+    /// failure path logs and falls back to the text-layer extraction below.
+    async fn extract_text(&self, name: &str, data: &[u8]) -> Result<String> {
+        if let Some(content) = self.extract_layout_content(name, data).await {
+            return Ok(content);
+        }
         let doc = super::pdf_stream::load_document(data)?;
         let pdf_text::PositionedExtraction {
             lines,
@@ -428,15 +599,15 @@ impl PdfParser {
     /// current-thread runtime (for example a plain `#[tokio::test]`) cannot use
     /// `block_in_place`, so OCR runs on a scoped helper thread with its own
     /// runtime and the result is joined back.
-    fn extract_text_blocking(&self, data: &[u8]) -> Result<String> {
+    fn extract_text_blocking(&self, name: &str, data: &[u8]) -> Result<String> {
         if self.ocr.is_none() {
-            return futures_lite_block_on(self.extract_text(data));
+            return futures_lite_block_on(self.extract_text(name, data));
         }
         match tokio::runtime::Handle::try_current() {
             Ok(handle)
                 if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
             {
-                tokio::task::block_in_place(|| handle.block_on(self.extract_text(data)))
+                tokio::task::block_in_place(|| handle.block_on(self.extract_text(name, data)))
             }
             Ok(_) => std::thread::scope(|scope| {
                 scope
@@ -444,7 +615,7 @@ impl PdfParser {
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()?
-                            .block_on(self.extract_text(data))
+                            .block_on(self.extract_text(name, data))
                     })
                     .join()
                     .map_err(|_| anyhow::anyhow!("PDF OCR worker thread panicked"))?
@@ -452,7 +623,7 @@ impl PdfParser {
             Err(_) => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(self.extract_text(data)),
+                .block_on(self.extract_text(name, data)),
         }
     }
 }
@@ -478,7 +649,7 @@ fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
 
 impl Parse for PdfParser {
     fn parse(&self, name: &str, data: &[u8]) -> Result<Document> {
-        let content = self.extract_text_blocking(data)?;
+        let content = self.extract_text_blocking(name, data)?;
         let mut doc = new_document(name, content, "application/pdf", data.len());
         // Position tags in the content flip the chunker into position-aware mode
         // (`_rayrag_ragflow_position_tags`): `naive_merge` then strips the tags

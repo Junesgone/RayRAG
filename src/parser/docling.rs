@@ -4,6 +4,16 @@
 //! generic text) for environments without a Docling service. The full Docling
 //! pipeline is available through `docling-serve` and is selected with the
 //! `Docling` layout recognizer plus `DOCLING_SERVER_URL`.
+//!
+//! The embedded converter (`docling` crate) always handles DOCX/XLSX/PPTX/
+//! HTML/Markdown/email and the PDF text layer (`pdf-text`: no models, no
+//! native runtime). Building with `--features docling-ml` swaps in the full
+//! PDF/image pipeline from `docling/pdf` (layout model, TableFormer, OCR and
+//! optional CodeFormula). At runtime the models are resolved from `.models/`
+//! (working directory), the `DOCLING_RS_MODELS_DIR` directory override, or
+//! next to the executable; per-model env overrides such as
+//! `DOCLING_LAYOUT_ONNX` win over all of those. When the layout model is
+//! missing, conversion safely falls back to the PDF text layer with a warning.
 
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
@@ -619,16 +629,164 @@ fn convert_embedded_with_options(
     )
 }
 
+/// Model directory override understood by the embedded Docling engine
+/// (`docling-core`'s asset resolver also checks the working directory's
+/// `.models/` and the executable directory, one level up).
+#[cfg(feature = "docling-ml")]
+const DOCLING_MODELS_DIR_ENV: &str = "DOCLING_RS_MODELS_DIR";
+
+/// Human-readable summary of where the embedded engine looks for models.
+#[cfg(feature = "docling-ml")]
+fn embedded_model_dir_hint() -> String {
+    model_dir_hint_from(std::env::var(DOCLING_MODELS_DIR_ENV).ok().as_deref())
+}
+
+#[cfg(feature = "docling-ml")]
+fn model_dir_hint_from(value: Option<&str>) -> String {
+    match value.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => format!("{DOCLING_MODELS_DIR_ENV}={dir}"),
+        _ => ".models/ under the working directory (or set DOCLING_RS_MODELS_DIR)".to_string(),
+    }
+}
+
+/// ML stages beyond the layout model. A missing file degrades just that stage
+/// (tables fall back to geometry, OCR is skipped) instead of failing the
+/// whole conversion; the tuple is `(inventory stage, per-model env override)`.
+#[cfg(feature = "docling-ml")]
+const EMBEDDED_ML_DEGRADABLE_STAGES: &[(&str, &str)] = &[
+    ("tableformer.encoder", "DOCLING_TABLEFORMER_ENCODER"),
+    ("tableformer.decoder", "DOCLING_TABLEFORMER_DECODER"),
+    ("tableformer.bbox", "DOCLING_TABLEFORMER_BBOX"),
+    ("ocr.rec", "DOCLING_OCR_REC_ONNX"),
+    ("ocr.dict", "DOCLING_OCR_DICT"),
+    ("ocr.textline_ori", "DOCLING_OCR_TEXTLINE_ORI_ONNX"),
+];
+
+/// Runtime state of the embedded ML model files (`docling-ml` builds).
+#[cfg(feature = "docling-ml")]
+#[derive(Debug, Clone)]
+struct EmbeddedMlModelState {
+    /// The layout model is the pipeline's hard requirement; everything else
+    /// degrades gracefully inside `docling-pdf`.
+    layout_found: bool,
+    layout_path: String,
+    missing_stages: Vec<(&'static str, &'static str)>,
+}
+
+#[cfg(feature = "docling-ml")]
+impl EmbeddedMlModelState {
+    /// Inspect the engine's own asset resolution (`docling::model_inventory`)
+    /// without loading any ONNX session.
+    fn detect() -> Self {
+        let inventory = ::docling::model_inventory();
+        let layout = inventory.iter().find(|entry| entry.stage == "layout");
+        let missing_stages = EMBEDDED_ML_DEGRADABLE_STAGES
+            .iter()
+            .filter(|(stage, _)| {
+                !inventory
+                    .iter()
+                    .any(|entry| entry.stage == *stage && entry.found)
+            })
+            .copied()
+            .collect();
+        Self {
+            layout_found: layout.is_some_and(|entry| entry.found),
+            layout_path: layout
+                .map(|entry| entry.path.clone())
+                .unwrap_or_else(|| ".models/layout_heron.onnx".to_string()),
+            missing_stages,
+        }
+    }
+
+    /// Missing stages with their per-model env override, for the warning.
+    fn degraded_hint(&self) -> String {
+        self.missing_stages
+            .iter()
+            .map(|(stage, env_key)| format!("{stage} ({env_key})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Log the ML model diagnostics once per process so batch ingestion of scanned
+/// PDFs does not repeat the same warning for every document.
+#[cfg(feature = "docling-ml")]
+fn warn_embedded_ml_models_once(state: &EmbeddedMlModelState) {
+    use std::sync::OnceLock;
+    static LAYOUT_WARNED: OnceLock<()> = OnceLock::new();
+    static DEGRADED_WARNED: OnceLock<()> = OnceLock::new();
+    if !state.layout_found {
+        if LAYOUT_WARNED.set(()).is_ok() {
+            tracing::warn!(
+                layout_model = %state.layout_path,
+                models = %embedded_model_dir_hint(),
+                "Docling ML layout model not found; falling back to the text-layer-only PDF path. Digital PDFs still parse; scanned PDFs need the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, with per-model overrides such as DOCLING_LAYOUT_ONNX"
+            );
+        }
+    } else if !state.missing_stages.is_empty() && DEGRADED_WARNED.set(()).is_ok() {
+        tracing::warn!(
+            missing = %state.degraded_hint(),
+            models = %embedded_model_dir_hint(),
+            "Docling ML models are only partially installed; table regions without TableFormer fall back to geometry and OCR stages without their models are skipped"
+        );
+    }
+}
+
+/// Whether a CodeFormula model graph (`vision*.onnx`) exists in `dir`.
+#[cfg(feature = "docling-ml")]
+fn dir_has_code_formula_models(dir: &std::path::Path) -> bool {
+    ["vision.onnx", "vision_int8.onnx"]
+        .iter()
+        .any(|file| dir.join(file).exists())
+}
+
+/// Whether the CodeFormula graphs are discoverable through the same chain the
+/// engine uses: `DOCLING_CODE_FORMULA_DIR`, else `.models/code_formula`
+/// under the working directory, `DOCLING_RS_MODELS_DIR`, or the executable.
+#[cfg(feature = "docling-ml")]
+fn code_formula_models_present() -> bool {
+    if let Ok(dir) = std::env::var("DOCLING_CODE_FORMULA_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return dir_has_code_formula_models(std::path::Path::new(dir));
+        }
+    }
+    if dir_has_code_formula_models(std::path::Path::new(".models/code_formula")) {
+        return true;
+    }
+    if let Ok(dir) = std::env::var(DOCLING_MODELS_DIR_ENV) {
+        let dir = dir.trim();
+        if !dir.is_empty()
+            && dir_has_code_formula_models(&std::path::Path::new(dir).join("code_formula"))
+        {
+            return true;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe().and_then(|path| path.canonicalize()) {
+        if let Some(dir) = exe.parent() {
+            if dir_has_code_formula_models(&dir.join(".models/code_formula")) {
+                return true;
+            }
+            if let Some(parent) = dir.parent()
+                && dir_has_code_formula_models(&parent.join(".models/code_formula"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Embedded conversion with RAGFlow's `parse_method` section shape. Typed
 /// callers (`manual`/`pipeline`/`paper`) get each text/equation block prefixed
 /// with its layout type (`[text] ` / `[equation] `); tables and pictures stay
 /// typed marker sections, matching upstream `_transfer_to_tables`.
 #[cfg(feature = "docling-ml")]
 const EMBEDDED_SCANNED_GUIDANCE: &str =
-    "install the Docling layout/OCR model files in the converter's configured model directory, or upload a text-based document";
+    "install the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based document";
 #[cfg(not(feature = "docling-ml"))]
 const EMBEDDED_SCANNED_GUIDANCE: &str =
-    "build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX";
+    "build RayRAG with `--features docling-ml` and install the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based PDF/DOCX";
 
 pub fn convert_embedded_with_method(
     name: &str,
@@ -645,22 +803,53 @@ pub fn convert_embedded_with_method(
         })?;
     // `pdf-text` is the pure-Rust PDF path compiled into RayRAG by default:
     // text layer, line reconstruction and page structure without ONNX models.
-    let converter = ::docling::DocumentConverter::new();
+    let is_pdf = source_format(name) == Some("pdf");
     #[cfg(feature = "docling-ml")]
-    let converter = {
+    let (converter, layout_fallback) = {
         // The optional `docling-ml` feature turns on the full layout,
-        // TableFormer and OCR pipeline (requires the Docling model files);
-        // `text_layer_only(false)` restores docling's default full conversion.
-        converter.text_layer_only(false)
+        // TableFormer and OCR pipeline. It needs the Docling model files:
+        // without the layout model the engine would fail every PDF, so fall
+        // back to the safe text-layer-only path and say why.
+        let state = EmbeddedMlModelState::detect();
+        if is_pdf {
+            warn_embedded_ml_models_once(&state);
+        }
+        let layout_found = state.layout_found;
+        if layout_found {
+            (
+                ::docling::DocumentConverter::new().text_layer_only(false),
+                false,
+            )
+        } else {
+            (
+                ::docling::DocumentConverter::new().text_layer_only(true),
+                is_pdf,
+            )
+        }
     };
     #[cfg(not(feature = "docling-ml"))]
-    let converter = converter.text_layer_only(true);
+    let (converter, layout_fallback) = (
+        ::docling::DocumentConverter::new().text_layer_only(true),
+        false,
+    );
     #[cfg(not(feature = "docling-ml"))]
     if formula_enrichment {
         tracing::warn!(
             %name,
             "DOCLING_FORMULA_ENRICHMENT is enabled but this build uses the text-layer-only Docling engine; build with `--features docling-ml` and install the CodeFormulaV2 models for local formula decoding"
         );
+    }
+    #[cfg(feature = "docling-ml")]
+    if formula_enrichment && !layout_fallback {
+        use std::sync::OnceLock;
+        static FORMULA_WARNED: OnceLock<()> = OnceLock::new();
+        if !code_formula_models_present() && FORMULA_WARNED.set(()).is_ok() {
+            tracing::warn!(
+                %name,
+                models = %embedded_model_dir_hint(),
+                "DOCLING_FORMULA_ENRICHMENT is enabled but the CodeFormula models (.models/code_formula/vision*.onnx) were not found; formula enrichment will be skipped (set DOCLING_CODE_FORMULA_DIR to the model directory)"
+            );
+        }
     }
     let converter = converter.do_formula_enrichment(formula_enrichment);
     let result = converter.convert(source).map_err(|error| {
@@ -671,7 +860,7 @@ pub fn convert_embedded_with_method(
     // PDF pages carry page boxes and element provenance; pass the PDF page
     // sizes so position tags can be emitted even when a document walks items
     // before its `PageInfo` marker. Other formats declare no geometry.
-    let page_sizes = if source_format(name) == Some("pdf") {
+    let page_sizes = if is_pdf {
         crate::parser::pdf_text::pdf_page_sizes(data)
     } else {
         Vec::new()
@@ -679,8 +868,13 @@ pub fn convert_embedded_with_method(
     let content =
         render_typed_markdown_with_method(&result.document, &page_sizes, parse_method);
     if content.trim().is_empty() {
+        let fallback_note = if layout_fallback {
+            " The Docling layout model was not found; install the ONNX models under .models/ or set DOCLING_RS_MODELS_DIR."
+        } else {
+            ""
+        };
         anyhow::bail!(
-            "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF or contain no typed sections for this parse method; {EMBEDDED_SCANNED_GUIDANCE}."
+            "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF or contain no typed sections for this parse method; {EMBEDDED_SCANNED_GUIDANCE}.{fallback_note}"
         );
     }
     Ok(DoclingOutput { content })

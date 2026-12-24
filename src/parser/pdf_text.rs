@@ -1492,6 +1492,15 @@ struct FontMetrics {
     explicit_simple_encoding: bool,
     fallback_encoding: HashMap<CMapCode, String>,
     fallback_encoding_error: Option<String>,
+    /// Predefined Unicode CMap shape (`Uni*-UTF16/UTF8/UTF32-*`) used when a
+    /// Type0 font has no `/ToUnicode`.
+    unicode_encoding: Option<UnicodeCmapKind>,
+    /// CID-to-Unicode from an Adobe `-UCS2` resource for fonts without
+    /// `/ToUnicode`; widths and `/W` stay keyed by CID.
+    cid_unicode: HashMap<u16, String>,
+    /// True when the Type0 `/Encoding` passes codes through as CIDs
+    /// (`Identity-H` or an absent Encoding entry).
+    identity_cids: bool,
     ascent: f64,
     descent: f64,
 }
@@ -1514,6 +1523,21 @@ impl FontMetrics {
             None
         };
         DecodedCode { code, cid }
+    }
+
+    /// CID that actually came from the font's `/Encoding` CMap (or an identity
+    /// encoding), without `decoded_code`'s raw-value guess used for widths.
+    fn resolved_cid(&self, code: CMapCode) -> Option<u16> {
+        if !self.two_byte {
+            return None;
+        }
+        if let Some(cid) = self.encoding_cids.get(&code) {
+            return Some(*cid);
+        }
+        if self.encoding_cids.is_empty() && self.identity_cids {
+            return u16::try_from(code.value).ok();
+        }
+        None
     }
 
     /// Split a PDF string into character codes: two bytes per code for CID
@@ -1577,9 +1601,17 @@ impl FontMetrics {
     }
 
     fn decode(&self, codes: &[DecodedCode], remaining: &mut u64) -> crate::Result<String> {
+        if self.to_unicode.is_empty()
+            && self.two_byte
+            && self.cid_unicode.is_empty()
+            && let Some(kind) = self.unicode_encoding
+        {
+            return self.decode_unicode_codes(codes, kind, remaining);
+        }
         let mut text = String::new();
         if self.to_unicode.is_empty()
             && self.two_byte
+            && self.cid_unicode.is_empty()
             && codes.iter().all(|code| code.code.width == 2)
         {
             for character in char::decode_utf16(codes.iter().map(|code| code.code.value as u16)) {
@@ -1594,6 +1626,11 @@ impl FontMetrics {
                     .to_unicode
                     .get(&code)
                     .or_else(|| self.fallback_encoding.get(&code))
+                {
+                    append_pdf_text(&mut text, mapped, remaining)?;
+                } else if let Some(mapped) = self
+                    .resolved_cid(code)
+                    .and_then(|cid| self.cid_unicode.get(&cid))
                 {
                     append_pdf_text(&mut text, mapped, remaining)?;
                 } else if let Some(error) = &self.fallback_encoding_error {
@@ -1633,6 +1670,104 @@ impl FontMetrics {
         Ok(text)
     }
 
+    /// Decode codes that a predefined `Uni*-UTF16/UTF8/UTF32-*` CMap already
+    /// carries as Unicode. UCS2 CMaps keep the existing UTF-16 code-unit path.
+    fn decode_unicode_codes(
+        &self,
+        codes: &[DecodedCode],
+        kind: UnicodeCmapKind,
+        remaining: &mut u64,
+    ) -> crate::Result<String> {
+        let mut text = String::new();
+        match kind {
+            UnicodeCmapKind::Utf16 => {
+                let mut units: Vec<u16> = Vec::with_capacity(codes.len());
+                for decoded in codes {
+                    let code = decoded.code;
+                    match code.width {
+                        2 => units.push(code.value as u16),
+                        4 => {
+                            // Adobe UTF-16 CMaps encode a surrogate pair as one
+                            // four-byte code (`<D800DC00>` style codespace).
+                            let high = (code.value >> 16) as u16;
+                            let low = code.value as u16;
+                            if (0xd800..=0xdbff).contains(&high)
+                                && (0xdc00..=0xdfff).contains(&low)
+                            {
+                                units.push(high);
+                                units.push(low);
+                            } else {
+                                append_pdf_text(
+                                    &mut text,
+                                    &fallback_char(code.value, true),
+                                    remaining,
+                                )?;
+                            }
+                        }
+                        _ => append_pdf_text(
+                            &mut text,
+                            &fallback_char(code.value, true),
+                            remaining,
+                        )?,
+                    }
+                }
+                if !units.is_empty() {
+                    for character in char::decode_utf16(units) {
+                        let character = character.unwrap_or('\u{fffd}');
+                        let mut buffer = [0u8; 4];
+                        append_pdf_text(&mut text, character.encode_utf8(&mut buffer), remaining)?;
+                    }
+                }
+            }
+            UnicodeCmapKind::Utf8 => {
+                let mut bytes: Vec<u8> = Vec::with_capacity(codes.len() * 2);
+                for decoded in codes {
+                    let code = decoded.code;
+                    let width = usize::from(code.width);
+                    if (1..=CMAP_CODE_MAX_BYTES).contains(&width) {
+                        let encoded = code.value.to_be_bytes();
+                        bytes.extend_from_slice(&encoded[CMAP_CODE_MAX_BYTES - width..]);
+                    }
+                }
+                let mut rest: &[u8] = &bytes;
+                while !rest.is_empty() {
+                    match std::str::from_utf8(rest) {
+                        Ok(valid) => {
+                            append_unicode_text(&mut text, valid, remaining)?;
+                            break;
+                        }
+                        Err(error) => {
+                            let valid = &rest[..error.valid_up_to()];
+                            if let Ok(valid) = std::str::from_utf8(valid) {
+                                append_unicode_text(&mut text, valid, remaining)?;
+                            }
+                            let skip = error.error_len().unwrap_or(rest.len()).max(1);
+                            rest = &rest[(error.valid_up_to() + skip).min(rest.len())..];
+                        }
+                    }
+                }
+            }
+            UnicodeCmapKind::Utf32 => {
+                for decoded in codes {
+                    let code = decoded.code;
+                    let mapped = (code.width == 4)
+                        .then(|| char::from_u32(code.value))
+                        .flatten()
+                        .map(String::from);
+                    match mapped {
+                        Some(value) => append_unicode_text(&mut text, &value, remaining)?,
+                        None => append_pdf_text(
+                            &mut text,
+                            &fallback_char(code.value, true),
+                            remaining,
+                        )?,
+                    }
+                }
+            }
+        }
+        Ok(text)
+    }
+
     /// Advance in text space (the units the text matrix moves in).
     fn advance(&self, decoded: DecodedCode, size: f64, state: &TextState) -> f64 {
         let width = if self.two_byte {
@@ -1663,6 +1798,19 @@ fn append_pdf_text(text: &mut String, value: &str, remaining: &mut u64) -> crate
         )
     })?;
     text.push_str(value);
+    Ok(())
+}
+
+/// Append visible Unicode text, dropping control characters the way the
+/// single-code fallback does.
+fn append_unicode_text(text: &mut String, value: &str, remaining: &mut u64) -> crate::Result<()> {
+    for character in value.chars() {
+        if character.is_control() {
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        append_pdf_text(text, character.encode_utf8(&mut buffer), remaining)?;
+    }
     Ok(())
 }
 
@@ -1792,6 +1940,9 @@ fn font_metrics(
         explicit_simple_encoding: false,
         fallback_encoding: HashMap::new(),
         fallback_encoding_error: None,
+        unicode_encoding: None,
+        cid_unicode: HashMap::new(),
+        identity_cids: false,
         ascent: 0.75,
         descent: -0.25,
     };
@@ -1822,6 +1973,10 @@ fn font_metrics(
 
     let mut encoding_codespaces = Vec::new();
     let mut encoding_cids = HashMap::new();
+    let mut encoding_name: Option<Vec<u8>> = None;
+    let mut encoding_registry: Option<Vec<u8>> = None;
+    let mut encoding_ordering: Option<Vec<u8>> = None;
+    let mut identity_cids = true;
     if two_byte {
         if let Ok(object) = font.get(b"Encoding") {
             let (object_id, object) = deref_with_id(doc, object)
@@ -1829,16 +1984,21 @@ fn font_metrics(
             match object {
                 Object::Null => {}
                 Object::Name(name) => {
+                    identity_cids = builtin_cmap_name(name);
+                    encoding_name = Some(name.to_vec());
                     let cmap = resolve_named_cmap(
                         name,
                         CMapKind::Encoding,
                         cmap_dirs,
                         &mut budget.font_mapping_bytes,
                     );
+                    encoding_registry = cmap.registry.clone();
+                    encoding_ordering = cmap.ordering.clone();
                     encoding_codespaces = cmap.codespaces;
                     encoding_cids = cmap.cids;
                 }
                 Object::Stream(stream) => {
+                    identity_cids = false;
                     let mut loader = CMapLoader::new(
                         doc,
                         CMapKind::Encoding,
@@ -1851,6 +2011,8 @@ fn font_metrics(
                         "PDF font Encoding CMap",
                         &mut budget.font_mapping_bytes,
                     )?;
+                    encoding_registry = cmap.registry.clone();
+                    encoding_ordering = cmap.ordering.clone();
                     encoding_codespaces = cmap.codespaces;
                     encoding_cids = cmap.cids;
                 }
@@ -1863,6 +2025,7 @@ fn font_metrics(
             encoding_codespaces
         };
         metrics.encoding_cids = encoding_cids;
+        metrics.identity_cids = identity_cids;
     }
 
     if !two_byte {
@@ -1916,6 +2079,18 @@ fn font_metrics(
                 .ok_or_else(|| anyhow::anyhow!("PDF FontDescriptor must be a dictionary"))?;
             apply_descriptor(doc, descriptor, &mut metrics)?;
         }
+        if metrics.to_unicode.is_empty() {
+            apply_adobe_cid_unicode_fallback(
+                doc,
+                descendant,
+                encoding_name.as_deref(),
+                encoding_registry.as_deref(),
+                encoding_ordering.as_deref(),
+                cmap_dirs,
+                budget,
+                &mut metrics,
+            );
+        }
     } else {
         if let Some(value) = optional_font_value(doc, font, b"Widths")? {
             let widths = value
@@ -1950,6 +2125,178 @@ fn font_metrics(
             )
         })?;
     Ok(metrics)
+}
+
+/// Extract the PDF string/name bytes of an object for `/CIDSystemInfo`.
+fn pdf_object_bytes(doc: &Document, object: &Object) -> Option<Vec<u8>> {
+    match deref(doc, object)? {
+        Object::String(bytes, _) => Some(bytes.clone()),
+        Object::Name(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// `/CIDSystemInfo` Registry/Ordering strings, when present and well formed.
+fn cid_system_info(doc: &Document, font: &Dictionary) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Some(info) = optional_font_value(doc, font, b"CIDSystemInfo")
+        .ok()
+        .flatten()
+        .and_then(|value| as_dict(doc, value))
+    else {
+        return (None, None);
+    };
+    let field = |key: &[u8]| -> Option<Vec<u8>> {
+        let value = optional_font_value(doc, info, key).ok().flatten()?;
+        pdf_object_bytes(doc, value)
+    };
+    (field(b"Registry"), field(b"Ordering"))
+}
+
+/// True for predefined Unicode CMap names (`UniGB-UCS2-H`, `UniJIS-UTF16-H`,
+/// `UniCNS-UTF8-H`, `UniKS-UTF32-H`, ...). Their codes already carry Unicode.
+fn unicode_predefined_cmap(name: &[u8]) -> bool {
+    name.starts_with(b"Uni")
+        && (name.windows(6).any(|window| window == b"-UCS2-")
+            || name.windows(7).any(|window| window == b"-UTF16-")
+            || name.windows(7).any(|window| window == b"-UTF32-")
+            || name.windows(6).any(|window| window == b"-UTF8-"))
+}
+
+/// Unicode shape of a predefined `Uni*-UTF*` CMap name. UCS2 names keep the
+/// historical UTF-16 code-unit decoding path and return `None`.
+fn unicode_cmap_name_kind(name: &[u8]) -> Option<UnicodeCmapKind> {
+    if name.windows(7).any(|window| window == b"-UTF16-") {
+        Some(UnicodeCmapKind::Utf16)
+    } else if name.windows(7).any(|window| window == b"-UTF32-") {
+        Some(UnicodeCmapKind::Utf32)
+    } else if name.windows(6).any(|window| window == b"-UTF8-") {
+        Some(UnicodeCmapKind::Utf8)
+    } else {
+        None
+    }
+}
+
+/// Map an Adobe `/CIDSystemInfo` Registry/Ordering pair to the collection name
+/// used by `Adobe-<collection>-UCS2` resources.
+fn adobe_collection_name(registry: Option<&[u8]>, ordering: &[u8]) -> Option<&'static str> {
+    if let Some(registry) = registry
+        && registry != b"Adobe"
+    {
+        return None;
+    }
+    match ordering {
+        b"GB1" => Some("GB1"),
+        b"Japan1" => Some("Japan1"),
+        b"CNS1" => Some("CNS1"),
+        b"Korea1" => Some("Korea1"),
+        _ => None,
+    }
+}
+
+/// Collection hint from a predefined CMap name (`GBK-EUC-H`, `90ms-RKSJ-H`,
+/// `B5pc-H`, `KSC-EUC-H`, ...). Used only when no `/CIDSystemInfo` exists.
+fn encoding_name_collection(name: &[u8]) -> Option<&'static str> {
+    const GB1: &[&[u8]] = &[b"UniGB", b"GB-", b"GBK", b"GBpc", b"GBT"];
+    const JAPAN1: &[&[u8]] = &[
+        b"UniJIS",
+        b"90ms-RKSJ",
+        b"90msp-RKSJ",
+        b"90pv-RKSJ",
+        b"83pv-RKSJ",
+        b"78-RKSJ",
+        b"78-EUC",
+        b"78ms-RKSJ",
+        b"78-H",
+        b"78-V",
+        b"Add-RKSJ",
+        b"Ext-RKSJ",
+        b"EUC-H",
+        b"EUC-V",
+        b"Ext-H",
+        b"Ext-V",
+    ];
+    const CNS1: &[&[u8]] = &[b"UniCNS", b"B5", b"ETen", b"CNS", b"HK", b"ETHK"];
+    const KOREA1: &[&[u8]] = &[b"UniKS", b"KSC", b"UHC"];
+    if GB1.iter().any(|prefix| name.starts_with(prefix)) {
+        return Some("GB1");
+    }
+    if JAPAN1.iter().any(|prefix| name.starts_with(prefix)) {
+        return Some("Japan1");
+    }
+    if CNS1.iter().any(|prefix| name.starts_with(prefix)) {
+        return Some("CNS1");
+    }
+    if KOREA1.iter().any(|prefix| name.starts_with(prefix)) {
+        return Some("Korea1");
+    }
+    None
+}
+
+/// Load `Adobe-<collection>-UCS2` from the Ghostscript/Adobe CMap resource
+/// directories and invert it into a CID-to-Unicode table. Missing, malformed or
+/// over-budget resources leave the budget untouched and return an empty table.
+fn load_adobe_cid_unicode(
+    collection: &str,
+    cmap_dirs: &[PathBuf],
+    remaining: &mut u64,
+) -> HashMap<u16, String> {
+    let mut map = HashMap::new();
+    if cmap_dirs.is_empty() {
+        return map;
+    }
+    let name = format!("Adobe-{collection}-UCS2");
+    let mut budget = *remaining;
+    let cmap = resolve_named_cmap(name.as_bytes(), CMapKind::Unicode, cmap_dirs, &mut budget);
+    *remaining = budget;
+    for (code, text) in cmap.unicode {
+        if code.width == 2
+            && let Ok(cid) = u16::try_from(code.value)
+        {
+            map.insert(cid, text);
+        }
+    }
+    map
+}
+
+/// Fill the CID-to-Unicode / predefined Unicode fallback for a Type0 font that
+/// ships no `/ToUnicode`. Width lookup stays keyed by CID through the existing
+/// `/Encoding` CMap; only text decoding gains a fallback here.
+fn apply_adobe_cid_unicode_fallback(
+    doc: &Document,
+    descendant: &Dictionary,
+    encoding_name: Option<&[u8]>,
+    encoding_registry: Option<&[u8]>,
+    encoding_ordering: Option<&[u8]>,
+    cmap_dirs: &[PathBuf],
+    budget: &mut PdfTextBudget<'_>,
+    metrics: &mut FontMetrics,
+) {
+    if !metrics.two_byte || !metrics.to_unicode.is_empty() || !metrics.cid_unicode.is_empty() {
+        return;
+    }
+    if let Some(name) = encoding_name
+        && unicode_predefined_cmap(name)
+    {
+        metrics.unicode_encoding = unicode_cmap_name_kind(name);
+        return;
+    }
+    let (descendant_registry, descendant_ordering) = cid_system_info(doc, descendant);
+    let collection = descendant_ordering
+        .as_deref()
+        .and_then(|ordering| adobe_collection_name(descendant_registry.as_deref(), ordering))
+        .or_else(|| {
+            encoding_ordering
+                .and_then(|ordering| adobe_collection_name(encoding_registry, ordering))
+        })
+        .or_else(|| encoding_name.and_then(encoding_name_collection));
+    let Some(collection) = collection else {
+        return;
+    };
+    if metrics.encoding_cids.is_empty() && !metrics.identity_cids {
+        return;
+    }
+    metrics.cid_unicode =
+        load_adobe_cid_unicode(collection, cmap_dirs, &mut budget.font_mapping_bytes);
 }
 
 fn base_font_encoding(name: &[u8]) -> crate::Result<[Option<u16>; 256]> {
@@ -2328,6 +2675,14 @@ enum CMapKind {
     Encoding,
 }
 
+/// Unicode decoding shape implied by a predefined `Uni*-UTF*` CMap name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnicodeCmapKind {
+    Utf16,
+    Utf8,
+    Utf32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CMapSection {
     Codespace,
@@ -2344,6 +2699,11 @@ struct ParsedCMap {
     cids: HashMap<CMapCode, u16>,
     /// `/Name usecmap` operands, resolved by [`CMapLoader`].
     base_names: Vec<Vec<u8>>,
+    /// `/CIDSystemInfo` Registry/Ordering strings from a resource or embedded
+    /// CMap, used to pick an Adobe CID-to-Unicode collection for fonts without
+    /// `/ToUnicode`.
+    registry: Option<Vec<u8>>,
+    ordering: Option<Vec<u8>>,
 }
 
 struct CMapReader<'a, 'w> {
@@ -2514,6 +2874,12 @@ fn merge_cmap(target: &mut ParsedCMap, source: ParsedCMap) {
     target.codespaces.extend(source.codespaces);
     target.unicode.extend(source.unicode);
     target.cids.extend(source.cids);
+    if target.registry.is_none() {
+        target.registry = source.registry;
+    }
+    if target.ordering.is_none() {
+        target.ordering = source.ordering;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2856,6 +3222,24 @@ fn parse_cmap_program(
     let mut section: Option<CMapSection> = None;
     let mut previous_word: Option<&[u8]> = None;
     while let Some(token) = reader.next()? {
+        // `/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) >>` tells the
+        // font decoder which Adobe CID collection a CMap belongs to. Only the
+        // two strings matter; flag them before `previous_word` is reset.
+        if let CMapToken::Literal(value) = &token
+            && let Some(previous) = previous_word
+            && matches!(previous, b"/Registry" | b"/Ordering")
+            && value.len() <= 64
+            && let Ok(decoded) = cmap_string_bytes(CMapToken::Literal(*value), what)
+        {
+            *remaining = remaining
+                .checked_sub(decoded.len() as u64)
+                .ok_or(FontMappingLimitExceeded)?;
+            if previous == b"/Registry" {
+                cmap.registry.get_or_insert(decoded);
+            } else {
+                cmap.ordering.get_or_insert(decoded);
+            }
+        }
         if let CMapToken::Word(word) = &token {
             let word = *word;
             if word == b"usecmap" {

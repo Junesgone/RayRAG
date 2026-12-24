@@ -1603,15 +1603,23 @@ pub mod cmd_timeout {
     pub const MODEL_ENV: &str = "RAYRAG_MODEL_TIMEOUT";
     /// 单次响应体默认上限（32 MiB）
     pub const DEFAULT_BODY_LIMIT: usize = 32 << 20;
+    /// 单次响应体允许的最小上限（1 KiB）
+    pub const MIN_BODY_LIMIT: usize = 1024;
     /// 响应体上限环境变量
     pub const BODY_LIMIT_ENV: &str = "RAYRAG_HTTP_BODY_LIMIT_BYTES";
     /// 连接器下载默认上限（256 MiB）
-    // Connector downloads are a knowledge-base input, not an API response:
-    // there is no artificial ceiling by default (the adaptive batch budget may
-    // still stop a sync before it exhausts host memory).
-    pub const DEFAULT_CONNECTOR_BODY_LIMIT: usize = usize::MAX;
+    ///
+    /// Connector downloads are a knowledge-base input, not an API response, so
+    /// the ceiling is looser than the 32 MiB API response limit — but it is
+    /// still finite: an enormous remote object (or an endless stream) must fail
+    /// explicitly instead of growing the process without bound.
+    pub const DEFAULT_CONNECTOR_BODY_LIMIT: usize = 256 << 20;
+    /// 连接器下载允许的最小上限（1 MiB）
+    pub const MIN_CONNECTOR_BODY_LIMIT: usize = 1024 * 1024;
     /// 连接器下载上限环境变量
     pub const CONNECTOR_BODY_LIMIT_ENV: &str = "RAYRAG_CONNECTOR_BODY_LIMIT_BYTES";
+    /// 非本地 HTTP 客户端的连接超时（10 秒）
+    pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     /// 容器内存上限的默认值，与 `docker-compose.yml` 的
     /// `mem_limit: ${RAYRAG_MEMORY_LIMIT:-6g}` 保持一致（引导页只读展示，
     /// 让用户知道该把哪一行复制进 compose 环境）。
@@ -1633,13 +1641,53 @@ pub mod cmd_timeout {
         std::time::Duration::from_secs(seconds())
     }
 
+    /// Build a client from `primary`; if the build fails, log the error and use
+    /// `fallback` (which keeps minimal timeout protection) instead of silently
+    /// returning a completely timeout-less client. Only if both fail do we fall
+    /// back to `reqwest::Client::new()`, and that is logged as an error too.
+    pub(crate) fn build_client_or_fallback<P, F, PE, FE>(
+        what: &str,
+        primary: P,
+        fallback: F,
+    ) -> reqwest::Client
+    where
+        P: FnOnce() -> std::result::Result<reqwest::Client, PE>,
+        F: FnOnce() -> std::result::Result<reqwest::Client, FE>,
+        PE: std::fmt::Display,
+        FE: std::fmt::Display,
+    {
+        match primary() {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::error!(
+                    "{what}: failed to build the configured reqwest client: {error}; retrying with minimal timeout protection"
+                );
+                match fallback() {
+                    Ok(client) => client,
+                    Err(fallback_error) => {
+                        tracing::error!(
+                            "{what}: minimal fallback reqwest client build failed: {fallback_error}; using the reqwest default client with no timeouts"
+                        );
+                        reqwest::Client::new()
+                    }
+                }
+            }
+        }
+    }
+
     /// 统一 reqwest 客户端：请求超时 = 用户 env `RAYRAG_CMD_TIMEOUT`（默认 2 小时）
     pub fn http_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(duration())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+        let total = duration();
+        build_client_or_fallback(
+            "http_client",
+            || {
+                reqwest::Client::builder()
+                    .timeout(total)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+            },
+            || reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).build(),
+        )
     }
 
     /// 模型调用超时（秒）：`RAYRAG_MODEL_TIMEOUT`，默认 300，钳制 1..=1800。
@@ -1656,11 +1704,17 @@ pub mod cmd_timeout {
 
     /// 模型调用用的 reqwest 客户端（连接 10s、总时长见 [`model_seconds`]）。
     pub fn model_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(model_seconds()))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+        let total = std::time::Duration::from_secs(model_seconds());
+        build_client_or_fallback(
+            "model_client",
+            || {
+                reqwest::Client::builder()
+                    .timeout(total)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+            },
+            || reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).build(),
+        )
     }
 
     /// Whether a model endpoint points at a local-machine / LAN service.
@@ -1750,13 +1804,59 @@ pub mod cmd_timeout {
     /// connection or total request timeout. Remote providers use a 10-second
     /// connection timeout and the shared RAYRAG_MODEL_TIMEOUT request budget.
     pub fn model_client_for(base_url: &str) -> reqwest::Client {
-        let mut builder = reqwest::Client::builder();
-        if let Some(timeout) = model_timeout_for(base_url) {
-            builder = builder
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(timeout);
+        match model_timeout_for(base_url) {
+            Some(timeout) => build_client_or_fallback(
+                "model_client_for(remote)",
+                || {
+                    reqwest::Client::builder()
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .timeout(timeout)
+                        .build()
+                },
+                || reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).build(),
+            ),
+            // Local model endpoints deliberately keep no total timeout and no
+            // connection timeout (a slow local TLS handshake must be allowed to
+            // finish); a build failure is still logged instead of hidden.
+            None => match reqwest::Client::builder().build() {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::error!(
+                        "model_client_for(local): failed to build reqwest client: {error}; local endpoints keep no total/connection timeout, using the reqwest default client"
+                    );
+                    reqwest::Client::new()
+                }
+            },
         }
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    }
+    /// Parse `RAYRAG_CONNECTOR_BODY_LIMIT_BYTES`.
+    ///
+    /// Unset/blank uses [`DEFAULT_CONNECTOR_BODY_LIMIT`]. A non-numeric value,
+    /// zero, or a value below [`MIN_CONNECTOR_BODY_LIMIT`] is an error: zero used
+    /// to silently mean "unlimited", which let a remote object grow the process
+    /// without bound.
+    pub fn parse_connector_body_limit(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+        match value.map(str::trim).filter(|text| !text.is_empty()) {
+            None => Ok(None),
+            Some(text) => {
+                let bytes = text.parse::<usize>().map_err(|error| {
+                    anyhow::anyhow!(
+                        "Invalid RAYRAG_CONNECTOR_BODY_LIMIT_BYTES {text:?}: {error}. Expected a positive integer number of bytes (minimum {MIN_CONNECTOR_BODY_LIMIT})."
+                    )
+                })?;
+                if bytes == 0 {
+                    anyhow::bail!(
+                        "Invalid RAYRAG_CONNECTOR_BODY_LIMIT_BYTES {text:?}: 0 would disable the download ceiling; expected a positive integer number of bytes (minimum {MIN_CONNECTOR_BODY_LIMIT})."
+                    );
+                }
+                if bytes < MIN_CONNECTOR_BODY_LIMIT {
+                    anyhow::bail!(
+                        "Invalid RAYRAG_CONNECTOR_BODY_LIMIT_BYTES {text:?}: {bytes} bytes is below the minimum {MIN_CONNECTOR_BODY_LIMIT} (1 MiB)."
+                    );
+                }
+                Ok(Some(bytes))
+            }
+        }
     }
     /// 连接器（S3/WebDAV/HTTP 等）单次下载的硬上限：`RAYRAG_CONNECTOR_BODY_LIMIT_BYTES`，
     /// 默认 256 MiB。
@@ -1765,13 +1865,45 @@ pub mod cmd_timeout {
     /// 有限值 —— 远端对象无论多大（或被篡改成无限流）都不会让进程无界增长，超过上限时
     /// 明确报错而不是把主机吃光。
     pub fn connector_body_limit_bytes() -> usize {
-        match std::env::var(CONNECTOR_BODY_LIMIT_ENV)
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-        {
-            Some(0) => usize::MAX,
-            Some(value) if value >= 1024 * 1024 => value,
-            _ => DEFAULT_CONNECTOR_BODY_LIMIT,
+        let raw = std::env::var(CONNECTOR_BODY_LIMIT_ENV).ok();
+        match parse_connector_body_limit(raw.as_deref()) {
+            Ok(Some(value)) => value,
+            Ok(None) => DEFAULT_CONNECTOR_BODY_LIMIT,
+            Err(error) => {
+                tracing::error!(
+                    "{error}; falling back to the finite {DEFAULT_CONNECTOR_BODY_LIMIT}-byte default"
+                );
+                DEFAULT_CONNECTOR_BODY_LIMIT
+            }
+        }
+    }
+
+    /// Parse `RAYRAG_HTTP_BODY_LIMIT_BYTES`.
+    ///
+    /// Unset/blank uses [`DEFAULT_BODY_LIMIT`]. Non-numeric text and values
+    /// below [`MIN_BODY_LIMIT`] are errors so callers can log them instead of
+    /// silently ignoring the operator's setting.
+    pub fn parse_body_limit(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+        match value.map(str::trim).filter(|text| !text.is_empty()) {
+            None => Ok(None),
+            Some(text) => {
+                let bytes = text.parse::<usize>().map_err(|error| {
+                    anyhow::anyhow!(
+                        "Invalid RAYRAG_HTTP_BODY_LIMIT_BYTES {text:?}: {error}. Expected a positive integer number of bytes (minimum {MIN_BODY_LIMIT})."
+                    )
+                })?;
+                if bytes == 0 {
+                    anyhow::bail!(
+                        "Invalid RAYRAG_HTTP_BODY_LIMIT_BYTES {text:?}: expected at least {MIN_BODY_LIMIT} bytes."
+                    );
+                }
+                if bytes < MIN_BODY_LIMIT {
+                    anyhow::bail!(
+                        "Invalid RAYRAG_HTTP_BODY_LIMIT_BYTES {text:?}: {bytes} bytes is below the minimum {MIN_BODY_LIMIT}."
+                    );
+                }
+                Ok(Some(bytes))
+            }
         }
     }
 
@@ -1780,11 +1912,17 @@ pub mod cmd_timeout {
     /// 任何对端（模型服务、OCR、爬虫、连接器）都可能返回无限流或超大包体；先把
     /// 上限摆在读取路径上，内存就不会跟着对端走。
     pub fn body_limit_bytes() -> usize {
-        std::env::var(BODY_LIMIT_ENV)
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|value| *value >= 1024)
-            .unwrap_or(DEFAULT_BODY_LIMIT)
+        let raw = std::env::var(BODY_LIMIT_ENV).ok();
+        match parse_body_limit(raw.as_deref()) {
+            Ok(Some(value)) => value,
+            Ok(None) => DEFAULT_BODY_LIMIT,
+            Err(error) => {
+                tracing::error!(
+                    "{error}; falling back to the {DEFAULT_BODY_LIMIT}-byte default"
+                );
+                DEFAULT_BODY_LIMIT
+            }
+        }
     }
 
     /// 读取 HTTP 响应体，超过 `limit` 字节立即失败。

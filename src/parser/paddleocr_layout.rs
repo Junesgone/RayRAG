@@ -64,6 +64,106 @@ pub struct LayoutSection {
     pub tag: String,
 }
 
+/// Layout kind of a parser block, mirroring the labels upstream
+/// `pdf_parser.py` passes to `_extract_table_figure` / `_transfer_to_tables`.
+/// Titles, body text and captions stay tagged text sections; tables and
+/// figures become standalone typed sections (`<!--TABLE_START-->` /
+/// `<!--IMAGE_START-->`) carrying their position tags so the chunker and
+/// vision figure pipeline can crop them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutBlockKind {
+    Text,
+    Title,
+    Table,
+    Figure,
+}
+
+/// Map a PaddleOCR `block_label` (or upstream DeepDOC layout type) to a
+/// structural layout kind.
+///
+/// Only the exact table/figure block labels are recognised: table/figure
+/// captions (`table_title`, `figure_title`, …) stay text sections so they
+/// remain readable even when the media block is cropped or skipped.
+pub fn layout_block_kind(label: &str) -> LayoutBlockKind {
+    let normalized = label.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    match normalized.as_str() {
+        "table" | "table_body" | "table_content" => LayoutBlockKind::Table,
+        "figure" | "image" | "chart" | "picture" | "diagram" | "map" => {
+            LayoutBlockKind::Figure
+        }
+        "title" | "doc_title" | "document_title" | "paragraph_title" | "section_title"
+        | "chapter_title" | "heading" => LayoutBlockKind::Title,
+        _ => LayoutBlockKind::Text,
+    }
+}
+
+/// Render layout blocks with upstream PDF-parser structure:
+///
+/// * `table` blocks become `<!--TABLE_START-->` sections (the model's table
+///   markdown/HTML is kept verbatim);
+/// * `figure`/`image`/`chart` blocks become `<!--IMAGE_START-->` sections so
+///   the pipeline can crop the tagged region and describe it with the tenant
+///   vision model;
+/// * every other block stays a text section, typed for `manual`/`pipeline`
+///   (`[label] text`) and tag-concatenated for `paper`, exactly like
+///   [`render_sections`].
+///
+/// A table/figure block whose image markup was stripped upstream (empty
+/// content) keeps a `[Table]`/`[Figure]` placeholder inside its section: the
+/// position tag still lets the pipeline crop the rendered region and describe
+/// it with vision, mirroring the OpenDataLoader/Docling empty-table fallback.
+pub fn render_layout_content(blocks: &[PaddleLayoutBlock], method: ParseMethod) -> String {
+    let mut content = String::new();
+    for block in blocks {
+        let body = block.content.trim();
+        let tag = position_tag(block);
+        match layout_block_kind(&block.label) {
+            LayoutBlockKind::Table => {
+                content.push_str("<!--TABLE_START-->\n");
+                content.push_str(if body.is_empty() { "[Table]" } else { body });
+                content.push('\n');
+                content.push_str(&tag);
+                content.push_str("\n<!--TABLE_END-->\n");
+            }
+            LayoutBlockKind::Figure => {
+                content.push_str("<!--IMAGE_START-->\n");
+                content.push_str(if body.is_empty() { "[Figure]" } else { body });
+                content.push('\n');
+                content.push_str(&tag);
+                content.push_str("\n<!--IMAGE_END-->\n");
+            }
+            LayoutBlockKind::Text | LayoutBlockKind::Title => {
+                if body.is_empty() {
+                    continue;
+                }
+                match method {
+                    ParseMethod::Raw => {
+                        content.push_str(body);
+                        content.push('\n');
+                        content.push_str(&tag);
+                        content.push('\n');
+                    }
+                    ParseMethod::Paper => {
+                        content.push_str(body);
+                        content.push_str(&tag);
+                        content.push('\n');
+                    }
+                    ParseMethod::Manual | ParseMethod::Pipeline => {
+                        if !block.label.is_empty() {
+                            content.push_str(&format!("[{}] ", block.label));
+                        }
+                        content.push_str(body);
+                        content.push('\n');
+                        content.push_str(&tag);
+                        content.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    content
+}
+
 /// PaddleOCR layout parser. `ocr` carries the configured OCR backend.
 #[derive(Default)]
 pub struct PaddleOcrLayoutParser {
@@ -192,36 +292,13 @@ fn assemble_document(
     method: ParseMethod,
     _kind: LayoutKind,
 ) -> Document {
-    let sections = render_sections(blocks, method);
     let mut content = String::from("<!--IMAGE_START-->\n[DOCUMENT_LAYOUT: paddleocr]\n");
     content.push_str(&format!("[LAYOUT_SUMMARY: {}]\n", layout_summary(blocks)));
-    for section in sections {
-        match method {
-            // upstream raw: (content, tag) — serialize tag on its own line so
-            // extract_positions can recover it.
-            ParseMethod::Raw => {
-                content.push_str(&section.content);
-                content.push('\n');
-                content.push_str(&section.tag);
-                content.push('\n');
-            }
-            ParseMethod::Paper => {
-                // upstream paper: content + tag concatenated.
-                content.push_str(&section.content);
-                content.push_str(&section.tag);
-                content.push('\n');
-            }
-            ParseMethod::Manual | ParseMethod::Pipeline => {
-                if !section.label.is_empty() {
-                    content.push_str(&format!("[{}] ", section.label));
-                }
-                content.push_str(&section.content);
-                content.push('\n');
-                content.push_str(&section.tag);
-                content.push('\n');
-            }
-        }
-    }
+    // Raw text sections keep the tag on its own line so `extract_positions`
+    // recovers it; paper concatenates content+tag; manual/pipeline prepend the
+    // layout label. Tables and figures become typed marker sections carrying
+    // the same position tags so the chunker and vision pipeline can crop them.
+    content.push_str(&render_layout_content(blocks, method));
     content.push_str("<!--IMAGE_END-->\n");
     new_document(name, content, mime_from_name(name), data.len())
 }

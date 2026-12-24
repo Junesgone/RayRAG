@@ -1,611 +1,88 @@
-# RayRAG
+# RayRAG 高级文档
 
-RAGFlow 解析管线 Rust 重写 + zvec 向量数据库。
+面向部署、集成与二次开发的技术参考：架构、解析器接入、Agent Canvas、Memory、环境变量与部署形态。
 
 ## 项目状态
 
-- 版本：**v0.130.141**（见 `CHANGELOG.md` 与 `Cargo.toml`；每轮推进 RAGFlow v0.27.2 的逐文件、逐行对齐）。
-- 测试基线：`cargo test --locked --lib`（`postgres-backend` 与 `zvec-backend` 已是默认 feature，无需显式指定）
-  **3039 passed / 0 failed / 34 ignored**；ignored 为需要显式 GPU 模型端点、凭据、公网或 MinIO 的 live 测试。
-- 覆盖台账（RAGFlow v0.27.2 固定快照 `a024bea0cd93`，5977 个文件，
-  `内部对标台账`）：full **629** / aligned **328** / replaced **124** / N/A **61** /
-  partial **3** / reference **4832** / unmapped **0**；3 条 partial 集中在 Docling 本地全量模型构建、PDF layout/Adobe 表与 chat_model 请求边界（其余已按代码对等转为 aligned）；原 9 条中的解析器 `parse_method` 分节与
-  大纲元数据、本地 Docling 全流水线（非默认 `docling-ml` feature）、PDF 原生渲染/Form clipping/CMap、
-  OpenDataLoader 图片/表格裁剪、图片解析器短 OCR 视觉增强、BaiduYiyan 工具调用与 rerank 端点/token usage；
-  `cargo run --locked --bin ragflow-coverage -- --check <ref-tree>` 可复核（`--write` 刷新 Summary，`--migrate` 迁移基线）。
-- 运行形态：纯 Linux（直接运行 `target/release/rayrag`）、纯 Docker（`docker compose up -d`）与 fnOS FPK
-  均为一等支持；向量后端 zvec，元数据写入 PostgreSQL 18.7（本地 JSON 状态为运行真源并镜像入库），不使用 MySQL。
-
-## 许可证
-
-Apache License 2.0，见 `LICENSE`；对标来源与第三方资产说明见 `NOTICE`。
+- 版本：**v0.130.142**（见 `Cargo.toml` 与 `CHANGELOG.md`）。
+- 运行形态：纯 Linux（直接运行二进制）、Docker Compose 与 fnOS FPK 均为一等支持；向量后端 zvec **0.9.0**，元数据镜像到 **PostgreSQL 18.7**（本地 JSON 为运行真源），不使用 MySQL。
+- 许可：Apache License 2.0，见 `LICENSE`；对标来源与第三方资产说明见 `NOTICE`。
 
 ## 架构
 
 ```
-Document (.pdf/.docx/.txt/.md/.html)
+Document (.pdf/.docx/.xlsx/.pptx/.html/.md/.csv/.txt/图片/音视频)
     │
     ▼
-┌─────────────────────────────────────┐
-│  parser/  文档解析（内置 docling）   │
-│  ├── pdf.rs      PDF 文本提取        │
-│  ├── docx.rs     Word 文档解析       │
-│  ├── txt.rs      纯文本              │
-│  ├── markdown.rs Markdown 透传       │
-│  └── html.rs     HTML 标签剥离       │
-└─────────────────────────────────────┘
+┌──────────────────────────────────────────────┐
+│ parser/  文档解析（默认内置 Docling）          │
+│  ├── docling.rs   嵌入式 Docling 文档模型      │
+│  ├── pdf.rs       PDF 文本层 / 混合页 OCR      │
+│  ├── docx.rs      Word 解析                   │
+│  ├── xlsx.rs      Excel/CSV 解析              │
+│  ├── html.rs / markdown.rs / txt.rs           │
+│  └── figure.rs / video.rs / audio (ASR)       │
+└──────────────────────────────────────────────┘
     │ Document { content, metadata }
     ▼
-┌─────────────────────────────────────┐
-│  chunk/   分块（端口 rag/nlp）        │
-│  ├── tokenizer.rs  Unicode 分词计数  │
-│  └── naive.rs      令牌分块+重叠     │
-└─────────────────────────────────────┘
+┌──────────────────────────────────────────────┐
+│ chunk/   分块                                  │
+│  ├── tokenizer.rs  Unicode 感知的令牌计数       │
+│  └── naive.rs      令牌分块 + 重叠 / 模板        │
+└──────────────────────────────────────────────┘
     │ Vec<Chunk> { content, tokens }
     ▼
-┌─────────────────────────────────────┐
-│  embed/   向量化（端口 rag/llm）      │
-│  └── openai.rs    OpenAI 兼容 API   │
-└─────────────────────────────────────┘
-    │ Chunk { embedding: Vec<f32> }
+┌──────────────────────────────────────────────┐
+│ embed/   向量化（OpenAI 兼容 / 本地 Candle）    │
+└──────────────────────────────────────────────┘
+    │ Chunk { embedding }
     ▼
-┌─────────────────────────────────────┐
-│  store/   存储（zvec 替代 ES）        │
-│  └── mod.rs      zvec-rust 集成     │
-└─────────────────────────────────────┘
+┌──────────────────────────────────────────────┐
+│ store/   存储（zvec 0.9.0 替代 ES）            │
+│  └── JSON 索引为真源 + PostgreSQL 快照镜像      │
+└──────────────────────────────────────────────┘
 ```
 
-## 与 RAGFlow 的对应关系
+**与 RAGFlow 的关系**：页面层级、按钮与交互对标 RAGFlow v0.27.2；解析管线用 Rust 重写；MySQL / Elasticsearch / Redis / MinIO 由 PostgreSQL + zvec 替代。Agent Canvas 的 DSL、组件名与 HTTP 形状保持兼容；个别高级能力见对应章节的说明。
 
-完整逐文件清单见 `内部对标台账`。该矩阵固定对标 RAGFlow
-`v0.27.2` commit `a024bea0cd93f39e6652a42bf84dd20c55bc560b`，记录每个文件的
-Git blob、RayRAG 对应实现及 `aligned/partial/replaced/reference/unmapped` 状态。当前仓库保留
-固定提交的 5977 文件快照；纯 Rust coverage 门禁会直接读取固定 Git tree，校验 commit、
-路径、blob、字节、文本行数、状态库存和摘要：
+## 解析器与文档格式
 
-```bash
-cargo run --locked --bin ragflow-coverage -- --check /path/to/ragflow-v0.27.2
-# 有意修改状态后，以固定 Git blob 修复元数据并重算摘要：
-cargo run --locked --bin ragflow-coverage -- --write /path/to/ragflow-v0.27.2
-# 切换固定基线时，从上一份台账继承状态并生成增量清单：
-cargo run --locked --bin ragflow-coverage -- --migrate 内部对标台账 /path/to/ragflow-v0.27.2
-```
+### 默认解析器与格式支持
 
-未知路径不会再被兜底伪装成 `reference`：生产运行时目录必须显式映射为
-`aligned/partial/replaced`，测试与 fixture 由独立规则标为 `reference`，其余路径进入
-`unmapped`。v0.26.4 台账的 `unmapped=0` 代表旧固定树中的每个文件都有显式分类；
-v0.27.2 基线迁移后，492 个上游新增产品文件仍为 `unmapped`，另有 515 行已审计内容发生变化并标注
-`[v0.27.2 content changed: re-audit]`——这两类与 `partial` 都是下一阶段逐文件、逐行审计的真实待办，
-而不是完成声明。矩阵当前库存（v0.3.10a）：aligned 278 / full 559 / partial 27 /
-replaced 108 / N/A 61 / reference 4452 / unmapped 492，摘要表与清单逐行一致。用户设置已有固定七路由顺序、根跳转、
-303/64 px 响应式侧栏、精确 active 项、头像入口、账号/版本/主题/登出项，且已真实
-Chrome 逐项点击；各子页的完整 CRUD、data-source detail route、精确图标与登出 token
-revoke 仍为 partial。Model providers 已覆盖固定 63-card Available 目录、默认
-模型、Added models、tenant Add/Verify/Create、10 类本地 provider 的 List models picker、
-模型多选、Vision 与自定义模型 `is_tools` 持久化/运行时解析。默认项现为固定
-provider→instance→model 三深度 tree dialog，六种 canonical PATCH、clear/required、失败回滚、
-成功回读和 reload 已经真实 Chrome 复点。Bedrock 与 SoMark 卡片现路由到专属弹层：
-Bedrock 三段 AWS 认证（Access Key/IAM Role/Assume Role）、37 区域带搜索选择器，密钥对象
-以 JSON 持久化；SoMark 四个 Element Format 选择器与七个 Feature Config 开关，11 个
-`somark_*` 字段作为 `ocr_config` 随 model_info 持久化并经实例 models API 回读。两者仍保留为
-partial，因为固定 provider 图片资源、共享 tree 组件的其他消费者、Verify 的逐 capability
-推理、编辑已有实例及精确 React 布局尚未完成。`/user-setting/api` 现有 Langfuse 卡与
-配置弹层（Secret key / Public key / Host、文档外链、确认后 Delete），后端实现租户级
-`GET/POST/PUT/DELETE /api/v1/langfuse/api-key`：保存时用 Basic auth 探测 Langfuse
-health/projects 并缓存 project_id/name，无效凭证失败关闭；View 链接优先自托管 host
-（大陆网络适配）。Provider modal 现按工厂渲染固定动态凭据字段：Azure-OpenAI 的
-api_version/vision、VolcEngine 的 ARK_API_KEY 与 endpoint id、Google Cloud 三项、Tencent
-Cloud 22 引擎 ASR 选择器与 sid/sk、XunFei Spark 四键（tts 条件显示）、BaiduYiYan ak/sk、
-Fish Audio ak/refid，以及 OpenDataLoader/PaddleOCR/MinerU 的 OCR cfg（apiserver、algorithm、
-backend/server-url/delete-output）；save 时按上游 `apikey_json` 语义合并进 api_key 对象，
-OCR 端点从 api_key 对象读取做探测。Model providers 页现按固定 `LlmIcon` 规则渲染
-provider 品牌图标：10 个 svgIcons 工厂提供 `assets/svg/llm/*.svg`，其余用打包 iconfont
-的 IconMap symbol，未映射回退 `moxing-default`，Available 卡与 Added 组头部均不再用首
-字母头像。`/user-setting/mcp` 现为完整 MCP servers 页：Search/Bulk manage/Import/+ Add
-MCP、空态 Add Now、卡片与 hover Export/Edit/Delete、批量选择/导出/删除、Add/Edit 弹层
-（Name 正则、URL、SSE/Streamable HTTP、Authorization Token、Test 拉取工具）与 JSON Import。
-后端实现租户级 `GET/POST/PUT/DELETE /api/v1/mcp/servers`、`/import`、`/{id}/test`：
-创建/更新/导入用打包 streamable-http MCP client 拉取并缓存工具表，URL 走
-`assert_url_is_safe` 同款全局地址 SSRF 校验并支持 `ALLOW_ANY_HOST=1` 局域网旁路。
-`/user-setting/team` 现为固定 Team 页：`{nickname} workspace` 标题、Team members 表
-（Name/Date 排序/Email/State/Action，owner 行无删除）、Joined teams 表
-（Accept/Decline/Quit）与 Invite member 弹层；后端补 GET/POST/DELETE
-`/api/v1/tenants/{id}/users` 与 PATCH `/api/v1/tenants/{id}`（邀请接受），错误文案对齐
-上游。`/user-setting/profile` 现为固定 Profile 页：Username / Avatar（内联上传）/
-Time Zone / Email / Password 五行与 Edit Name / Edit Time Zone / Edit Password 弹层；
-后端 `PATCH /api/v1/users/me` 支持昵称（上游 1-100 字符校验）、时区、头像与改密
-（成功后失效全部 token）。`/user-setting/chat-channel` 现为固定 Chat channels 页：
-Added channels 分组列表（Edit/Delete）与 7 张 Available 卡（hover Add），Add/Edit
-弹层按渠道渲染固定凭据字段；后端新增 `GET/POST /api/v1/chat-channels` 与
-`GET/PATCH/DELETE /{id}`。Provider Verify/创建在带 model_info 时现按上游
-`verify_api_key` 做逐能力推理探测：chat / embedding / rerank 走 OpenAI 兼容协议真实
-请求（非 2xx 失败关闭并返回 `Fail to access model(...)`），空 model_info 回退模型列表
-探测；OCR/TTS/ASR 与厂商专有 REST 协议有意跳过。逐像素 React 组合与编辑/查看模式仍
-为 partial。数据源列表页升级为上游布局：35 张 Available 卡（品牌 SVG icon/
-描述、hover + Add、点击打开 `Create your {name} connector` schema 弹层）与按源
-分组的 Added 卡（Settings→详情、Trash→删除确认弹层），数据源列表新增 Details 入口，落地
-`/user-setting/data-source/{id}` 详情页：两处表单共用上游 35 套逐源动态字段集
-（213 字段，编译期嵌入 schema）渲染 Text/Password/Number/Checkbox/Segmented/Select/
-Textarea、必填星标、选项/默认值与条件显隐；详情页主按钮为 Save/Stop/Resume 状态机
-（PATCH `reschedule`/`status`，RayRAG 无后台调度器、保存/恢复即时执行首轮同步），
-Test 仅 REST API/BigQuery，Sync Logs 运行态每 15s 轮询。后端补
-`GET/PUT/PATCH /api/v1/data_sources/{id}`、`/{id}/logs`、`/{id}/test`，`POST` 接受
-嵌套 `config`（默认 prune=5/refresh=5/timeout=1740），记录嵌套持久化与状态归一化
-（接受新旧两种拼写）；无 schema 的本地类型回退 URL/Target/Token 旧表单。
-Box 数据源提供专用 web-OAuth 字段（Client ID/Secret/Redirect URI 弹层、
-Configured/Authorized 徽章、Submit & Authorize 开窗 + Refresh status 轮询），
-后端落地 `/api/v1/connectors/box/oauth/web/{start,callback,result}`（未完成返回
-code 106；配置 `BOX_OAUTH_TOKEN_URL` 才执行真实令牌交换，大陆镜像/自托管可指向
-镜像，未配置则持久化授权码原文）。
+- **Docling（默认版面解析器）**：新建知识库默认 `layout_recognize=Docling`。默认构建（仅 `pdf-text`）的嵌入式 Rust Docling 转换器直接输出 Docling 文档模型与 Markdown，支持带文本层的 PDF 以及 DOCX、XLSX、PPTX、HTML、Markdown、email 等，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误。CSV 由独立解析器处理。
+- **可选 `docling-ml` 特性**：需要完整 layout/TableFormer/OCR 时显式启用 `docling-ml`（默认镜像与 FPK 包不启用，也不随附 ONNX Runtime 与模型）；模型查找顺序、单文件覆盖、无模型回退与 Docker 用法见下文 Docling 章节。需要完整 ML 解析但不想本地装模型时，可改用 `DOCLING_SERVER_URL` 指向远程 `docling-serve`。
+- **Office / CSV / 文本**：DOCX、XLSX、XLS（calamine 原生读取）、PPTX、HTML、Markdown、TXT、CSV、YAML/YML、TOML、EML；旧版 DOC 需先转换为 DOCX。CSV/XLS/XLSX 包含 1000 行之后的数据、全部工作表、可读日期时间和 True/False 布尔值。
+- **图片**：JPG/JPEG/PNG/WebP/GIF/BMP/TIFF；BMP/TIFF 在受限解码后转为 PNG 供视觉请求使用。OCR 客户端或租户默认图像转文本模型（`VLM`）至少配置一个；短 OCR 文本（32 单位门限）会用视觉模型补全。
+- **SVG**：仅提取文本元素；路径或转曲文字需导出为 PNG/JPEG 后走 OCR/视觉识别。
+- **音频**：OpenAI 兼容 `/audio/transcriptions`，需要 `RAYRAG_ASR_API_BASE`、`RAYRAG_ASR_MODEL`，鉴权时配 `RAYRAG_ASR_API_KEY`。
+- **视频**：`.mp4/.mov/.avi/.flv/.mpeg/.mpg/.webm/.wmv/.3gp/.3gpp/.mkv`，用 `ffmpeg`/`ffprobe` 抽取时长 10%/50%/90% 处三帧，由默认视觉模型合并为一段描述；`parser_config.video_prompt` 可定制提示词。
+- **错误与修复指引**：损坏、加密、空文件、旧格式或 provider 配置缺失都会返回文件名、页码/字体名/资源名及修复步骤，而不是静默产出空正文。
 
-| RAGFlow (Python) | RayRAG (Rust) | 说明 |
-|-----------------|---------------|------|
-| `deepdoc/parser/pdf_parser.py` | `parser/pdf.rs` | PDF 解析 |
-| `deepdoc/parser/docx_parser.py` | `parser/docx.rs` | Word 解析 |
-| `deepdoc/parser/html_parser.py` | `parser/html.rs` | HTML 解析 |
-| `deepdoc/parser/paddleocr_parser.py` | `ocr.rs` / `pipeline/mod.rs` | PaddleOCR 异步任务、JSONL 结果与解析接线 |
-| `deepdoc/parser/mineru_parser.py` | `parser/mineru.rs` / `pipeline/mod.rs` | MinerU ZIP/content-list 与异步任务协议 |
-| `deepdoc/parser/somark_parser.py` | `parser/somark.rs` / `pipeline/mod.rs` | SoMark SaaS/private async API 与结构化 block |
-| `rag/nlp/rag_tokenizer.py` | `chunk/tokenizer.rs` | 分词/计数 |
-| `rag/nlp/__init__.py` (naive_merge) | `chunk/naive.rs` | 分块策略 |
-| `rag/llm/embedding_model.py` | `embed/openai.rs` | 向量化 |
-| `rag/utils/es_conn.py` | `store/search_mapping.rs` / `store/mod.rs` | ES/OpenSearch 精确 mapping 构造与提交前 typed projection；JSON/PostgreSQL/zvec 替代引擎索引 |
-| `rag/app/naive.py` (chunk函数) | `pipeline/mod.rs` | 解析编排 |
+### PDF 与 Ghostscript 本地渲染
 
-## Memory 消息兼容状态
+内置 PDF 解析器读取文本层、大纲/书签、CMap/CID 字体映射、嵌套 Form 文本与坐标，并保留单/双引号文本操作符的换行与字符/单词间距。对仅含图像或图文混排（混合页）的页面：
 
-Memory REST 查询现在保留固定 Quart `getlist` 合同：`agent_id`、`memory_id` 可重复传参，
-也兼容仅一个参数时的逗号分隔；`page_size`、`limit`、`top_n` 的公开上限均为 100。
-消息的持久身份是 `(memory_id,message_id)`，删除和 FIFO 驱逐不会再波及另一个 Memory
-中复用相同整数 ID 的消息；FIFO 驱逐、upsert 与快照持久化也在同一次可回滚 mutation
-内完成。`ES_INDEX_PREFIX` 命名 helper 已按固定服务动态读取并只 trim 前缀。
+- 使用 Ghostscript 在本地把页面渲染为 216 DPI PNG；文本层字形会在 OCR 前从渲染图中裁掉（避免重复），OCR 文本与文本层合并。
+- OCR 客户端由 `RAYRAG_OCR_PROVIDER` 选择（`proxy` / `paddleocr` / `deepseek` / `opendataloader` / `legacy`），需通过客户端健康检查。未配置 OCR 客户端或 Ghostscript 时，页面会报告页码并给出安装/配置步骤。
+- 对于 PDF 版面、表格与扫描页解析，也可在知识库解析配置中选择 `layout_recognize`（如 `PaddleOCR`、`MinerU`、`Mistral OCR`、`SoMark`、`OpenDataLoader`、`MonkeyOCRv2`、`Docling`、`OXR`）并配置对应 provider。
+- **Ghostscript 配置**：默认从 `PATH` 查找 `gs`；`RAYRAG_GS_BIN` 可指定可执行文件。`RAYRAG_GS_CMAP_DIR` 覆盖 CMap 资源目录（多个路径用系统路径分隔符分隔）；未设置时自动探测 `RAYRAG_GS_BIN` 前缀、`/usr/share/ghostscript`、`/usr/local/share/ghostscript`、Homebrew 路径与 `/var/lib/ghostscript/CMap` 等。预定义 Adobe CMap 名称、CID 宽度与 `usecmap` 链会被解析，缺失资源时回退到内置映射并继续解析。
+- Docker 镜像内置 `ghostscript`；纯 Linux 与 FPK 需要自行安装（例如 `apt-get install ghostscript`）。
 
-Memory 配置 wire 现在使用固定版 `permissions=me|team`、5 MiB 默认/10 MiB 上限、FIFO 与
-temperature 0.5；embedding/type 只在实际已有消息时冻结，容量预算本身不再造成误锁。
-创建时会按所选类型持久化固定 `PromptAssembler` system prompt；类型变更时，只有旧值仍是
-旧类型默认、请求又没有显式提交 prompt，才自动切换为新默认，不覆盖自定义或显式空值。
-固定的三类 instruction、JSON schema、examples、user conversation prompt 以及严格的小写
-JSON fence/非法 JSON 回退合同均已有 Rust 单测与 Python 输出哈希门禁。混合类型在固定
-Python 中受 hash-set 顺序影响，Rust 有意稳定为 semantic、episodic、procedural。
-列表/config 响应返回 Owner nickname，页面提供 Owner 多选。创建与设置模型框从受鉴权的
-tenant model catalog 按 embedding 与 chat/image2text capability 分流，提交固定
-`model@instance@provider` selector（模型名可含 `@`）。RAGFlow tenant 模型目录位于
-`GET /api/v1/models`，显式 Chat 默认位于 `GET /api/v1/models/default`；OpenAI protocol
-模型目录使用 `GET /api/v1/openai/models`。
+### 图片、OCR 与视觉模型
 
-Memory 新增消息现在使用固定版 RAW-first 异步合同：请求线程完成 RAW embedding 和持久化，
-随后发布持久 `task_type=memory`；worker 在文档 metadata 查询前分流，使用 Memory 的
-temperature 调用 Chat/image2text 模型，把合法 JSON 扁平为 semantic/episodic/procedural
-子消息，批量 embedding 后以 `source_id=RAW id` 原子保存。非法 JSON 视为空抽取成功；合法
-JSON 的结构错误令任务失败但 RAW 保留。任务 payload/digest 可跨重启恢复，staging 状态只有
-在 RAW 与 Memory 都存在时才发布；消息响应把最新 digest task 回绑父行，失败公开为
-`progress=-1`。固定 v0.26.4 正式 worker 实际忽略配置中保存的自定义 prompts，当前 Rust
-同样保留此合同，不虚报自定义 prompt 已参与抽取。
+- **OCR provider**：
+  - `proxy`：`RAYRAG_OCR_PROVIDER=proxy` + `RAYRAG_OCR_BASE_URL`。
+  - `paddleocr`：`PADDLEOCR_BASE_URL`（默认 `https://paddleocr.aistudio-app.com`）、`PADDLEOCR_ACCESS_TOKEN`、`PADDLEOCR_ALGORITHM`（默认 `PaddleOCR-VL`；支持 `PaddleOCR-VL`、`PaddleOCR-VL-1.6`、`PaddleOCR-VL-1.5`、`PP-OCRv5`、`PP-OCRv6`、`PP-StructureV3`）。
+  - `deepseek`：`RAYRAG_OCR_BASE_URL=https://api.deepseek.com`，key 回退 `DEEPSEEK_API_KEY`；`RAYRAG_OCR_RICH_LAYOUT=1` 启用版面 figure 输出。
+  - `opendataloader`：复用 OpenDataLoader 的 `/file_parse`（仅 PDF）。
+  - `legacy`：旧 `paddleocr-gpu-proxy` 兼容（`RAYRAG_OCR_PROVIDER=legacy`）。
+- **图片解析管线**：PaddleOCR 布局直接走 OCR；否则依次尝试 OCR 客户端与服务端视觉模型，短文本由视觉模型补充描述；均不可用时返回配置指引。独立 `picture` 入口与上传图片共用同一逻辑。
+- **视觉模型**：OpenAI 兼容 `chat/completions` + `image_url` data URL；本地/局域网端点不设连接与总请求超时，公网端点使用 10 秒连接超时与 `RAYRAG_MODEL_TIMEOUT`（默认 300 秒，钳制 1..1800）。响应体大小受 `RAYRAG_HTTP_BODY_LIMIT_BYTES`（默认 32 MiB）限制。
+- **服务端 `parser_config.layout_recognize`** 可设为 `PaddleOCR` 或 `<model>@<instance>@PaddleOCR`；显式 PaddleOCR 布局还使用 `PADDLEOCR_ALGORITHM`。
 
-这仍不是 Memory 全栈完成声明：原生引擎 index create/delete、实际 prefix 资源隔离、
-missing-token repair、engine cache repair、跨 task/message 文件的单事务以及私有 task payload
-静态加密仍未替代。线上 Rust UI 已注册
-`/memories`、`/memory/memory-message/:id`、`/memory/memory-setting/:id`：列表具备安全 DOM
-卡片、搜索/类型/存储筛选、分页和 CRUD；消息页具备 sidebar、Agent/会话筛选、展开行、
-启用/遗忘、内容/向量和分页；配置页具备基础、模型、容量与权限/FIFO/温度/提示词表单。
-任务点现在始终可见并提供 32x32 点击区，Done/Running/Failed 对应绿/黄/红，日志使用
-safe-text DOM，缺失时间显示 `—`，父行可展开新生成的子消息。这些路由仍保持 `partial`：
-非 Chat 默认模型管理、固定头像上传协议和逐像素组件行为尚未完全等价。三个公开 HTML shell 不预嵌租户
-业务数据，路径 ID 也使用 script-safe JSON 编码；实际数据继续由鉴权 API 加载。
+### OpenDataLoader
 
-## 密码传输与 TLS
-
-RAGFlow 固定仓库中的 `conf/private.pem` / `conf/public.pem` 不是 JWT 密钥，而是
-登录、注册和改密请求的 RSAES-PKCS1-v1_5 密码封装对。RayRAG 不复制这个公开已知的
-私钥；如需兼容 RAGFlow 浏览器/CLI 的
-`base64(RSA(base64(UTF-8 password)))` wire，可生成部署专用的至少 2048-bit RSA
-PKCS#1/PKCS#8 私钥，以只读 secret 挂载，并设置：
-
-```bash
-RAYRAG_PASSWORD_PRIVATE_KEY_FILE=/run/secrets/rayrag-password-private.pem
-```
-
-服务启动时会解析、校验私钥并派生 SPKI 公钥；客户端可匿名读取
-`GET /api/v1/system/password-public-key`。注册、登录、自助改密和管理员创建/重置用户均
-接受该密文，同时保留固定 Go 服务的明文回退。未设置该变量时，密码是普通 JSON 字段；
-默认 Compose 暴露的是 HTTP，只适合本机/受信网络，生产部署必须在反向代理终止 HTTPS。
-无论传输形式如何，落盘只保存带随机盐的 Argon2id 哈希。不要使用上游仓库自带私钥或
-固定 `Welcome` 口令。
-
-解析任务终态会形成持久化操作历史，可按知识库、状态、任务类型、关键词和时间筛选：
-
-```text
-GET /api/v1/pipeline/operation-logs?kb_id=<id>&operation_status=done,failed&page=1&page_size=20
-```
-
-## Agent Canvas 执行器
-
-RayRAG 会校验并执行 RAGFlow `components` DSL，已对标的核心组件为
-`Begin`、`Agent/Generate/LLM`、`Message`、`Categorize`、`Retrieval`、
-`TavilySearch`、`TavilyExtract`、`DuckDuckGo`、`Wikipedia`、`GoogleScholar`、`GitHub`、`YahooFinance`、`ArXiv`、`PubMed`、`Switch`、
-`VariableAggregator`、`VariableAssigner`、`StringTransform`、`ListOperations` 和
-`DataOperations`、`DocGenerator/DocsGenerator`、`ExcelProcessor`、`Invoke`、顶层及 Loop/Parallel body 内的 `UserFillUp`，以及作为运行时宏的
-`Loop`、`Parallel`（前端仍显示为
-`Iteration`）。运行时支持 `sys.*`、`env.*`、
-`component@field.path` 变量引用，返回真实
-执行路径、节点 trace 和结构化 `reference`。Retrieval 复用生产 ACL、知识库 embedding
-selector、混合检索、可选 reranker、手工 metadata filter、top-N/top-K 及文档聚合；DSL
-未指定 dataset 时回退 Agent/请求绑定的 KB。其 Memory、KG、跨语言、children/TOC 扩展
-和 LLM 自动生成 metadata 条件仍未对齐，保存 DSL 时会明确拒绝。不支持的组件同样在
-首个节点运行前失败，不会静默降级成普通 prompt 对话。旧版无 `components` 的 Canvas
-记录继续使用 `prompt_template` 兼容路径。
-
-Canvas 和运行时规范化边界会先执行固定版 `agent/dsl_migration.py` 的历史迁移：旧
-`Splitter`、`HierarchicalMerger`、`PDFGenerator` 组件分别改名为 `TokenChunker`、
-`TitleChunker`、`DocGenerator`，并同步重写组件 ID、上下游/父子拓扑、模板变量引用、
-path、React-Flow 节点/边/form、history/messages/reference。迁移只匹配精确内置名称，
-保留自定义标签与业务参数，输入不被原地修改且重复调用稳定。该结论仅表示 DSL 结构迁移
-文件已对齐；这些 ingestion 组件是否可在 Agent Canvas 中直接执行仍由闭集组件目录独立
-校验，未接线的节点继续在执行前明确失败。
-
-Agent/Generate/LLM 组件现在统一兼容固定版缺省 `{sys.query}`、标量 prompt 和
-`[{role,content}]` prompt：系统提示只发送一次，历史默认保留 13 轮并按
-`message_history_window_size * 2` 截断，首条 prompt 与历史末条同角色时替换而不是重复追加
-当前问题。组件采样参数接受固定 UI 的 `*Enabled` 开关，显式关闭时保留请求级/模型默认值，
-同时继续兼容没有开关的旧 DSL；`max_tokens=0` 表示不覆盖。结构化输出从固定
-`outputs.structured` JSON schema 启用，追加 schema 指令、按 `max_retries + 1` 尝试，
-清理 `</think>` 与 JSON fence 后发布原生 `structured`，失败进入 `_ERROR` 或
-`exception_default_value`。节点级 tenant `llm_id`/image2text 选择、`sys.files`/视觉输入、
-引用提示、97% token context fitting、通用 JSON repair、chat-template kwargs、thinking、
-延迟退避/exception-goto 和真实下游增量流仍未接线，因此 Python `llm.py` 与 Go `llm.go`
-继续诚实标为 `partial`。
-
-Agent 的工具路径已从“忽略 tools 后普通聊天”收紧为真实 ReAct 纵向链路。当前 Rust 会校验
-固定 DSL 的 `{component_name,name,params}` 工具对象，把 Retrieval、TavilySearch、
-TavilyExtract、DuckDuckGo、Wikipedia、Google、GoogleScholar、GitHub、YahooFinance、ArXiv 和 PubMed 的上游函数名 `search_my_dateset`、`tavily_search`、
-`tavily_extract`、`duckduckgo_search`、`wikipedia_search`、`google_search`、`google_scholar_search`、`github_search`、`yahoo_finance`、`arxiv_search`、`pubmed_search` 按 DSL 顺序稳定编号为 `_idx`，通过 OpenAI-compatible `tools` /
-`tool_choice=auto` 发给节点选定模型；模型返回的批量 `tool_calls` 会连同 assistant 消息和逐项
-`tool` 结果续接到下一轮。Retrieval 复用同一生产检索后端、KB fallback、reference 和 usage
-累计；Tavily 使用固定官方 Search/Extract 端点、Bearer JSON、禁 redirect/环境代理和 16 MiB
-响应上限，优先读取工具静态 `api_key`，为空时回退 `TAVILY_API_KEY`。Search 强制关闭图片与
-raw-content 大载荷，把结果转成 RAGFlow `kb_prompt` 风格正文、document aggregation 和结构化
-reference；Extract 保留原始 result 数组，并兼容固定 Python 的逗号 URL 字符串。两者也可作为
-顶层 Canvas 节点执行；`.env.example` 和 Compose 已公开空的 `TAVILY_API_KEY` 传入点，不包含
-凭据。DuckDuckGo 同样不需要凭据，固定访问 HTML Search、vqd/news JSON 和 Go Instant Answer
-端点，禁 redirect/环境代理并限制 16 MiB 响应；它统一前端 `text/news` 与 Agent
-`general/news` 两套枚举，按 `top_n=10`、外层重试和 12 秒 deadline 生成 Python 原始 JSON、
-summary chunk、aggregation、reference 与 `kb_prompt`。锁定 SDK 的随机 HTML/lite 后端、HTML
-翻页、浏览器/TLS impersonation、cookie/`DDGS_PROXY` 和精确 rate-limit 分类仍保持 `partial`。
-Wikipedia 不需要凭据，生产请求只能访问固定 68 个语言代码对应的
-`https://<lang>.wikipedia.org/w/api.php`；它对齐 Python 的 `language=en`、`top_n=10`、外层重试和
-60 秒 deadline，逐页取得摘要并跳过消歧义/缺失/单页错误，生成同样的 summary chunk、document
-aggregation、reference 与 `kb_prompt` 正文，同时发布 Go 兼容的 `results` envelope 与
-`title/snippet/url` JSON 行。
-Python `wikipedia==1.4.0` 额外的 auto-suggest 请求、进程全局缓存/限流和 Go 通用 HTTP telemetry
-仍未逐项复刻，因此对应生产文件保持 `partial`。Google Web Search 需要 SerpApi key；Canvas/Agent
-固定访问 `https://serpapi.com/search`，严格对齐 `google-search-results==2.4.2` 自动补入的
-`source=python`、`output=json` 以及 RAGFlow 的 `engine=google`、`google_domain=google.com`、`gl/hl`
-字段、240 个国家代码和 156 个语言代码。Python 类缺省 `country=cn/language=en`，前端新节点实际种入
-`country=us/num=12`；`q/start/num` schema 全部保留，但固定源码未把 `start/num` 传给 SDK，Rust 也不
-伪造分页/条数语义。成功时保留原始 `organic_results`，优先取
-`about_this_result.source.description` 并仍要求 `snippet`，生成 10,000 字符 chunk、aggregation、reference
-与 `kb_prompt`；空 query 只清空 formalized content，外层重试、末次 delay 和 12 秒 deadline 已接线。
-独立 Go 兼容方法则保留完全不同的 Google Programmable Search CSE 协议：`api_key/cx/query` 必填、
-`max_results<=0` 缺省 5、上限 10，发布三字段 `results` envelope。两条协议均固定生产端点、禁环境代理/
-redirect 并限制 16 MiB 响应；requests/Go HTTPHelper 的 proxy、OpenTelemetry、独立抖动重试与精确异常
-分类仍为 `partial`。Google Scholar 同样无需 API key；Canvas/Agent
-固定访问 `https://scholar.google.com/scholar`，对齐 Python 的 `top_n=12`、`relevance/date`、可选年份、
-`patents=true`、分页、外层重试与 12 秒 deadline，解析 `scholarly` 核心 title/link/author/venue/year/abstract
-字段后生成原始核心 publication JSON、reference chunk、aggregation、reference 与 `kb_prompt` 正文；独立
-Go 兼容方法保留 `q/hl/num`、默认 5/请求上限 20、`ragflow/1.0` User-Agent、五字段结果和 `results`
-envelope。锁定 `scholarly==1.7.11` 的随机 UA、1–2 秒节流、五次代理/会话轮换、redirect/cookie/CAPTCHA
-浏览器解题与全部 citation/eprint/author-id 富元数据，以及 Go HTTPHelper telemetry/抖动重试仍未逐项复刻，
-所以 Python/Go 两条生产文件保持 `partial`。GitHub 仓库检索也已成为独立 Canvas/Agent 工具：生产端点固定为
-`https://api.github.com/search/repositories`，Python 路径保留 stars 降序、参数类 `top_n=10` 与前端
-`top_n=5` 的真实差异、`requests/2.32.5` User-Agent、API version header、外层重试、原始 `items` JSON、
-description/watchers chunk、aggregation、reference 与 12 秒 deadline；独立 Go 方法保留可选 Bearer token、
-默认 5/上限 30 和四字段 `results` envelope。Canvas/Agent 的 Python query-only schema 不暴露 token，Go
-HTTPHelper 的环境代理、OTel、30 秒 client/独立抖动重试，以及 Python requests redirect/proxy 与异常细分仍为
-`partial`。YahooFinance 也无需用户凭据；Python/Canvas 路径按 `yfinance==0.2.65` 的 basic
-cookie/crumb 流程固定访问 Yahoo 域名，保留 `info/news=true`、八个布尔参数、`financials` 实际输出
-Calendar、`count/income_stmt` 只校验但不读取、外层重试与 60 秒 deadline；可按固定顺序输出信息、一个月
-日线、日历、年度/季度资产负债表、年度/季度现金流和过滤广告后的新闻 Markdown，其中财务表使用完整
-145/123 项 yfinance key。独立 Go 方法保留 symbols/fields query、`ragflow/1.0` User-Agent、null 标量零值和
-四字段 `results` envelope。curl-cffi TLS impersonation、consent CSRF fallback、持久 cookie/cache、全部
-history repair 与 pandas `to_markdown` 字节级格式，以及 Go HTTPHelper proxy/OTel/抖动重试仍未逐项复刻，
-因此 Python/Go 生产文件保持 `partial`；公网可用性还可能受 Yahoo 对出口 IP 的 429 限流影响。ArXiv 同样无需凭据；Python/Canvas 路径固定访问
-`https://export.arxiv.org/api/query`，对齐 `top_n=12`、`submittedDate/lastUpdatedDate/relevance`、
-降序排序、外层重试和 12 秒 deadline，解析有界 Atom XML 后生成 summary chunk、document aggregation、
-reference 与 `kb_prompt` 正文；独立 Go 兼容方法保留 `all:<query>`、默认 5、authors、PDF link/fallback 和
-`results` envelope。锁定 `arxiv==2.1.3` 的内部三次重试、三秒分页节流、feedparser 容错细节和 Go
-HTTP telemetry 尚未逐项复刻，所以 Python/Go 两条生产文件仍为 `partial`。PubMed 也无需 API key，
-Canvas/Agent 走固定 NCBI E-utilities HTTPS `esearch` XML → `efetch` XML 路径，对齐 Python
-`top_n=12`、contact email、外层重试、370ms 无 key 请求间隔和 12 秒 deadline；解析 PMID、标题、首段摘要、
-期刊/卷期/页码、逐作者姓名与 DOI 后生成结构化 reference chunk、aggregation、reference 与 `kb_prompt`。
-独立 Go 兼容方法走 JSON `esearch` → `esummary`，保留 `max_results=5`、上限 100、`ragflow/1.0`
-User-Agent、PMID 顺序、三作者加 `et al.`、年份提取及五字段 `results` envelope。Biopython 1.86 的进程级
-限流/三次内部重试/自动 GET-to-POST、DTD/ElementTree 边界，以及 Go HTTPHelper 的 proxy、OpenTelemetry
-与抖动退避尚未逐项复刻，故两条 PubMed 生产文件同样保持 `partial`。最终节点额外发布 `tool_calls`；坏 JSON、非对象参数和模型幻觉的未知工具作为工具错误
-回灌，不会 panic。达到 `max_rounds` 后追加固定 `Exceed max rounds` 消息并执行一次不携带 tools
-的兜底生成。MCP、ExeSQL 等其余远程工具、嵌套 Agent、JSON repair、同轮并行调度、tool callback/
-memory、artifact、citation 和真实 token delta stream 尚未完成，所以
-`agent/component/agent_with_tools.py` 继续标为 `partial`；包含这些工具的画布会在运行前明确
-拒绝，而不是伪装成功。
-
-面向大陆网络环境的 9 个国内连接器已作为独立 Canvas/Agent 工具接入，全部
-`.no_proxy()` 直连、15-30 秒超时、有界响应体，与既有 DuckDuckGo/Google 安全基线一致，
-统一输出 RAGFlow `title/link/snippet` 形状的 tool 行，可在不改变 DSL 语义的前提下
-无缝替换 Google/SerpApi：
-
-- **Bing**（`bing`，`bing_search`）：无 key，固定访问 `https://cn.bing.com/search`，
-  解析桌面结果页，对齐 `top_n=10`、外层重试与 12 秒 deadline；生成 summary chunk、
-  aggregation、reference 与 `kb_prompt` 正文。
-- **百度搜索**（`baidu`，`baidu_search`）：无 key，固定访问 `https://www.baidu.com/s`；
-  跟随 302 安全跳转、启用 cookie store 与浏览器头（Accept/Sec-Fetch/sec-ch-ua），
-  解析 `div#content_left` 下 `c-container` 结果。百度对自动化请求偶发返回
-  "百度安全验证"（wappass）页，此时连接器返回明确错误（`safety verification
-  page returned; retry later or use another provider`）供 Agent 层重试或切换，
-  而不是静默返回空结果。
-- **博查搜索**（`bocha`，`bocha_search`）：需 `BOCHA_API_KEY`（环境变量注入），
-  固定访问博查 Web Search API，解析 JSON 结果。
-- **腾讯财经**（`tencentfinance`，`tencent_finance`）：无 key，行情走 GBK 编码端点
-  `https://qt.gtimg.cn/q=`（`v_sh600519="1~贵州茅台~..."`，`~` 分隔字段：3=现价、
-  5=今开、31=涨跌额、32=涨跌%、33=最高、34=最低、36=成交量）；搜索提示走 UTF-8
-  `https://smartbox.gtimg.cn/s3/`。生成单行行情正文 + Go 兼容 `results` envelope。
-- **百度学术**（`baiduscholar`，`baidu_scholar`）：无 key，固定访问
-  `https://xueshu.baidu.com/s`，解析 `sc_title/sc_abstract/sc_author/sc_year` 结果，
-  与百度搜索同样处理 302/cookie/安全验证页。
-- **东方财富 A股新闻**（`eastmoney`）：无 key，直连 `search-api-web.eastmoney.com`
-  JSONP 搜索端点（与 akshare `stock_news_em` 同源），解析 `cmsArticleWebOld`
-  新闻列表（标题/链接/正文/发布时间/来源），剥离 `<em>` 高亮标签。
-- **金十财经**（`jin10`）：需 `JIN10_SECRET_KEY`，四模式——flash 快讯（category
-  1-5）、calendar 财经日历（cj/qh/hk/us × data/event/holiday）、symbols 行情
-  （GOODS/FOREX/FUTURE/CRYPTO × symbols/quotes，quotes 短键重命名为中文长名）、
-  news 新闻（contain/filter 过滤）。
-- **和风天气**（`qweather`）：需 `QWEATHER_API_KEY`，三模式——weather（now/
-  3d/7d/10d/15d/30d）、indices 生活指数、airquality 空气质量；城市名先经
-  geoapi 解析 location id；免费订阅走 devapi.qweather.com，付费走 api.qweather.com。
-- **SearXNG**（`searxng`）：无 key，自建元搜索实例（`SEARXNG_URL` 或节点参数
-  `searxng_url`），JSON API 聚合 Google/Bing/Baidu 等任意引擎，大陆/全球皆可。
-
-9 个连接器均已注册进 `COMPONENT_REGISTRY` 工具目录（inputs/outputs 描述符），
-`execute_node` 与 `execute_canvas_agent_tool_with_providers` 两条分发路径都含对应
-分支；错误前缀映射、timeout 包装与重试语义与既有工具一致。Wikipedia 另已内置
-`zh`/`yue` 语言预设（固定 68 语言代码表内），无需额外配置即可检索中文条目。
-
-Message 组件兼容固定版前端 `content` 数组、v1 标量和 Go v2 `text` 别名；Canvas 保存/
-编译时会拒绝缺失/空集合内容、非字符串选项和非布尔 `stream`。运行时随机选择一个消息，解析
-`sys/env/component@path/item/index/result`，并用有限燃料、有限递归的 MiniJinja 沙箱处理
-条件、循环和过滤器；模板错误保持上游 fail-soft 显示语义。上游值若是直接或 JSON 字符串
-形式的 `{doc_id,filename,mime_type}` 描述符，会从正文分离到节点 `downloads`，移除内部
-`include_download_info_in_content` 标志，重复引用不会重复收集。`output_format` 的
-markdown/html/pdf/docx/xlsx 附件导出、Excel 数值类型转换、组件级异步生成器流、TTS 和
-memory save 尚未接线，因此 Python `message.py` 与 Go `message.go` 仍诚实标为 `partial`。
-
-Invoke 按固定 Python Canvas/前端合同支持 GET、POST、PUT，URL、参数和值、header 都可解析
-`sys/env/component@path/item/index/result`，header 另兼容单花括号变量；JSON 模式会把合法的
-字符串化 JSON 恢复为原生值，GET 使用 query，POST/PUT 使用 JSON 或 formdata。请求禁用
-redirect 和环境代理，应用节点/请求双层 timeout 与 16 MiB 响应上限；目标及显式代理的全部
-DNS 结果都必须为公网地址并固定到已校验 IP。代理无法约束其再次解析 hostname，因此沿用固定
-Go 安全收紧：代理模式只允许公网字面 IP 目标。SSRF 拒绝统一写 `_ERROR="URL not valid"`，
-普通网络错误按 `max_retries + 1` 与 `delay_after_error` 重试；`clean_html=true` 输出纯文本。
-Python `requests` 的 charset 猜测、完整 DeepDOC block/table 清洗、partial stream 拼接、动态
-input-form/thought，以及 Go v2 独有 DELETE、status/body/headers envelope 和 OpenTelemetry
-transport 尚未一一对齐，所以 Python/Go 两个 Invoke production 文件继续标为 `partial`。
-
-```text
-POST /api/v1/agents/{id}/completions
-{
-  "question": "请处理这个请求",
-  "inputs": {"language": "zh-CN"},
-  "stream": true
-}
-```
-
-`stream: true` 返回 RAGFlow Agent Canvas 的扁平 SSE envelope：每帧为
-`data:{"event":"...","message_id":"...","created_at":0,"task_id":"...","session_id":"...","data":{}}`，成功路径依次
-包含 `workflow_started`、每个顶层调度节点的 `node_started/node_finished`、
-`message/message_end`、`workflow_finished`，等待路径以 `waiting_for_user` 结束，所有路径均
-以 `data: [DONE]` 收尾。节点 start 会在组件 `await` 前实时写入 body stream，finish 携带
-本次 runtime inputs/outputs/error/elapsed timing；message 与 workflow 终态在 checkpoint 和
-conversation exchange 持久化成功后发送。恢复流不再发 `workflow_started`，只观察本次继续
-执行的节点；等待帧额外携带服务端 checkpoint 所需的不透明 `resume_token`。丢弃 HTTP body
-会结构化 drop 正在运行的 future；同一 Agent 的新 stream 在 ACL/DSL/checkpoint/model
-preflight 通过后会静默替换旧流，旧 lease 不会删除新运行 registry 项。SSE message_id 与
-conversation 中持久化的消息 ID 相同。
-
-当前仍不是完整 runner 对齐：LLM 只在完整回答生成后发送一个 `message`，Loop/Parallel
-child 只暴露外层 macro 生命周期，registry 仅在当前进程且只覆盖 `stream: true`，task_id
-尚未绑定发布版本，spawned task panic 也尚未转换为 error + done。省略 `stream` 仍返回原
-JSON 以兼容既有客户端；这些差异继续在覆盖矩阵中标为 `partial`。
-
-当任一顶层或 Loop/Parallel body 内的 `UserFillUp` 不能从本轮初始输入完成表单时，接口返回
-`data.event="waiting_for_user"`、`waiting_for_user.kind/cpn_id/tips/inputs` 和不透明
-`resume_token`，并把完整 scheduler cursor 与 Canvas 状态仅保存在服务端
-`agent_checkpoints.json`（启用 PostgreSQL backend 时同步进入 snapshot mirror）。同一
-`conversation_id` 的下一次请求会原子 claim 该 checkpoint；可显式回传 token，并用
-`resume_data` 或 `inputs` 提交标量/对象：
-
-```text
-POST /api/v1/agents/{id}/completions
-{
-  "conversation_id": "<waiting response>",
-  "question": "表单已提交",
-  "resume_token": "<waiting response>",
-  "inputs": {"name": "Ada", "age": 37}
-}
-```
-
-恢复从暂停节点继续，不会重新运行其上游 Begin、Retrieval 或 LLM；等待回合仍持久化成
-user + 空 assistant 消息对。过期/不匹配 token、并发二次 claim、等待期间 DSL 变化均返回
-HTTP 409。Loop checkpoint 会保存当前迭代和 body 游标；Parallel checkpoint 会保存原始
-items、已完成 item 快照及所有暂停 item 的独立 Canvas 游标，并通过稳定的复合
-`interrupt_id` 区分展示叶子与实际恢复地址。真实文件服务/layout recognition、多叶子一次
-提交、Redis TTL/跨进程 claim，以及实时、可取消的 SSE 执行流继续明确标为 `partial`。
-
-响应中的 `workflow_path` 和 `workflow_trace` 可用于调试分支与变量传递。完整组件目录
-（检索扩展、工具、沙箱、复合 checkpoint 恢复和分布式取消）仍按逐文件覆盖表继续对标。
-
-Begin 支持 RAGFlow 的 `conversational`、`task`、`Webhook` mode、显式 runtime
-inputs、单字段 question fallback 以及 scalar/object descriptor 解码；尚未接线的非空文件输入
-会明确失败。StringTransform 的 split 支持多个 literal delimiter 并保留空片段，merge 会用
-首个 delimiter 连接数组。Jinja2 statement/control-flow、文件/layout 解析和协作取消仍
-标记为 partial，详见覆盖矩阵，不会被报告为已完整对齐。
-
-ListOperations 已逐行对标固定版 Python 与 Go 两套生产实现，支持 `nth`、`head`
-（含旧 DSL 的 `topN` 别名）、`tail`、`filter`、`sort`、`drop_duplicates`，保留
-正负索引、strict 范围错误、稳定多字段对象排序，以及原生 `result/first/last` 输出。
-
-DataOperations 已接入不可变组件目录和纯 Rust Canvas 分派，覆盖 `select_keys`、
-`literal_eval`、`combine`、`filter_values`、`append_or_update`、`remove_keys`、
-`rename_keys` 七种 JSON 变换；兼容 Python/Go 字符串 query、Go CSV 以及前端
-`[{ "input": "component@field" }]` / `[{ "name": "key" }]` 表单形态。JSON literal、
-Python `True/False/None` 和前导小数可递归解码；Python `ast.literal_eval` 独有的单引号
-容器、tuple/set，以及动态 input-form/thought/cancellation 接口继续标记为 partial。
-
-ExcelProcessor 已接入不可变组件目录和纯 Rust Canvas 分派：兼容 Python/前端的
-`read/merge/transform/output` 与 Go 的 `write` 别名，支持 Canvas selector、base64 和
-`data:` URI 内联文件，读取 CSV/XLSX 的全部、首个或具名工作表，输出原始行、工作表名、
-records、摘要和有界 Markdown 预览；可作 concat/基础 outer join，并由已有 ZIP + OOXML
-栈生成多工作表 XLSX 或首工作表 CSV。输入和生成文件都受 16 MiB 上限约束，工作表名称会
-清洗、截断并去重。当前生成附件保留在 trace 的内联 base64 descriptor 中，尚未接入上游
-FileService/STORAGE_IMPL 的持久化 `doc_id`；pandas 的日期/公式/dtype、精确 outer-join
-冲突/空值语义、组件 thought/cancellation/decorator timeout 也仍未一一对齐，因此固定版
-Python/Go 两个 production 文件继续诚实标为 `partial`。
-
-DocGenerator 已按固定版 Python/前端的 `DocGenerator` 名称接入，并兼容同提交 Go 端的
-`DocsGenerator` 别名。组件编译期校验非空 content、`pdf/docx/txt/markdown/html`、至少
-12pt 字号及布尔开关；运行时解析 Canvas selector、删除完整或悬空 `<think>` 内容、按固定
-规则清洗文件名并替换扩展名。TXT/Markdown/HTML 复现 Go writer 的字节布局，DOCX 由 ZIP +
-OOXML 直接生成段落、字体、页眉页脚、水印、页码字段和时间戳，PDF 由 lopdf 生成 A4 页面、
-Unicode ToUnicode map、页眉页脚、水印和真实页码；五种格式都只走 Rust 进程并受 16 MiB
-上限约束。输出同时提供 Python 风格 JSON `download`、Go/Rust 风格 base64 bytes 和内联
-attachment，Message 可按 `include_download_info_in_content` 消费描述符。当前 `doc_id` 尚未
-落入 tenant STORAGE_IMPL，preview URL 没有持久化对象支撑；Pandoc/XeLaTeX 的 Markdown AST、
-嵌入 Noto 字体及精确视觉版式也未一一复现，所以 Python/Go 主文件、PDF/DOCX writer 继续
-标为 `partial`，仅固定 Go 的 TXT/Markdown/HTML writer 标为 `aligned`。
-
-Loop 已实现固定 Go 端的核心执行合同：优先按 `parentId` 收集 body，兼容折叠并回写旧
-`LoopItem/IterationItem` 入口；无分组旧 DSL 回退到遇回边停止的 descendants。每次至少
-执行一次 body，再对共享 Canvas 状态计算 AND/OR 终止条件；支持 constant、实时 variable
-引用和按类型零值初始化、完整 string/bool/number/object/list/null 操作符、Switch 分支、
-多终端，以及仅作 no-op 终端的 `ExitLoop`。`maximum_loop_count` 未满足条件时返回可区分
-错误并保留已完成迭代状态；0 采用固定 Go driver 的 1,024 次安全上限。UserFillUp 会在
-同一迭代的精确 body 游标恢复，序列化往返不会重跑已经完成的迭代前缀。逐迭代 stream、
-通用 Eino serializer/child-store 格式和并发 sibling wave 仍明确为 partial。
-
-Parallel 已实现固定 Go 宏的核心 fan-out：按 `parentId` 隔离 body，兼容折叠
-`IterationItem` 及旧 `@result`/回边引用；`items_ref` 为 null 时返回空批，非数组明确报错。
-每项克隆独立 Canvas 状态并注入 `item/index`，`max_concurrency=0/1` 严格顺序，较大值先在
-调用路径完成第 0 项，再对其余项作有界异步并发。输出始终按输入下标排序，公开 `_result`
-完整逐项快照，并把声明的 `item`、`index`、`component@object.path` ref 汇总为数组，缺失
-路径为 null。UserFillUp 复合暂停会持久化原始 items、完成/未完成 partition 及每个未完成
-item 的局部 Canvas 状态；每次恢复只消费当前稳定 item 地址，已完成项不重跑，最终仍按原
-索引聚合。一次提交同时恢复多个叶子、上游原始 bridge-store 字节格式、panic recovery、
-嵌套 Loop/Parallel 和逐项 stream 仍诚实标记为 partial。
-
-## 特性
-
-- ✅ PDF/DOCX/TXT/Markdown/HTML 解析（PDF 含大纲/书签提取：
-  OutlineEntry title/depth/page 镜像 RAGFlow extract_pdf_outlines，
-  挂 Document.metadata["__outline__"]，reportlab 嵌套书签 PDF 实测）
-- ✅ Unicode 感知的令牌计数（中英混合）
-- ✅ 令牌分块 + 重叠
-- ✅ OpenAI 兼容 Embedding API
-- ✅ zvec 向量存储集成（原生 `zvec-rust`，构建 `--features zvec-backend`）
-- ✅ RAGFlow Agent Canvas 核心工作流执行
-- ✅ 国内搜索连接器：Bing/百度/博查/腾讯财经/百度学术（Agent 工具目录已注册）
-- ✅ Wikipedia zh/yue 中文预设
-- ✅ PaddleOCR v0.26.4 异步 submit/poll/JSONL 与图片/PDF 管线接线
-- ✅ 视觉模型客户端 `VisionClient`（对标 RAGFlow cv_model.py：OpenAI 兼容
-  image_url data URL，describe/describe_with_prompt，GPU 8088 Qwen3.5-9B
-  视觉投影实测通过）
-- ✅ ASR/TTS 客户端 `src/audio.rs`（对标 sequence2txt_model.py +
-  tts_model.py：AsrClient multipart 转写 / TtsClient 语音合成，覆盖
-  OpenAI/StepFun/SiliconFlow/Xinference/Ollama 等全部 OpenAI 兼容端点）
-- ✅ S3 兼容对象存储 `src/storage.rs`（对标 rag/utils/storage_factory.py
-  族：AWS SigV4 签名客户端，MinIO/AWS S3/阿里云 OSS/腾讯云 COS 一套覆盖，
-  真实 MinIO 容器 round-trip 实测通过；`RAYRAG_STORAGE_*` 环境配置）
-- ✅ OpenDataLoader v0.26.4 health/multipart/JSON/Markdown 与 PDF 管线接线；`RAYRAG_OCR_PROVIDER=opendataloader` 可选 PDF OCR
-- ✅ 内置 docling.rs 2.89.1（PDF 文本层 + Office/HTML/Markdown），可选远程 v1/alpha 与 Markdown 优先
-- ✅ SoMarkAI/OXR 同步 `/parse/sync` Markdown 解析（免费 API/自建服务可选）
-- ✅ MinerU v0.26.4 同步 ZIP/content-list、Go 异步任务协议与 PDF 管线接线
-- ✅ SoMark v0.26.4 SaaS/private submit/retry/poll、结构化 block 与 PDF 管线接线
-- ✅ PostgreSQL 18.7 状态快照镜像（构建 `--features postgres-backend`）
-- 🚧 完整 OCR/版面坐标、裁剪、tenant provider 与视觉增强
-- ✅ RAPTOR/GraphRAG 持久化轻量实现 + **LLM 摘要闭环**（ClusterSummarizer
-  trait 镜像 RAGFlow _summarize_texts 协议：{cluster_content} prompt 模板、
-  同语言标题行、max_token≥512；LlmClusterSummarizer 逐块截断预算；GPU 8088
-  Qwen3.5-9B 实测润色摘要，LLM 失败自动回退抽取式）
-- ✅ 编译模板执行器（对标 chunk_post_processor.run_tree_templates +
-  structure.py 知识编译）：POST /api/v1/compilation_template_groups/{id}/execute
-  按 kind 分双桶——tree 模板建 RAPTOR 树（config.raptor
-  prompt/max_token/threshold/max_cluster），非 tree 模板走两阶段 LLM
-  超图抽取 + LLM 判定合并去重（cosine ≥ 0.9 前置过滤）；单模板失败
-  跳过；带 ?doc_id=&kb_id= 时合并落库为 knowledge_compile 图
-  checkpoint（tree 图 + 超图实体/关系，镜像 _struct_upsert_graph_json）；
-  GPU 端到端实测通过
-- ✅ LLM 超图抽取（对标 structure.py 知识编译非 tree 模板）：两阶段
-  JSON 抽取（实体 → 已知实体约束的关系），prompt 渲染镜像
-  _struct_hypergraph_prompts（编译模板 shape + 旧 output shape 双兼容、
-  list/set/hypergraph 三态 Auto-type）；gen_json 容错解析 + compile_hypergraph
-  逐 chunk 抽取去重；GPU 8088 中文两阶段实测通过
-- ✅ 知识编译合并（对标 structure.py merge 阶段）：LLM 判定合并
-  （_struct_merge_pair 三 prompt 逐字镜像、temperature 0.0、
-  duplicated/merged 协议）+ relation 端点不变式（_struct_apply_merge_invariants）
-  + cosine ≥ 0.9 前置过滤 + chunk_ids 并集；GPU 8088 重复合并/无关拒绝
-  实测通过
-
-## 构建
-
-```bash
-# 安装 Rust（如未安装）
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 构建（postgres-backend + zvec-backend 是默认 feature）
-export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 含 libzvec_c_api.so 与 TARGET
-cargo build --release --locked
-
-# 运行 CLI
-cargo run --bin rayrag -- parse document.pdf
-```
-
-## PDF 本地页面渲染（Ghostscript）
-
-扫描页 OCR 与 Docling/MinerU/Mistral/SoMark/OpenDataLoader 的图片裁剪共用本地 PDF 页面渲染：
-
-- 默认从 `PATH` 查找 `gs`；`RAYRAG_GS_BIN=/opt/gs/bin/gs` 可指定可执行文件。
-- `RAYRAG_GS_CMAP_DIR` 覆盖预定义 Adobe CMap/CID 宽度资源目录（默认自动探测 gs 安装目录的 `Resource/CMap`）。
-- Docker 镜像已内置 `ghostscript`；纯 Linux 与 FPK 需自行安装（如 `apt-get install ghostscript`）。缺失时会给出
-  安装或设置 `RAYRAG_GS_BIN` 的修复指引，而不是静默丢弃页面。
-
-## PaddleOCR provider
-
-外部 OCR 默认关闭。启用时，RayRAG 使用固定 RAGFlow v0.26.4 的
-`POST /api/v2/ocr/jobs` multipart 提交、Bearer 鉴权、指数退避轮询和 JSONL 结果协议；
-支持 `PaddleOCR-VL`、`PaddleOCR-VL-1.6`、`PP-OCRv5`、`PP-OCRv6`、
-`PP-StructureV3`、`PaddleOCR-VL-1.5`。配置缺失、未知算法、空结果和服务错误均明确失败，
-不会把文件名占位文本伪装成 OCR 成功。
-
-```bash
-export RAYRAG_OCR_PROVIDER=paddleocr
-export PADDLEOCR_BASE_URL=https://paddleocr.aistudio-app.com
-export PADDLEOCR_ACCESS_TOKEN='<secret>'
-export PADDLEOCR_ALGORITHM=PaddleOCR-VL
-
-cargo run --bin rayrag -- parse scan.png --layout-recognize PaddleOCR
-```
-
-服务端知识库的 `parser_config.layout_recognize` 可使用 `PaddleOCR`，也兼容上游
-`<model>@<instance>@PaddleOCR` 三段 selector。Docker Compose 会透传同名环境变量。
-旧 `paddleocr-gpu-proxy` 可用 `RAYRAG_OCR_PROVIDER=legacy` 与
-`RAYRAG_OCR_BASE_URL=http://...` 保持兼容。OpenDataLoader 也可作为可选 PDF OCR
-适配器：`RAYRAG_OCR_PROVIDER=opendataloader` 会复用同一个 `/file_parse` 客户端；
-它仅处理 PDF，图片 OCR 仍走 PaddleOCR 或 legacy proxy。当前 provider 仍来自进程环境，
-尚未统一到 tenant Provider 实例；PDF 空间 bbox、页面图像裁剪、progress callback 与本地
-DeepDOC OCR fallback 继续标记为 `partial`。
-
-## OpenDataLoader PDF provider
-
-OpenDataLoader 默认关闭。设置 API server 后，RayRAG 会先探测固定的 `GET /health`，
-再向 `POST /file_parse` 发送 `application/pdf` multipart；可选 Bearer 鉴权，并按上游
-协议透传 `hybrid`、`image_output`、`sanitize`，提交失败最多即时尝试 3 次。响应优先递归
-转换 `json_doc` 的文本、表格、图片和公式节点，没有文本 section 时回退 `md_text`。
+默认关闭。设置 `OPENDATALOADER_APISERVER` 后，RayRAG 先探测 `GET /health`，再向 `POST /file_parse` 提交 `application/pdf` multipart（可选 Bearer 鉴权，`OPENDATALOADER_API_KEY`，超时 `OPENDATALOADER_TIMEOUT` 默认 600 秒），并透传 `hybrid`、`image_output`、`sanitize`。响应优先转换 JSON 文档的文本、表格、图片与公式节点；无法读取时回退 `md_text`。支持 `parse_method` 类型化 section、位置标签、空表格保留以及图片/表格裁剪后的视觉描述；裁剪依赖 Ghostscript 与租户视觉模型。
 
 ```bash
 export OPENDATALOADER_APISERVER=http://127.0.0.1:9383
@@ -615,85 +92,38 @@ export OPENDATALOADER_TIMEOUT=600
 cargo run --bin rayrag -- parse document.pdf --layout-recognize OpenDataLoader
 ```
 
-服务端知识库也可把 `parser_config.layout_recognize` 设为 `OpenDataLoader` 或
-`<model>@<instance>@OpenDataLoader`，并在同一配置中使用 `hybrid`、`image_output`、
-`sanitize`。Compose 会透传三个 `OPENDATALOADER_*` 环境变量。当前仍未实现上游本地
-PDF 页面渲染/outline、bbox 坐标 tag、crop 图片、from/to page、`parse_method` tuple 形态、
-progress callback 和 tenant Provider 实例取密，因此该文件仍诚实标为 `partial`。
+### Docling
 
-## Docling document parser
+默认版面解析器。知识库 `parser_config.layout_recognize` 可设为 `Docling` 或 `<model>@<instance>@Docling`。
 
-Docling 是新建知识库的默认版面解析器（`layout_recognize=Docling`），替代 DeepDOC。
-RayRAG 已把 [docling.rs](https://github.com/docling-project/docling.rs)（IBM Docling 的完整
-Rust 移植）作为库**内置**，不依赖 Python、PyTorch、外部服务或模型下载：DOCX/XLSX/PPTX/
-HTML/Markdown/CSV 等声明式格式与 PDF 文本层都由同一个 Rust 转换器输出 Docling 文档模型和
-Markdown。PDF 文本层由 `pdf-text` 路径处理；需要扫描件 OCR、版面分析和表格结构模型时，用
-`--features docling-ml` 编译（对应 `docling/pdf`），再把 Docling 的 `.models` 放到运行目录。
-
-仍可在 `DOCLING_SERVER_URL` 指向远程 `docling-serve`（默认端口 5001）时使用稳定的 v1
-`POST /v1/convert/source`，并优先返回 `document.md_content`；旧部署可回退
-`/v1alpha/convert/source`，可选 Bearer 鉴权由 `DOCLING_API_KEY` 提供。内置引擎转换失败时
-会记录原因并继续走 RayRAG 的原生解析/OCR 流水线，不会静默伪装成 Docling 成功；扫描件
-配置了 OCR 提供商时仍会进入 OCR，而不是被普通 PDF 解析路径截断。
-
-知识库不设人为的每文件大小或文件数量上限；上传按流写入磁盘，数据源同步由自适应批次预算保护内存，而不是靠固定 64 MiB/32 文件门槛。需要硬上限时再设置 `RAYRAG_MAX_UPLOAD_BYTES`、`BLOB_STORAGE_SIZE_THRESHOLD` 或单数据源的 `max_file_size_mb`。
+- **默认构建（不启用 `docling-ml`）**：默认 features 仍为 `postgres-backend,zvec-backend`，嵌入式 `docling.rs` 仅启用 `pdf-text`；可解析 DOCX/XLSX/PPTX/HTML/Markdown/email 与带文本层的 PDF，不需要 Python、PyTorch、ONNX Runtime 或任何模型文件。扫描件/纯图片 PDF 在默认构建不做 OCR，会返回明确错误并提示使用 `--features docling-ml` 并安装 Docling ONNX 模型，或上传带文本层的文件。默认构建下设置 `DOCLING_FORMULA_ENRICHMENT` 会记录 warning 并跳过本地公式解码。
+- **可选 `docling-ml`（完整 layout/TableFormer/OCR）**：构建命令 `cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`（`docling-ml = ["docling/pdf"]`）。该特性依赖 `ort` 的 download-binaries，构建期会从 `cdn.pyke.io` 下载 ONNX Runtime（离线构建不友好）；全量模型需另行准备：layout + TableFormer + OCR 约 270–430 MB，可选 CodeFormulaV2 约 1.3 GB。仓库、默认 Docker 镜像与 FPK 包均不携带这些模型或 ONNX Runtime。
+- **模型解析顺序**：工作目录 `.models/` → `DOCLING_RS_MODELS_DIR` → 可执行文件目录及其上一级的 `.models/`。常用文件包括 `layout_heron_int8.onnx`/`layout_heron.onnx`、`tableformer/{encoder_fp16.onnx|encoder.onnx, decoder_kv_layers.onnx|decoder_kv.onnx|decoder.onnx, bbox.onnx 及 .data 伴随文件}`、`ocr_det.onnx`、`ocr_rec_v6.onnx`+`ocr_rec_v6_dict.txt`（或 `ocr_rec_en.onnx`+`en_dict.txt`、`ocr_rec.onnx`+`ppocr_keys_v1.txt`）、`ocr_textline_ori.onnx`。上游 `docling.rs` 的下载脚本可获取 `.models/`，可按需只保留 layout/TableFormer/OCR 文件。
+- **单文件覆盖**：`DOCLING_LAYOUT_ONNX`、`DOCLING_TABLEFORMER_ENCODER` / `DOCLING_TABLEFORMER_DECODER` / `DOCLING_TABLEFORMER_BBOX`、`DOCLING_OCR_DET_ONNX` / `DOCLING_OCR_REC_ONNX` / `DOCLING_OCR_DICT` / `DOCLING_OCR_TEXTLINE_ORI_ONNX`、`DOCLING_CODE_FORMULA_DIR` 优先于目录解析。
+- **无模型回退（docling-ml 构建）**：转换前用 `docling::model_inventory()` 检测（不加载 ONNX session）。缺少 layout 模型时记录 warning 并自动回退到 text-layer-only PDF 路径（数字版 PDF 仍可解析；扫描件返回含 `.models/` 与 `DOCLING_RS_MODELS_DIR` 指引的错误）；layout 存在但 TableFormer/OCR 缺失时仅降级对应阶段（表格退化为几何结构、缺失 OCR 阶段跳过）；找不到 `.models/code_formula/vision*.onnx` 时记录 warning 并跳过公式增强。OCR 仅对 PDF 与图片路径生效。
+- **远程引擎**：设置 `DOCLING_SERVER_URL`（默认本地端口 5001 的 `docling-serve`）后优先调用 `/v1/convert/source`（稳定版）并回退 `/v1alpha/convert/source`；`DOCLING_API_KEY` 提供可选 Bearer；`DOCLING_TIMEOUT` / `RAYRAG_DOCLING_TIMEOUT` 默认 600 秒；`DOCLING_FORMULA_ENRICHMENT` 向远程请求发送 `do_formula_enrichment: true`。
+- **Docker**：默认 `RAYRAG_FEATURES=postgres-backend,zvec-backend`，镜像不启用 `docling-ml`、不内置模型。可选 `--build-arg RAYRAG_FEATURES=postgres-backend,zvec-backend,docling-ml`（构建需访问 `cdn.pyke.io`），运行时把模型挂载到 `/app/.models`（工作目录 `/app`）或用 `DOCLING_RS_MODELS_DIR` 指向挂载目录。远程 `docling-serve` 是不想本地安装模型时的替代。
+- 支持 `parse_method` 类型化文本/公式分节、PDF 大纲、位置标签，以及图片/空表格的本地裁剪与视觉描述（依赖 Ghostscript 与租户视觉模型）。内置引擎转换失败时会记录原因并回退到原生解析/OCR 管线。
 
 ```bash
+# 远程 docling-serve
 export DOCLING_SERVER_URL=http://127.0.0.1:5001
 export DOCLING_API_KEY='<optional-secret>'
 export DOCLING_TIMEOUT=600
+export DOCLING_FORMULA_ENRICHMENT=0
+
+# 可选本地 docling-ml 流水线（默认构建/镜像不含 ONNX Runtime 与模型）
+cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml
+export DOCLING_RS_MODELS_DIR=/path/to/docling/.models
 
 cargo run --bin rayrag -- parse document.pdf --layout-recognize Docling
 ```
 
-服务端知识库可把 `parser_config.layout_recognize` 设为 `Docling` 或
-`<model>@<instance>@Docling`。内置引擎使用 docling.rs 的 `DoclingDocument` 模型与
-`export_to_markdown()`，保留标题层级、段落、列表和 Markdown 表格；远程适配器另覆盖 v1/alpha
-转换、Markdown 优先、健康探测和 Bearer 鉴权。尚未映射远程产物的完整版面坐标、图片引用、
-page range、formula/table 专用导出和 tenant Provider 实例取密，因此 Docling 版面坐标仍标为
-`partial`，文字结构已可用。
+### MinerU
 
-## GraphRAG v3.3.0 (Microsoft GraphRAG)
+默认关闭。设置 `MINERU_APISERVER` 后，RayRAG 先探测 `HEAD /openapi.json`（5 秒），再向 `POST /file_parse` 提交 `application/pdf` multipart。同时支持 ZIP/content-list 同步协议与 Go 异步任务协议（`GET /tasks/{id}/result`）。`MINERU_API_KEY` 为可选 Bearer；`MINERU_BACKEND` 默认 `pipeline`，当前后端为 `pipeline`、`vlm-engine`、`hybrid-engine`、`vlm-http-client`、`hybrid-http-client`（既有后端名称继续兼容；两个 HTTP 后端需要 `MINERU_SERVER_URL`）。`MINERU_REQUEST_TIMEOUT_SECONDS` 默认 1800，`MINERU_TIMEOUT_SECONDS` / `MINERU_POLL_TIMEOUT_SECONDS` 默认 30。
 
-知识库 Configuration 的 GraphRAG 区域可启用实体/关系抽取，并选择 Light、Global、Local、
-DRIFT 或 RAGFlow General 模式。实体与关系由 LLM 抽取后合并到知识库图；勾选
-“Community reports” 时构建阶段会生成 Microsoft GraphRAG 风格的社区报告，按
-真正的 hierarchical Leiden（`leiden-rs` 0.8.1，MIT/Apache-2.0）逐层社区聚合，
-并按知识库持久化到 `graphrag.json`；输入被算法拒绝时回退确定性的 Rust Louvain 实现。因此
-`POST /api/v1/datasets/{id}/graphrag/query` 的 Global 模式直接做报告排序与 grounded 回答，
-不会每次查询重复跑昂贵的社区摘要；配置了 embedding 模型时还会持久化报告向量，Global/DRIFT
-用余弦相似度排序；实体描述与最强关系也按向量补充到 Local/DRIFT 上下文，未向量化时回退词法排序。Local 模式复用 KgSearch 的实体/关系/社区上下文，并
-再次调用 LLM 生成 grounded 回答；DRIFT 模式把社区报告与局部实体扩展合并后生成回答。响应包含 `graphrag_version: "3.3.0"`、`method` 和
-`community_reports` 数量。
-
-## OXR document parser
-
-SoMarkAI/OXR 默认关闭。设置 `OXR_BASE_URL` 后可选择免费 API
-`https://free-oxr.somark.ai/api/v1`、镜像 `https://free-oxr.somark.cn/api/v1`，或自建服务。
-`OXR_API_KEY` 对免费 API 可用 `dummy`。RayRAG 调用同步 `POST /parse/sync` multipart，
-发送 `file`、`api_key`、重复 `output_formats=markdown` 与 `json`，优先读取 `outputs.markdown`。
-
-```bash
-export OXR_BASE_URL=https://free-oxr.somark.ai/api/v1
-export OXR_API_KEY=dummy
-export OXR_TIMEOUT=600
-
-cargo run --bin rayrag -- parse document.pdf --layout-recognize OXR
-```
-
-服务端知识库可把 `parser_config.layout_recognize` 设为 `OXR` 或
-`<model>@<instance>@OXR`。OXR 可作为可选 PDF/图片文档解析，不替代默认 DeepDOC；免费 API
-不保证生产稳定性，正式部署应使用自建 OXR 或 SoMark 托管服务。当前实现尚未映射 OXR
-版面坐标、完整 JSON 输出和图片裁剪，因此坐标语义仍标为 `partial`。
-
-## MinerU PDF provider
-
-MinerU 默认关闭。设置 API server 后，RayRAG 会先对固定的
-`HEAD /openapi.json` 做五秒可用性探测，再向 `POST /file_parse` 提交
-`application/pdf` multipart。Rust client 同时支持固定版本中的两种返回合同：Python
-路径的同步 `application/zip`（从 ZIP 内直接读取 content-list JSON，不落盘解压），以及
-Go 路径返回 task ID 后轮询 `GET /tasks/{id}/result` 的 Markdown。可选 Bearer token 是
-Go local driver 能力扩展；Python 路径无需 token 时保持空值即可。
+支持 `parse_method` 类型化 section 与 `mineru_parse_method`、`mineru_lang`、`mineru_formula_enable`、`mineru_table_enable`；ZIP 缺失的图片会用本地 72 DPI 页面裁剪兜底，并交给租户视觉模型描述；支持 PDF 大纲与位置标签。裁剪依赖 Ghostscript。
 
 ```bash
 export MINERU_APISERVER=http://127.0.0.1:8000
@@ -705,178 +135,328 @@ export MINERU_TIMEOUT_SECONDS=30
 cargo run --bin rayrag -- parse document.pdf --layout-recognize MinerU
 ```
 
-`MINERU_BACKEND` 严格接受固定七种 backend；`vlm-http-client` 还要求
-`MINERU_SERVER_URL`。服务端知识库可把 `parser_config.layout_recognize` 设为 `MinerU`
-或 `<model>@<instance>@MinerU`，并通过 `mineru_lang`、`mineru_parse_method`、
-`mineru_formula_enable`、`mineru_table_enable` 控制每份 PDF。Compose 也会透传
-`MINERU_OUTPUT_DIR`、`MINERU_DELETE_OUTPUT` 等 wrapper 兼容配置；当前 Rust ZIP 路径在
-内存中读取 JSON，不产生需要清理的输出目录。
+### SoMark / OXR
 
-当前实现会过滤 header/footer/page number/discarded/未知 block，转换文本、表格、图片
-caption、公式、代码和列表，并保留 table/image marker。尚未实现 PDF page rendering 与
-outline、bbox/tag/crop、ZIP 图片落盘和 VLM 图片描述、page range、manual/pipeline/paper
-tuple 返回形态、progress callback、tenant Provider 实例取密，以及 MinerU.Net 托管版的
-public-URL 工作流，因此三份目标文件继续标为 `partial`。
+**SoMark** 默认关闭。私有部署设置 `SOMARK_BASE_URL`；仅设置 `SOMARK_API_KEY` 时使用托管地址 `https://somark.tech/api/v1`。私有地址先做 `HEAD` 探针；托管地址用 `POST /usage` 校验 key。PDF 走 `POST /parse/async` multipart，业务码 `1124` 按十分钟预算指数退避；轮询 `POST /parse/async_check` 直至 `SUCCESS/FAILED`。支持 `SOMARK_IMAGE_FORMAT`、`SOMARK_FORMULA_FORMAT`、`SOMARK_TABLE_FORMAT`、`SOMARK_CS_FORMAT` 与 `SOMARK_ENABLE_*` / `SOMARK_KEEP_HEADER_FOOTER` 等配置；输出 21 种 block 的映射、位置标签、`parse_method` 分节、图片裁剪与视觉描述。超时相关变量：`SOMARK_SUBMIT_REQUEST_TIMEOUT_SECONDS`（默认 60）、`SOMARK_POLL_REQUEST_TIMEOUT_SECONDS`（30）、`SOMARK_SUBMIT_BUDGET_SECONDS`（600）、`SOMARK_POLL_BUDGET_SECONDS`（600）。
 
-## SoMark PDF provider
-
-SoMark 默认关闭。私有部署设置 `SOMARK_BASE_URL`；使用托管服务时可只设置
-`SOMARK_API_KEY`，base URL 会采用固定的 `https://somark.tech/api/v1`。私有地址先执行
-`HEAD` 探针并接受任意小于 500 的状态；托管地址则调用 `POST /usage` 校验 API key 和
-剩余付费/免费页数。
+**OXR** 默认关闭。设置 `OXR_BASE_URL`（如 `https://free-oxr.somark.ai/api/v1`、`https://free-oxr.somark.cn/api/v1` 或自建）与 `OXR_API_KEY`（免费 API 可用 `dummy`），调用同步 `POST /parse/sync` multipart，发送 `output_formats=markdown` 与 `json`，优先读取 `outputs.markdown`；`OXR_TIMEOUT` 默认 600 秒。`layout_recognize` 支持 `OXR` 与 `<model>@<instance>@OXR`。
 
 ```bash
-export SOMARK_BASE_URL=http://127.0.0.1:8088/api/v1
+export SOMARK_BASE_URL=http://127.0.0.1:8000/api/v1
 export SOMARK_API_KEY='<optional-for-private-deployment>'
-export SOMARK_IMAGE_FORMAT=url
-export SOMARK_FORMULA_FORMAT=latex
-export SOMARK_TABLE_FORMAT=html
-export SOMARK_CS_FORMAT=image
+export OXR_BASE_URL=https://free-oxr.somark.ai/api/v1
+export OXR_API_KEY=dummy
 
 cargo run --bin rayrag -- parse document.pdf --layout-recognize SoMark
+cargo run --bin rayrag -- parse document.pdf --layout-recognize OXR
 ```
 
-PDF 通过 `POST /parse/async` multipart 提交，包含 `file`、重复值
-`output_formats=json`、JSON `element_formats`、JSON `feature_config`，SaaS key 作为表单
-字段发送，私有部署留空时完全省略。业务码 `1124` 按固定源码在十分钟预算内指数退避并加入
-jitter；提交成功后先等待两秒，再对 `POST /parse/async_check` 使用 1.5 倍、单次最多十秒
-的轮询间隔，直到 `SUCCESS`、`FAILED` 或十分钟总预算耗尽。
+### Mistral OCR 与 MonkeyOCRv2
 
-服务端 `parser_config.layout_recognize` 支持 `SoMark` 和
-`<model>@<instance>@SoMark`。四个 `somark_*_format` 与七个 `somark_enable_*` /
-`somark_keep_header_footer` 字段可按文档覆盖 provider 默认值；Compose 透传同名环境变量。
-结果会映射固定 21 种 block：TOC/blank 丢弃、header/footer 可选保留、未知类型回退 text、
-有效 title level 转为 Markdown 标题、无 bbox 图片跳过，其余图片获得唯一 caption，并输出
-chunker 可识别的 table/image marker。每个保留 block 的原始 bbox 会生成固定格式的
-`@@<一基页码>\t<x0>\t<x1>\t<top>\t<bottom>##` 标签；SoMark parser 会给文档添加仅内部
-可见的位置感知标记，chunker 只在该标记存在时于 embedding 前移除标签，按 Python `int()`
-语义截断坐标，并把有序坐标写入 `position_int`、`page_num_int` 和 `top_int` 元数据。
-普通文本中形似 `@@…##` 的字面量不会被改写，chunk API 与检索引用可直接返回真实解析位置。
+- **Mistral OCR**：`MISTRAL_OCR_API_KEY` 启用，`MISTRAL_OCR_BASE_URL` 默认 `https://api.mistral.ai/v1`，`MISTRAL_OCR_MODEL` 默认 `mistral-ocr-latest`，`MISTRAL_OCR_TABLE_FORMAT` 默认 `html`，`MISTRAL_OCR_KEEP_HEADER_FOOTER` 默认 `0`。支持页范围（按实际 PDF 页数收敛）、`parse_method` 类型化 section、位置标签、PDF 大纲与图片裁剪/视觉描述。
+- **MonkeyOCRv2**：`MONKEYOCRV2_SERVER_URL` 或 `parser_config.monkeyocrv2_server_url` 启用；先探测 `/health` 再调用 `/parse`，失败时返回服务连接与模型加载指引。
 
-当前仍未实现本地 PDF outline/page rendering、将 raw bbox 缩放到实际渲染页面、crop
-图片对象、raw/manual/pipeline tuple 形态、progress callback、Go JSON/Markdown
-ParseResult 与精确 page/file metadata，以及 tenant Provider 实例持久化/选择；因此
-Python/Go 两份目标 parser、`rag/nlp/__init__.py` 和四-provider wrapper 继续诚实标为
-`partial`。
+### 音视频
 
-## zvec Rust 后端
+- **音频**：`/audio/transcriptions` 兼容客户端；DeepSeek 用户把 base 设为 `https://api.deepseek.com` 会自动走 `/v1/tools/asr`，key 回退 `DEEPSEEK_API_KEY`。
+- **视频**：需要 `ffmpeg` 与 `ffprobe`；Docker 镜像内置，纯主机/FPK 需安装。缺失时返回安装指引。
 
-默认使用 `zvec-ai/zvec-rust` 原生向量后端（`zvec-backend` 是默认 feature）。构建时需要提供
-`libzvec_c_api`。当前锁定 **v0.9.0**：crate 走 git tag `v0.9.0`，native 库取同名 release 预编译包，
-`ZVEC_LIB_DIR` 指向其解压目录（内含 `libzvec_c_api.so`、`TARGET` 与
-`data/jieba_dict/`）。`ZVEC_LIB_DIR` 会写入二进制 RUNPATH，运行时无需再设 `LD_LIBRARY_PATH`：
+## Agent Canvas 执行器
+
+RayRAG 校验并执行 RAGFlow `components` DSL，核心组件包括：
+
+`Begin`、`Agent/Generate/LLM`、`Message`、`Categorize`、`Retrieval`、`TavilySearch`、`TavilyExtract`、`DuckDuckGo`、`Wikipedia`、`Google`、`GoogleScholar`、`GitHub`、`YahooFinance`、`ArXiv`、`PubMed`、`Switch`、`VariableAggregator`、`VariableAssigner`、`StringTransform`、`ListOperations`、`DataOperations`、`DocGenerator/DocsGenerator`、`ExcelProcessor`、`Invoke`、`UserFillUp`，以及运行时宏 `Loop`、`Parallel`。
+
+- **变量与执行**：支持 `sys.*`、`env.*`、`component@field.path` 引用，返回真实执行路径、节点 trace 与结构化 `reference`。不支持的组件会在首个节点运行前明确失败，不会静默降级成普通 prompt 对话。
+- **Retrieval**：复用生产 ACL、知识库 embedding selector、混合检索、可选 reranker、手工 metadata filter、top-N/top-K 与文档聚合；未指定 dataset 时回退 Agent/请求绑定的 KB。Memory、KG、跨语言、children/TOC 扩展和自动 metadata 条件尚未接入，保存 DSL 时会明确拒绝。
+- **DSL 迁移**：旧版 `Splitter`、`HierarchicalMerger`、`PDFGenerator` 会迁移为 `TokenChunker`、`TitleChunker`、`DocGenerator`，同步重写组件 ID、拓扑与变量引用；旧版无 `components` 的记录继续使用 `prompt_template` 兼容路径。
+- **Agent/Generate/LLM**：兼容缺省 `{sys.query}`、标量 prompt 与 `[{role,content}]` prompt；系统提示只发送一次，历史默认保留 13 轮并按 `message_history_window_size * 2` 截断；采样参数支持 `*Enabled` 开关与 `max_tokens=0`（不覆盖）；结构化输出可按 JSON schema 重试与清理 JSON fence，失败进入 `_ERROR` 或 `exception_default_value`。节点级 `llm_id`/视觉输入、通用 JSON repair、template kwargs、thinking、exception-goto 等尚未接入。
+- **工具调用（ReAct）**：校验 `{component_name,name,params}` 工具对象，把 Retrieval、TavilySearch、TavilyExtract、DuckDuckGo、Wikipedia、Google、GoogleScholar、GitHub、YahooFinance、ArXiv、PubMed 等工具按 DSL 顺序编号为 `_idx`，通过 `tools`/`tool_choice=auto` 发送；模型返回的 `tool_calls` 会连同 assistant 消息和逐项 `tool` 结果续接，达到 `max_rounds` 后追加 `Exceed max rounds` 并做一次无 tools 的兜底生成。MCP、ExeSQL 等远程工具、嵌套 Agent、同轮并行调度、artifact/citation 与真实 token delta 流尚未接入；包含这些工具的画布会在运行前明确拒绝。
+- **国内连接器**：Bing（`bing`）、百度（`baidu`）、博查（`bocha`）、腾讯财经（`tencentfinance`）、百度学术（`baiduscholar`）、东方财富（`eastmoney`）、金十（`jin10`）、和风天气（`qweather`）、SearXNG（`searxng`）已注册为 Canvas/Agent 工具并统一输出 `title/link/snippet` 形状；均直连（禁用环境代理）、有界超时与响应体。百度系遇安全验证页返回明确错误供重试/切换；维基百科内置 `zh`/`yue` 语言预设。Google 搜索使用 SerpApi（`SERPAPI_API_KEY`）。
+- **Message**：支持 `content` 数组、v1 标量与 Go v2 `text` 别名；Jinja 沙箱处理条件、循环、过滤器与 fail-soft 显示；识别 `{doc_id,filename,mime_type}` 下载描述符并发布到节点 `downloads`；保存/编译时拒绝空集合、非字符串选项和非布尔 `stream`。附件导出（markdown/html/pdf/docx/xlsx）、Excel 数值转换、组件级异步生成流、TTS 与 memory save 尚未接入。
+- **Invoke**：支持 GET/POST/PUT，URL/参数/header 可解析 `sys/env/component@path` 变量（header 兼容单花括号）；JSON 模式恢复字符串化 JSON；GET 用 query，POST/PUT 用 JSON 或 formdata；禁用 redirect 与环境代理，节点/请求双层超时，16 MiB 响应上限；全部 DNS 结果须为公网地址并固定到已校验 IP（代理模式仅允许公网字面 IP），SSRF 拒绝写 `_ERROR="URL not valid"`，普通错误按 `max_retries + 1` 与 `delay_after_error` 重试。DELETE、status/body/headers envelope 与 OpenTelemetry 尚未接入。
+- **Loop / Parallel / UserFillUp**：Loop 支持基于 `parentId` 的 body、回边停止、AND/OR 终止条件、类型化变量操作、Switch 分支与 `ExitLoop`；`maximum_loop_count` 不满足时返回可区分错误，0 使用 1,024 次安全上限。Parallel 支持 fan-out、`item/index` 注入、`max_concurrency` 顺序/并发与按输入下标聚合。`UserFillUp` 返回 `waiting_for_user` 与不透明 `resume_token`，把完整 scheduler cursor 与 Canvas 状态保存到 `agent_checkpoints.json`（启用 PostgreSQL backend 时同步进入快照）；同一 `conversation_id` 的下一请求原子 claim，过期/不匹配 token、并发二次 claim 或等待期间 DSL 变化返回 HTTP 409。嵌套 Loop/Parallel、多叶子单次提交与逐项流尚未接入。
+- **流式执行**：`POST /api/v1/agents/{id}/completions` 的 `stream: true` 返回扁平 SSE envelope（`workflow_started`、逐节点 `node_started/node_finished`、`message/message_end`、`workflow_finished`，以 `data: [DONE]` 收尾）；恢复流不重发 `workflow_started`。省略 `stream` 仍返回原 JSON。
+- **组件细节**：
+  - `Begin`：`conversational`/`task`/`Webhook` 模式、显式 runtime inputs、单字段 question fallback 与 scalar/object descriptor。
+  - `StringTransform`：split 支持多个字面分隔符并保留空片段；merge 用首个分隔符连接数组。
+  - `ListOperations`：`nth/head/tail/filter/sort/drop_duplicates`，兼容旧 DSL 的 `topN` 别名，支持正负索引与稳定多字段排序。
+  - `DataOperations`：`select_keys/literal_eval/combine/filter_values/append_or_update/remove_keys/rename_keys`，兼容字符串 query、Go CSV 与表单形态；支持 Python `True/False/None` 与前导小数。
+  - `ExcelProcessor`：`read/merge/transform/output` 与 `write` 别名，支持 CSV/XLSX 全部/首个/具名工作表、concat/outer join 与多工作表 XLSX/CSV 输出，输入与输出受 16 MiB 上限。
+  - `DocGenerator`：支持 `pdf/docx/txt/markdown/html`、字号与开关校验；PDF 由 lopdf 生成 A4 页面、Unicode ToUnicode、页眉页脚、水印与页码；DOCX 由 ZIP+OOXML 生成段落、字体、页眉页脚、水印与时间戳。
+  - `Categorize` 等其余组件按 RAGFlow DSL 形状执行；未声明能力仍以明确错误拒绝。
+
+## Memory 数据与任务
+
+Memory REST 查询保留 `agent_id`、`memory_id` 可重复传参与单参数逗号分隔两种形式；`page_size`、`limit`、`top_n` 公开上限均为 100。消息持久身份为 `(memory_id,message_id)`，FIFO 驱逐、upsert 与快照持久化在同一可回滚 mutation 内完成。配置支持 `permissions=me|team`、5 MiB 默认 / 10 MiB 上限、FIFO 与 `temperature=0.5`；创建时按类型持久化默认 prompt，类型变更仅在旧值仍为旧默认且请求未显式提交 prompt 时切换。
+
+新增消息采用 RAW-first 异步合同：请求线程完成 RAW embedding 与持久化，随后发布持久 `task_type=memory`；worker 调用 Chat/image2text 模型将合法 JSON 抽取为 semantic/episodic/procedural 子消息，批量 embedding 后以 `source_id=RAW id` 原子保存。非法 JSON 视为空抽取成功；合法 JSON 的结构错误令任务失败但 RAW 保留。任务可跨重启恢复，staging 状态仅在 RAW 与 Memory 都存在时发布；失败公开为 `progress=-1`。当前实现保留“自定义 prompts 不参与抽取”的行为。
+
+页面路由：`/memories`、`/memory/memory-message/:id`、`/memory/memory-setting/:id`，支持列表搜索/筛选/分页/CRUD、消息展开与启用/遗忘、基础/模型/容量/权限配置；三个公开 HTML shell 不预嵌租户业务数据，数据由鉴权 API 加载。
+
+## 密码传输与 TLS
+
+RAGFlow 的 `conf/private.pem` / `conf/public.pem` 是登录、注册、改密的 RSAES-PKCS1-v1_5 密码封装对。RayRAG 不复制公开已知的私钥；需要兼容 `base64(RSA(base64(UTF-8 password)))` wire 时，生成部署专用的至少 2048-bit RSA PKCS#1/PKCS#8 私钥，以只读 secret 挂载并设置：
 
 ```bash
-export ZVEC_LIB_DIR=$HOME/.local/lib/zvec/0.9.0
-export RAYRAG_ZVEC_DIR=./zvec-data
-cargo run --bin rayrag -- parse document.pdf \
-  --embed --mode openai --api-key "$EMBED_API_KEY" --collection knowledge-base
+RAYRAG_PASSWORD_PRIVATE_KEY_FILE=/run/secrets/rayrag-password-private.pem
 ```
 
-不设置 `RAYRAG_VECTOR_BACKEND` 时：编译进了 `zvec-backend`（默认构建）就用 zvec，没有该 feature 的构建才回退 JSON，便于无原生库环境运行；显式设置 `zvec` 但二进制未编译该 feature 时会启动失败，不会静默回退。
+启动时解析并校验私钥，派生 SPKI 公钥；客户端可匿名读取 `GET /api/v1/system/password-public-key`。注册、登录、自助改密与管理员创建/重置用户均接受密文，同时保留明文回退。未设置该变量时密码为普通 JSON 字段；默认 Compose 暴露 HTTP，只适合本机/受信网络，生产部署需在反向代理终止 HTTPS。落盘只保存带随机盐的 Argon2id 哈希。
 
-服务端启用 zvec 后，HTTP 文档解析、文档删除、手工 chunk CRUD 和反馈权重更新会
-在同一提交边界内同步 JSON 混合检索索引与 zvec。zvec 按知识库创建独立 collection，
-避免不同 embedding 模型共享向量空间；服务启动时以 JSON 为真源执行全量对账，清理
-中断提交遗留的陈旧主键。JSON 仍负责 BM25、metadata filter 和 rank feature。
+## 解析任务历史
 
-## PostgreSQL 18.7 状态镜像
+`GET /api/v1/pipeline/operation-logs?kb_id=<id>&operation_status=done,failed&page=1&page_size=20` 可按知识库、状态、任务类型、关键词与时间筛选持久化操作历史。
 
-PostgreSQL 保存 RayRAG JSON 状态快照，zvec 仍负责向量索引。该模式保持本地原子文件
-为运行真源，同时提供数据库恢复副本：
+## 数据源
+
+数据源页面支持 40 个连接器来源（WebDAV、S3、R2、Azure Blob、Google Cloud Storage、OCI Storage、Notion、语雀、飞书、钉钉、钉钉 AI 表格、腾讯文档、微信文档、Confluence、Box、Dropbox、OneDrive、SharePoint、GitLab、GitHub、Bitbucket、Slack、Discord、Teams、Jira、Asana、Airtable、Salesforce、Zendesk、Moodle、RSS、IMAP、Gmail、Outlook、Google Drive、MySQL、PostgreSQL、BigQuery、REST API、SeaFile），另有本地目录来源。
+
+- **WebDAV 与本地目录**：递归同步配置目标下的所有子目录并保留原始字节；重复同步幂等，名称与内容哈希都未变化的文件计入 `unchanged`。
+- **批量与大小限制**：`RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES` 控制单次同步批次（默认按当前可用内存的 1/4 自适应），数据源 `timeout` 约束整次运行；`BLOB_STORAGE_SIZE_THRESHOLD`（默认 0=不限制）与更优先的 `RAYRAG_CONNECTOR_MAX_FILE_BYTES` / 单数据源 `config.max_file_size_mb` 控制单文件大小；`RAYRAG_CONNECTOR_BODY_LIMIT_BYTES` 默认 0（不限制）。
+- **WebDAV 递归保护**：`RAYRAG_WEBDAV_MAX_DEPTH` 默认 512，`RAYRAG_WEBDAV_MAX_DIRECTORIES` 默认 100000；超限会写入同步日志的失败原因。
+- **隐藏文件**：`RAYRAG_CONNECTOR_INCLUDE_HIDDEN` 默认 0；`.git/.svn`、`node_modules` 与缓存目录始终跳过；可由数据源 `config.include_hidden` 覆盖。
+- **HTTPS 自签名**：连接私网 IP、单标签主机名或 `.local/.lan/.home/.internal` 主机时自动接受 NAS 自签名证书；公网主机保持完整校验。`RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1` 可对其他主机放宽。
+- **Box OAuth**：`/api/v1/connectors/box/oauth/web/{start,callback,result}`；配置 `BOX_OAUTH_TOKEN_URL` 时执行真实令牌交换，否则持久化授权码原文。
+- **Azure Blob**：数据源未单独填写 token 时回退 `SAS_TOKEN`（可带或不带前导 `?`）。
+
+## UI 与 OpenAI 兼容层
+
+### UI
+
+16 个页面（dashboard、知识库 Knowledge Base、Search、Chat、Agent、Files、Skills、Memories、Model providers、Data sources、System、Admin、API、API docs、Login、404 等），按 RAGFlow 层级组织；知识库支持上传/解析、切片编辑、知识图谱、检索测试与日志；Model providers 页面展示 71 个可用提供商卡片与本机运行时；Data sources 页面展示 40 种来源。
+
+### OpenAI 兼容层
+
+- 鉴权：`Authorization: Bearer <API key>`；API Key 在 `API` 页面生成（`/api/v1/system/api_keys`）。`/v1/` 路径受鉴权中间件保护。
+- `POST /v1/chat/completions`：`messages` 支持字符串或 content parts 数组；`model` 必填，可传 `/v1/models` 返回的 `model@provider@instance` 选择器，虚拟 id `rayrag-v1` 或字面量 `model` 使用默认模型（无租户对话模型的纯环境变量部署可用任意名称回退 `LLM_*`）；支持 `stream: true`（OpenAI chunk 字段 `id/object/created/model/choices/usage`、`stream_options.include_usage`）、`tools`/`tool_choice`、assistant `tool_calls`、`role=tool` 与 `tool_call_id`；错误返回 OpenAI `{error:{message,type,param,code}}` 与对应 HTTP 状态码。
+- `POST /v1/embeddings`：字符串或数组 `input`，`encoding_format` 为 `float`（默认）或 `base64`；省略 `model` 使用默认 embedding 模型。
+- `POST /v1/rerank`：`query`、`documents`、可选 `top_n`（正整数，缺省返回全部）；响应含 `index`、`relevance_score`，提供商上报时附带 `usage`。
+- `GET /v1/models`：租户对话模型选择器（空 `model_info` 实例展开工厂目录模型）与虚拟 `rayrag-v1`。
+- 兼容旧别名：`/api/v1/openai/models`、`/api/v1/embeddings`、`/api/v1/rerank`；`/api/v1/chat/completions` 是 RAG 指南的三模式接口（`{code,message,data}` 包装），不走 OpenAI 形状。
+
+### 聊天与检索功能
+
+- 聊天 SSE 流式（打字机效果、推理模型思考占位、引用卡片）；搜索支持多 KB 融合检索、重排与相关搜索；知识图谱可视化；编译模板执行（RAPTOR 树与知识编译超图）；GraphRAG；SearXNG 自托管接入；`RAYRAG_NO_FSYNC=1` 容器性能开关。
+
+## GraphRAG v3.3.0
+
+知识库 Configuration 可启用实体/关系抽取并选择 Light、Global、Local、DRIFT 或 RAGFlow General 模式。构建阶段可按需生成社区报告，使用 `leiden-rs` 0.8.1 的 hierarchical Leiden 逐层聚合并持久化到 `graphrag.json`；算法拒绝输入时回退确定性 Louvain。`POST /api/v1/datasets/{id}/graphrag/query` 的 Global 模式直接做报告排序与 grounded 回答；配置 embedding 模型时持久化报告与实体/关系向量，Global/DRIFT 使用余弦排序，Local/DRIFT 在未向量化时回退词法排序。响应含 `graphrag_version: "3.3.0"`、`method` 与 `community_reports` 数量。并发与错误预算由 `MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK`（默认 10）、`GRAPHRAG_MAX_ERRORS`（默认 3）与 `MAX_CONCURRENT_CHATS`（默认 10）控制。
+
+## 向量存储与 PostgreSQL
+
+### zvec 0.9.0
+
+- `zvec-rust` 锁定 git tag `v0.9.0`，native 库取同名 release 预编译包；构建时 `ZVEC_LIB_DIR` 指向含 `libzvec_c_api.so`、`TARGET` 与 `data/jieba_dict/` 的目录，该路径写入二进制 RUNPATH，运行时无需再设 `LD_LIBRARY_PATH`。
+- `RAYRAG_ZVEC_DIR` 默认 `./zvec-data`；`RAYRAG_EMBEDDING_DIMENSION` 默认 `384`；`RAYRAG_ZVEC_MAX_BUFFER_BYTES` 默认 64 MiB。
+- 默认构建启用 `postgres-backend,zvec-backend`；未设置 `RAYRAG_VECTOR_BACKEND` 时，启用 `zvec-backend` 的构建使用 zvec，否则回退 JSON；显式设置 `zvec` 但未编译该特性时启动失败，不会静默回退。
+- 服务端启用 zvec 后，HTTP 文档解析、文档删除、手工 chunk CRUD 与反馈权重更新在同一提交边界内同步 JSON 混合索引与 zvec；zvec 按知识库创建独立 collection；启动时以 JSON 为真源全量对账并清理陈旧主键。JSON 仍负责 BM25、metadata filter 与 rank feature。
+- Docker 与 FPK 的 x86_64 构建包含按 x86-64-v2（SSE4.2/POPCNT）基线与运行时 AVX2/AVX-512 分发的 zvec 库；无 zvec 的 `rayrag-json` 后备二进制可通过 `RAYRAG_FORCE_JSON=1` 或 `RAYRAG_FPK_FORCE_JSON=1` 强制使用。
+
+### PostgreSQL 18.7 状态镜像
+
+PostgreSQL 保存 RayRAG JSON 状态快照，zvec 仍负责向量索引；本地原子文件是运行真源，数据库是恢复副本。
 
 ```bash
 cp .env.example .env
 # 设置 RAYRAG_POSTGRES_PASSWORD
 docker compose --env-file .env up -d postgres
-cargo run --bin rayrag -- serve   # postgres-backend 与 zvec-backend 都是默认 feature
+cargo run --bin rayrag -- serve
 ```
 
-服务启动会执行 `SELECT VERSION()`；设置
-`RAYRAG_POSTGRES_REQUIRED_VERSION=18.7` 后，版本不匹配会直接拒绝启动。快照写入使用
-PostgreSQL `ON CONFLICT` 原子 upsert，并按快照键获取事务级 advisory lock；校验和不一致时
-拒绝恢复损坏数据。
+- 启动执行 `SELECT VERSION()`；`RAYRAG_POSTGRES_REQUIRED_VERSION=18.7` 时版本不匹配拒绝启动。
+- 快照写入使用 PostgreSQL `ON CONFLICT` 原子 upsert 与按快照键的事务级 advisory lock；校验和不一致时拒绝恢复损坏数据。
+- `rayrag serve` 读取 `RAYRAG_PORT`、`RAYRAG_STATIC_DIR` 与项目根目录 `.env`；优先级为 `--port` > `.env` `RAYRAG_PORT` > 9380。
 
-## 部署
+## 环境变量速查
 
-纯 Linux 模式使用宿主 Rust 二进制、外部或容器 PostgreSQL，以及宿主 zvec native library：
+完整模板与逐项说明见 `.env.example`；修改 `.env` 后需重启服务（首次登录引导页会写回同一文件）。以下为常用参数与默认值。
+
+### 服务与存储
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RAYRAG_PORT` | `9380` | Web 端口；FPK 默认 `9395` |
+| `RAYRAG_TIMEZONE` | `Asia/Shanghai` | 容器/服务本地时区 |
+| `RAYRAG_STATIC_DIR` | `web/static` | 静态 UI 与状态文件目录 |
+| `RAYRAG_ENV_FILE` | `/app/.env` | 引导页写回的 env 文件（Compose 挂载） |
+| `RAYRAG_VECTOR_BACKEND` | `zvec` | `zvec` 或 `json` |
+| `RAYRAG_ZVEC_DIR` | `./zvec-data` | zvec 数据目录 |
+| `RAYRAG_EMBEDDING_DIMENSION` | `384` | 向量维度 |
+| `RAYRAG_ZVEC_MAX_BUFFER_BYTES` | `67108864` | 单集合写缓冲上限（64 MiB） |
+| `RAYRAG_POSTGRES_URL` | `postgresql://admin:admin@127.0.0.1:5432/rayrag` | PostgreSQL 元数据/快照库 |
+| `RAYRAG_POSTGRES_USER` / `RAYRAG_POSTGRES_PASSWORD` | `admin` / `admin` | Compose 数据库角色（首个管理员改密后同步） |
+| `RAYRAG_POSTGRES_REQUIRED_VERSION` | `18.7` | 最低/要求版本 |
+| `RAYRAG_POSTGRES_NAMESPACE` | `default` | 快照命名空间 |
+| `RAYRAG_POSTGRES_PORT` | `5432` | 宿主机映射端口（状态页展示） |
+| `RAYRAG_MEMORY_LIMIT` | `6g` | Compose 容器内存上限 |
+| `RAYRAG_CMD_TIMEOUT` | `7200` | 统一命令/外呼超时上限（秒） |
+| `RAYRAG_NO_FSYNC` | 未设置 | `1` 跳过 fsync，提升 overlay 上传性能 |
+| `RAYRAG_ADVERTISE_HOST` / `RAYRAG_ADVERTISE_PORT` | `127.0.0.1` / `9380` | 管理控制台展示地址 |
+| `RAYRAG_CORS_ORIGIN` | 未设置 | 浏览器跨域来源；未设置不挂载 CORS |
+
+### 模型与生成
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `LLM_API_BASE` / `LLM_API_KEY` / `LLM_MODEL` | 未设置 | 对话模型（OpenAI 兼容） |
+| `EMBED_API_BASE` / `EMBED_API_KEY` / `EMBED_MODEL` | 未设置 | 向量模型 |
+| `RERANK_API_BASE` / `RERANK_API_KEY` / `RERANK_MODEL` | 未设置 | 重排模型 |
+| `RAYRAG_MODEL_TIMEOUT` | `300` | 公网模型请求总超时（秒，1..1800）；本地/局域网端点不设超时 |
+| `LLM_TIMEOUT_SECONDS` | `600` | 远端 LLM 超时（优先于 `RAYRAG_MODEL_TIMEOUT`） |
+| `LLM_MAX_RETRIES` / `LLM_BASE_DELAY` | `5` / `2.0` | 仅 429/5xx 重试；延迟约 `LLM_BASE_DELAY * uniform(10,150)` 秒 |
+| `OLLAMA_KEEP_ALIVE` | `-1` | Ollama 模型驻留秒数（-1 常驻） |
+| `RERANK_TOKEN_LIMIT_MODE` | `truncate` | `truncate` / `passthrough` / `raise_error` |
+| `RAYRAG_EMBED_BATCH_SIZE` | `8` | 单次 embedding 请求分块数（1..256） |
+| `RAYRAG_HTTP_BODY_LIMIT_BYTES` | `33554432` | 单次 HTTP 响应体上限（32 MiB） |
+| `RAYRAG_ASR_API_BASE` / `RAYRAG_ASR_MODEL` | 未设置 / `whisper-1` | 音频转写 |
+| `RAYRAG_TTS_API_BASE` / `RAYRAG_TTS_MODEL` / `RAYRAG_TTS_VOICE` | 未设置 / `tts-1` / `alloy` | 语音合成 |
+| `DEEPSEEK_WEB_SEARCH` / `DEEPSEEK_READ_URL` / `DEEPSEEK_SAFETY_CHECK` / `DEEPSEEK_THINKING` | `0` / `0` / `high`（模板示例 `enabled`） | deepseek-flash 应用 API 开关；thinking 未设置时跟随对话 reasoning 开关 |
+| `HF_ENDPOINT` | 未设置 | 本地 Candle 嵌入模型下载端点（默认依次尝试 huggingface.co / hf-mirror.com） |
+
+### 上传、连接器与任务
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `MAX_CONTENT_LENGTH` | `1073741824` | 请求体/单文件上限（1 GiB） |
+| `RAYRAG_MAX_UPLOAD_BYTES` | 未设置 | 单文件上限覆盖；`0` 取消限制 |
+| `QUART_BODY_TIMEOUT` | `600` | 上传请求体读取空闲超时（秒） |
+| `RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES` | 自适应 | 单次同步批次内存预算（默认可用内存的 1/4） |
+| `RAYRAG_CONNECTOR_BODY_LIMIT_BYTES` | `0` | 连接器单次下载上限；0 不限制 |
+| `BLOB_STORAGE_SIZE_THRESHOLD` | `0` | 数据源单文件大小上限；0 不限制 |
+| `RAYRAG_CONNECTOR_MAX_FILE_BYTES` | 未设置 | 优先于 `BLOB_STORAGE_SIZE_THRESHOLD` 的单文件上限 |
+| `RAYRAG_WEBDAV_MAX_DEPTH` / `RAYRAG_WEBDAV_MAX_DIRECTORIES` | `512` / `100000` | WebDAV 递归上限 |
+| `RAYRAG_WEBDAV_ALLOW_INSECURE_TLS` | 未设置 | `1` 允许任意主机自签名证书 |
+| `RAYRAG_CONNECTOR_INCLUDE_HIDDEN` | `0` | 是否同步隐藏文件 |
+| `RAYRAG_MAX_CONCURRENT_TASKS` | 自适应 | 文档任务并发上限；优先于 `MAX_CONCURRENT_TASKS` |
+| `MAX_CONCURRENT_TASKS` | 自适应（模板示例 `5`） | RAGFlow 兼容并发上限 |
+| `TASK_MAX_LOG_LENGTH` | `3000` | 任务进度日志最大字符数 |
+| `MAX_FILE_NUM_PER_USER` | `0` | 单用户文档数上限；0 不限制 |
+| `PIPELINE_OPERATION_LOG_LIMIT` | `1000` | 每知识库保留的操作日志条数 |
+| `RAPTOR_MAX_ERRORS` | `3` | RAPTOR 构建允许的累计错误数 |
+| `MAX_CONCURRENT_PROCESS_AND_EXTRACT_CHUNK` | `10` | GraphRAG 抽取并发 |
+| `GRAPHRAG_MAX_ERRORS` | `3` | 单文档抽取错误预算 |
+| `MAX_CONCURRENT_CHATS` | `10` | GraphRAG 全局聊天并发 |
+| `MAX_CONCURRENT_CHUNK_BUILDERS` | `1` | embedding 批次并发数 |
+| `COMPONENT_EXEC_TIMEOUT` | `600` | Agent 组件执行超时（可按组件覆盖） |
+| `RAYRAG_PDF_STREAM_LIMIT_BYTES` | `67108864` | PDF 流解码/字体/文本输出上限（64 MiB） |
+
+### 解析器与工具
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RAYRAG_OCR_PROVIDER` | 空 | 外部 OCR：`proxy` / `paddleocr` / `deepseek` / `opendataloader` / `legacy` |
+| `RAYRAG_OCR_BASE_URL` | `http://127.0.0.1:8097` | OCR 代理/DeepSeek OCR 基础地址 |
+| `RAYRAG_OCR_API_KEY` / `RAYRAG_OCR_RICH_LAYOUT` | 未设置 / `0` | OCR 凭据与版面 figure 输出 |
+| `PADDLEOCR_BASE_URL` / `PADDLEOCR_ALGORITHM` | `https://paddleocr.aistudio-app.com` / `PaddleOCR-VL` | PaddleOCR 服务与算法 |
+| `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_REQUEST_TIMEOUT_SECONDS` | 未设置 / `600` | PaddleOCR 令牌与超时 |
+| `DOCLING_SERVER_URL` / `DOCLING_API_KEY` / `DOCLING_TIMEOUT` | 未设置 / 未设置 / `600` | 远程 docling-serve（本地引擎无需） |
+| `DOCLING_FORMULA_ENRICHMENT` | `0` | CodeFormulaV2 公式增强 |
+| `DOCLING_RS_MODELS_DIR` / `DOCLING_CODE_FORMULA_DIR` | 未设置 | `docling-ml` 本地模型目录 / CodeFormulaV2 模型目录 |
+| `DOCLING_LAYOUT_ONNX` / `DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX` / `DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` | 未设置 | `docling-ml` 单模型文件覆盖（优先于目录解析） |
+| `OXR_BASE_URL` / `OXR_API_KEY` / `OXR_TIMEOUT` | 未设置 / `dummy` / `600` | OXR 文档解析 |
+| `OPENDATALOADER_APISERVER` / `OPENDATALOADER_API_KEY` / `OPENDATALOADER_TIMEOUT` | 未设置 / 未设置 / `600` | OpenDataLoader |
+| `MINERU_APISERVER` / `MINERU_BACKEND` / `MINERU_SERVER_URL` | 未设置 / `pipeline` / 未设置 | MinerU |
+| `MINERU_API_KEY` / `MINERU_DELETE_OUTPUT` / `MINERU_OUTPUT_DIR` | 未设置 / `1` / 未设置 | MinerU 凭据与输出控制 |
+| `MINERU_REQUEST_TIMEOUT_SECONDS` / `MINERU_TIMEOUT_SECONDS` | `1800` / `30` | MinerU 超时 |
+| `SOMARK_BASE_URL` / `SOMARK_API_KEY` | 未设置 | SoMark（仅 key 时用托管地址） |
+| `SOMARK_IMAGE_FORMAT` / `SOMARK_FORMULA_FORMAT` / `SOMARK_TABLE_FORMAT` / `SOMARK_CS_FORMAT` | `url` / `latex` / `html` / `image` | SoMark 元素格式 |
+| `SOMARK_ENABLE_INLINE_IMAGE` / `SOMARK_ENABLE_TABLE_IMAGE` / `SOMARK_ENABLE_IMAGE_UNDERSTANDING` | `1` / `1` / `1` | SoMark 功能开关 |
+| `SOMARK_KEEP_HEADER_FOOTER` | `0` | 保留页眉页脚 |
+| `SOMARK_ENABLE_TEXT_CROSS_PAGE` / `SOMARK_ENABLE_TABLE_CROSS_PAGE` / `SOMARK_ENABLE_TITLE_LEVEL_RECOGNITION` | `0` | SoMark 跨页与标题识别 |
+| `SOMARK_SUBMIT_REQUEST_TIMEOUT_SECONDS` / `SOMARK_POLL_REQUEST_TIMEOUT_SECONDS` | `60` / `30` | SoMark 单请求超时 |
+| `SOMARK_SUBMIT_BUDGET_SECONDS` / `SOMARK_POLL_BUDGET_SECONDS` | `600` / `600` | SoMark 总预算 |
+| `MONKEYOCRV2_SERVER_URL` | 未设置 | MonkeyOCRv2 |
+| `MISTRAL_OCR_API_KEY` / `MISTRAL_OCR_BASE_URL` / `MISTRAL_OCR_MODEL` | 未设置 / `https://api.mistral.ai/v1` / `mistral-ocr-latest` | Mistral OCR |
+| `MISTRAL_OCR_TABLE_FORMAT` / `MISTRAL_OCR_KEEP_HEADER_FOOTER` | `html` / `0` | Mistral OCR 输出选项 |
+| `RAYRAG_GS_BIN` / `RAYRAG_GS_CMAP_DIR` | 未设置（PATH 中 `gs`） | Ghostscript 可执行文件/CMap 目录 |
+| `TAVILY_API_KEY` / `SERPAPI_API_KEY` / `BOCHA_API_KEY` | 未设置 | Canvas/Agent 工具凭据 |
+| `JIN10_SECRET_KEY` / `QWEATHER_API_KEY` / `SEARXNG_URL` | 未设置 | 财经/天气/元搜索工具 |
+| `TUSHARE_TOKEN` / `IWENCAI_HEXIN_V` | 未设置 | 行情工具凭据 |
+| `BAIDU_TRANSLATE_APPID` / `BAIDU_TRANSLATE_KEY` | 未设置 | 百度翻译工具 |
+| `TENCENT_REGION` | `ap-guangzhou` | 腾讯云文档解析区域 |
+| `RAYRAG_ALLOW_PRIVATE_DB_HOSTS` | `0` | 允许数据库组件访问私网/回环地址 |
+| `SAS_TOKEN` | 未设置 | Azure Blob 回退 SAS 令牌 |
+| `RAYRAG_CHROMIUM_BIN` | `chromium` | 网页转 PDF 的 Chromium |
+| `RAYRAG_STORAGE_ENDPOINT` / `RAYRAG_STORAGE_REGION` / `RAYRAG_STORAGE_ACCESS_KEY` / `RAYRAG_STORAGE_SECRET_KEY` / `RAYRAG_STORAGE_PATH_STYLE` | 未设置 / `us-east-1` / 未设置 / 未设置 / `true` | S3 兼容对象存储 |
+| `RAYRAG_OAUTH_CONFIG` | 未设置 | OAuth 登录渠道 JSON |
+| `RAYRAG_WHITELIST_FILE` / `REGISTER_ENABLED` / `DISABLE_PASSWORD_LOGIN` | 未设置 / `1` / `false` | 注册白名单/开关/仅 SSO |
+| `RAYRAG_PASSWORD_PRIVATE_KEY_FILE` | 未设置 | RSA 密码传输私钥路径 |
+| `RAYRAG_DISCORD_URL` / `RAYRAG_GITHUB_URL` / `RAYRAG_HELP_URL` | RAGFlow/项目默认 | 界面外链 |
+| `RAYRAG_RES_PATH` / `RAGFLOW_RES_PATH` | 未设置 | 资源目录覆盖 |
+
+### 构建与镜像
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RAYRAG_IMAGE` | `rayrag:local` | Compose 应用镜像 |
+| `RAYRAG_FEATURES` | `postgres-backend,zvec-backend` | 编译特性列表 |
+| `RAYRAG_MIRROR_PROFILE` | `auto` | `auto` / `cn` / `global` 构建镜像档位 |
+| `POSTGRES_IMAGE` / `RUST_IMAGE` / `RUNTIME_IMAGE` | DaoCloud `postgres:18.7` / `rust:1.101.0-bookworm` / `debian:bookworm-slim` | 镜像覆盖 |
+| `DEBIAN_MIRROR` / `DEBIAN_SECURITY_MIRROR` | 未设置 | APT 源覆盖 |
+| `ZVEC_RELEASE_BASE` / `ZVEC_RELEASE_FALLBACK_BASE` / `ZVEC_DOWNLOAD_TIMEOUT` | Xget / GitHub / `900` | zvec native 库下载源与超时 |
+
+## 构建与部署
+
+### 纯 Linux
+
+需要：**Rust 1.100+**、**PostgreSQL 18.7**、**zvec 0.9.0** 动态库、**Ghostscript**（PDF 页面渲染），视频解析需要 **ffmpeg/ffprobe**，网页转 PDF 需要 Chromium。
 
 ```bash
-export RAYRAG_POSTGRES_URL=postgresql://admin:admin@127.0.0.1:5432/rayrag   # 初始与首个登录一致
+# 1) 构建（postgres-backend + zvec-backend 都是默认 feature）
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 含 libzvec_c_api.so 与 TARGET
+cargo build --release --locked
+
+# 2) 配置并运行
+export RAYRAG_POSTGRES_URL=postgresql://admin:admin@127.0.0.1:5432/rayrag
 export RAYRAG_ZVEC_DIR=/var/lib/rayrag/zvec
-export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 含 libzvec_c_api.so；会被写入 RUNPATH
-# 不预置任何管理员账户：首次在浏览器注册的账户自动成为管理员，
-# 其密码会同步到 PostgreSQL 管理员角色。
-cargo build --release --locked   # postgres-backend + zvec-backend 都是默认 feature
 ./target/release/rayrag serve --port 9380
 ```
 
-本地 PDF 页面渲染需要 Ghostscript：`apt-get install ghostscript`，或设置 `RAYRAG_GS_BIN`。
+不预置管理员账户：首次在浏览器注册的账号自动成为管理员，其密码会同步到 PostgreSQL 管理员角色。不启用 zvec 时：`RAYRAG_FEATURES=postgres-backend` 重建，并设置 `RAYRAG_VECTOR_BACKEND=json`；请求 zvec 但二进制未编译该特性时启动失败，不会静默回退。
 
-纯 Docker 模式默认构建 PostgreSQL + zvec 双后端。`zvec-rust` 在 builder 阶段通过
-Xget 下载对应 Linux 架构的预编译 `libzvec_c_api`，运行镜像将其安装到
-`/opt/zvec/lib`；builder 和运行层的 APT 默认使用清华 TUNA Debian 镜像：
+### 纯 Docker
 
 ```bash
-cp .env.example .env
-# 先在 .env 中替换 PostgreSQL 和管理员密码；管理员密码至少 12 个字符。
+cp .env.example .env   # 按需修改 RAYRAG_PORT / RAYRAG_POSTGRES_PASSWORD
 docker compose --env-file .env up -d --build
 ```
 
-Compose 默认从 DaoCloud 国内加速地址拉取 `postgres:18.7`、
-`rust:1.100.1-bookworm` 和 `debian:bookworm-slim`，镜像名可分别通过
-`POSTGRES_IMAGE`、`RUST_IMAGE`、`RUNTIME_IMAGE` 覆盖。Dockerfile 直接构建时仍以这
-三个官方镜像标签为默认值。应用镜像和 Compose 都配置了
-`GET /api/v1/system/healthz` 健康检查；该探针会实际访问 PostgreSQL snapshot worker
-并检查 zvec 数据目录及已打开 collection，而不是返回固定成功。鉴权后的
-`GET /api/v1/system/status` 还会返回与 RAGFlow 对齐的 doc engine、storage、database
-和 task executor heartbeat 结构。
+- Compose 默认构建 PostgreSQL + zvec 双后端；应用镜像包含 `ghostscript`、`ffmpeg`、Chromium 与中文字体。
+- 默认镜像：DaoCloud 的 `postgres:18.7`、`rust:1.101.0-bookworm` 与 `debian:bookworm-slim`，均可通过 `POSTGRES_IMAGE` / `RUST_IMAGE` / `RUNTIME_IMAGE` 覆盖。APT 默认走清华 TUNA 镜像；`RAYRAG_MIRROR_PROFILE=cn|global` 可强制档位。
+- zvec 在 builder 阶段通过 Xget 下载对应架构预编译库，失败回退 GitHub；每个镜像下载受 `ZVEC_DOWNLOAD_TIMEOUT`（默认 900 秒）约束；运行镜像安装到 `/opt/zvec/lib`。
+- 健康检查调用 `GET /api/v1/system/healthz`，实际访问 PostgreSQL snapshot worker 并检查 zvec 数据目录与已打开 collection；`GET /api/v1/system/status` 返回 doc engine、storage、database 与 task executor heartbeat 结构。
+- 需要 JSON 向量索引时：`RAYRAG_FEATURES=postgres-backend`、`RAYRAG_VECTOR_BACKEND=json` 后重建。
 
-需要禁用 native zvec 时，显式设置 `RAYRAG_FEATURES=postgres-backend` 和
-`RAYRAG_VECTOR_BACKEND=json` 后重新构建。RayRAG 不会在请求 zvec 但二进制未编译该
-feature 时静默回退。下载源均可通过 `.env` 的 `DEBIAN_MIRROR`、
-`DEBIAN_SECURITY_MIRROR`、`ZVEC_RELEASE_BASE` 和 `ZVEC_RELEASE_FALLBACK_BASE`
-覆盖。zvec 默认先尝试 Xget，失败后自动回退官方 GitHub，不修改宿主 Docker daemon。
+### fnOS FPK
 
-同理，若设置了 `RAYRAG_POSTGRES_URL`，二进制必须包含 `postgres-backend` feature；
-配置与编译能力不匹配时启动即失败，避免误以为状态已镜像到 PostgreSQL。
+fnOS 可直接安装打包的 FPK（**x86_64 / aarch64**，默认端口 **9395**，被占用时自动顺延到下一个空闲端口）。数据与内置 PostgreSQL 位于所选卷的 `rayrag` share；运行目录的 `rayrag.env` 记录实际 `RAYRAG_PORT`，通常为 `/var/apps/rayrag/var/rayrag.env`。安装、升级、卸载与自行打包见 `fpk/README.md`。
 
-fnOS NAS 可直接安装打包的 FPK（x86_64 / aarch64，默认端口 9395，自动避开已占用端口），
-数据与内置 PostgreSQL 位于所选卷的 `rayrag` share；安装与构建见 `fpk/README.md`。
-
-## UI 与 OpenAI 兼容层
-
-- ✅ 16 页面 Rust 手写 UI（dashboard/kbs/search/chat/agents/memories/files/skills/
-  providers/settings/admin/status/api-docs/login/404 + dataset/document-viewer），
-  全面对标 RAGFlow 页面层级，每个功能均有真实交互按钮（批量上传/删除/清空/重命名、
-  chunk 分页编辑、会话管理、知识图谱环形可视化、搜索多 KB 过滤、模型选择器）
-- ✅ OpenAI 兼容端点（`Authorization: Bearer <API key>`，密钥在 `API` 页生成）：
-  `POST /v1/chat/completions`（SSE 流式、tools/tool_calls）、`GET /v1/models`、`POST /v1/embeddings`、
-  `POST /v1/rerank`；`/api/v1/openai/models`、`/api/v1/embeddings`、`/api/v1/rerank` 保留旧别名。
-  `POST /api/v1/chat/completions` 是 RAG 指南的三模式接口，不走 OpenAI 形状。
-- ✅ 聊天 SSE 流式（打字机效果 + 推理模型思考占位 + 引用卡片）
-- ✅ SearXNG 自托管接入（`SEARXNG_URL`，cn.bing 引擎国内网络适配）
-- ✅ 容器性能开关：`RAYRAG_NO_FSYNC=1`（overlay 文件系统上传提速 30%）
+- FPK 需要 `PATH` 中有 `ffmpeg` 与 Ghostscript（`gs`），用于视频描述与本地 PDF 页面渲染；可用 `RAYRAG_GS_BIN` 指定 `gs` 路径。
+- x86_64 包包含按 x86-64-v2 基线与运行时 AVX2/AVX-512 分发的 zvec 库，并附带无 zvec 的 `rayrag-json` 后备二进制；aarch64 包通过 `RAYRAG_FPK_ARCH=aarch64` 构建，并使用对应架构的 PostgreSQL 与 zvec 预编译包。
+- 无 AVX2 CPU 使用旧包时会自动选择 `rayrag-json`；也可用 `RAYRAG_FPK_FORCE_JSON=1` / `RAYRAG_FORCE_JSON=1` 强制 JSON 向量索引。
+- 便携版 PostgreSQL 默认从阿里云 Maven 镜像下载；可用 `RAYRAG_FPK_PG_URL` / `RAYRAG_FPK_PG_ARCHIVE` 覆盖下载地址或使用本地缓存。
 
 ## 快速开始
 
 ```bash
-# 纯 Linux（宿主机）
+# 纯 Linux
 export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"
 cargo build --release --locked
-./target/release/rayrag serve --port 9380   # 优先级：--port > .env RAYRAG_PORT > 9380
+./target/release/rayrag serve --port 9380
 
-# 纯 Docker（默认构建 PostgreSQL + zvec）
-cp .env.example .env   # 按需修改 RAYRAG_PORT / RAYRAG_POSTGRES_PASSWORD
+# 纯 Docker
+cp .env.example .env
 docker compose --env-file .env up -d --build
-# 浏览器打开 http://<host>:9380（或 .env 中的 RAYRAG_PORT），注册的第一个账户即管理员（无预置账户）
+# 浏览器打开 http://<host>:9380（或 .env 中的 RAYRAG_PORT），注册首个账号即管理员
 ```
 
-GPU 四链路（embedding/LLM/rerank/OCR）通过环境变量注入：
-`EMBED_API_BASE`/`LLM_API_BASE`/`RERANK_API_BASE`/`RAYRAG_OCR_BASE_URL`。
+模型链路（LLM/embedding/rerank/OCR）通过环境变量或页面配置注入：`LLM_API_BASE` / `EMBED_API_BASE` / `RERANK_API_BASE` / `RAYRAG_OCR_BASE_URL`。
 
 ## 依赖
 
-- [zvec-rust](https://github.com/zvec-ai/zvec-rust) — 阿里 zvec 向量数据库 Rust 绑定
+- [zvec-rust](https://github.com/zvec-ai/zvec-rust) — zvec 向量数据库 Rust 绑定（v0.9.0）
+- [docling.rs](https://github.com/docling-project/docling.rs) — Docling 的 Rust 移植（可选 `docling-ml` 完整 ML 流水线）
 - [lopdf](https://crates.io/crates/lopdf) — PDF 解析与 DocGenerator 纯 Rust 生成
 - [docx-rs](https://crates.io/crates/docx-rs) — DOCX 解析及生成结果回读验证
+- [leiden-rs](https://crates.io/crates/leiden-rs) 0.8.1 — GraphRAG hierarchical Leiden 社区发现

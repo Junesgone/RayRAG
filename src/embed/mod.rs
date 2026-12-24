@@ -13,9 +13,57 @@ pub use candle::{CandleConfig, CandleEmbedder, PoolingStrategy};
 pub use openai::OpenAIEmbedder;
 
 use crate::{Chunk, Result};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 
+
+/// Maximum accepted number of texts per embedding request.
+pub const MAX_EMBEDDING_BATCH_SIZE: usize = 256;
+
+/// Parse `RAYRAG_EMBED_BATCH_SIZE`.
+///
+/// Unset/blank means "use the provider default". Non-numeric text, negative
+/// values and zero are errors so [`embedding_batch_size_for`] can log them
+/// instead of silently ignoring what the operator configured. Values above
+/// [`MAX_EMBEDDING_BATCH_SIZE`] are clamped by the caller with an error log.
+pub fn parse_embedding_batch_size(value: Option<&str>) -> anyhow::Result<Option<usize>> {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = text.parse::<i64>().map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid RAYRAG_EMBED_BATCH_SIZE {text:?}: {error}. Expected a positive integer (default provider batch size)."
+                )
+            })?;
+            if parsed <= 0 {
+                anyhow::bail!(
+                    "Invalid RAYRAG_EMBED_BATCH_SIZE {text:?}: expected a positive integer (default provider batch size)."
+                );
+            }
+            Ok(Some(parsed as usize))
+        }
+    }
+}
+
+/// Resolve the configured batch size for one provider: log invalid values and
+/// fall back to the provider default; clamp oversized values to the maximum.
+fn resolve_embedding_batch_size(value: Option<&str>, provider_default: usize) -> usize {
+    let fallback = provider_default.max(1);
+    match parse_embedding_batch_size(value) {
+        Ok(Some(value)) if value > MAX_EMBEDDING_BATCH_SIZE => {
+            tracing::error!(
+                "RAYRAG_EMBED_BATCH_SIZE {value} exceeds the maximum {MAX_EMBEDDING_BATCH_SIZE}; clamping to {MAX_EMBEDDING_BATCH_SIZE}"
+            );
+            MAX_EMBEDDING_BATCH_SIZE
+        }
+        Ok(Some(value)) => value,
+        Ok(None) => fallback,
+        Err(error) => {
+            tracing::error!("{error}; falling back to provider default {fallback}");
+            fallback
+        }
+    }
+}
 
 /// Batch size for an embedder with no provider-specific value: RAGFlow's
 /// OpenAI-compatible encoders call `_batched_encode` with a per-provider batch
@@ -30,14 +78,11 @@ pub fn embedding_batch_size() -> usize {
 /// Batch size for a provider whose upstream encoder uses `provider_default`
 /// texts per request (for example Mistral and Gemini use 16).
 /// `RAYRAG_EMBED_BATCH_SIZE` still overrides the provider default; the value is
-/// clamped to 1..=256.
+/// clamped to 1..=256. Invalid values are logged at error level before the
+/// provider default is used.
 pub fn embedding_batch_size_for(provider_default: usize) -> usize {
-    std::env::var("RAYRAG_EMBED_BATCH_SIZE")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(provider_default.max(1))
-        .min(256)
+    let raw = std::env::var("RAYRAG_EMBED_BATCH_SIZE").ok();
+    resolve_embedding_batch_size(raw.as_deref(), provider_default)
 }
 
 /// Parse RAGFlow's `MAX_CONCURRENT_CHUNK_BUILDERS` (default 1): how many
@@ -70,6 +115,143 @@ pub fn embedding_concurrency() -> usize {
     }
 }
 
+/// Process-wide concurrency limiter for embedding requests sent to a local
+/// model endpoint (for example the local server on port 8888).
+///
+/// A local endpoint usually serves one model instance, so concurrent document
+/// tasks (and each call's batch window) must share a single process-wide cap
+/// instead of multiplying requests onto it. The cap is the existing
+/// `MAX_CONCURRENT_CHUNK_BUILDERS` setting (default 1); remote/cloud endpoints
+/// are not throttled here and keep the existing per-call batching behavior.
+fn local_embedding_limiter() -> Arc<tokio::sync::Semaphore> {
+    static LIMITER: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+        let permits = embedding_concurrency();
+        tracing::debug!(
+            permits,
+            "initialized process-wide local embedding concurrency limiter"
+        );
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    });
+    LIMITER.clone()
+}
+
+/// The limiter an embedder must acquire per provider request, or `None` for
+/// remote/cloud endpoints.
+fn embedding_limiter_for<E: Embedder + ?Sized>(
+    embedder: &E,
+) -> Option<Arc<tokio::sync::Semaphore>> {
+    embedder
+        .uses_local_embedding_limiter()
+        .then(local_embedding_limiter)
+}
+
+/// Wait for a local-endpoint permit (when `limiter` is `Some`), then run the
+/// embedding request. The permit is held for the whole provider request.
+async fn run_with_local_limiter<T, F>(
+    limiter: Option<Arc<tokio::sync::Semaphore>>,
+    future: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let _permit = match limiter {
+        Some(limiter) => Some(limiter.acquire_owned().await.map_err(|_| {
+            anyhow::anyhow!("local embedding concurrency limiter is closed")
+        })?),
+        None => None,
+    };
+    future.await
+}
+
+/// Shared batching implementation for [`Embedder::embed_texts`]. `limiter` is
+/// `Some` only for local endpoints; it is acquired once per provider batch.
+async fn embed_texts_with_limiter<E: Embedder + ?Sized>(
+    embedder: &E,
+    texts: &[&str],
+    limiter: Option<Arc<tokio::sync::Semaphore>>,
+) -> Result<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch_size = embedder.batch_size();
+    let batches = texts.len().div_ceil(batch_size);
+    let concurrency = embedding_concurrency().min(batches.max(1));
+    let mut ordered: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(batches);
+    if concurrency <= 1 {
+        for (index, batch) in texts.chunks(batch_size).enumerate() {
+            let vectors = run_with_local_limiter(limiter.clone(), embedder.embed(batch))
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
+                        index + 1,
+                        batch.len()
+                    )
+                })?;
+            if vectors.len() != batch.len() {
+                anyhow::bail!(
+                    "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
+                    vectors.len(),
+                    index + 1,
+                    batch.len()
+                );
+            }
+            tracing::debug!(
+                batch = index + 1,
+                batches,
+                texts = batch.len(),
+                "embedded batch"
+            );
+            ordered.push((index + 1, vectors));
+        }
+    } else {
+        for window_start in (0..batches).step_by(concurrency) {
+            let window_end = (window_start + concurrency).min(batches);
+            let futures = (window_start..window_end).map(|index| {
+                let start = index * batch_size;
+                let end = (start + batch_size).min(texts.len());
+                let batch = &texts[start..end];
+                let limiter = limiter.clone();
+                async move {
+                    let vectors = run_with_local_limiter(limiter, embedder.embed(batch))
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
+                                index + 1,
+                                batch.len()
+                            )
+                        })?;
+                    if vectors.len() != batch.len() {
+                        anyhow::bail!(
+                            "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
+                            vectors.len(),
+                            index + 1,
+                            batch.len()
+                        );
+                    }
+                    tracing::debug!(
+                        batch = index + 1,
+                        batches,
+                        texts = batch.len(),
+                        "embedded batch"
+                    );
+                    Ok::<(usize, Vec<Vec<f32>>), anyhow::Error>((index + 1, vectors))
+                }
+            });
+            for result in futures_util::future::join_all(futures).await {
+                ordered.push(result?);
+            }
+        }
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+    let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for (_, vectors) in ordered {
+        embeddings.extend(vectors);
+    }
+    Ok(embeddings)
+}
+
 /// Embedding model trait.
 #[async_trait::async_trait]
 pub trait Embedder: Send + Sync {
@@ -81,7 +263,8 @@ pub trait Embedder: Send + Sync {
     /// this so retrieval matches upstream `encode_queries`; the default reuses
     /// `embed`.
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        let mut vectors = self.embed(&[text]).await?;
+        let limiter = embedding_limiter_for(self);
+        let mut vectors = run_with_local_limiter(limiter, self.embed(&[text])).await?;
         Ok(vectors.drain(..).next().unwrap_or_default())
     }
 
@@ -93,87 +276,21 @@ pub trait Embedder: Send + Sync {
         embedding_batch_size()
     }
 
+    /// Whether provider requests from this embedder must share the process-wide
+    /// local-endpoint concurrency limiter. Remote/cloud providers keep the
+    /// default (`false`); local OpenAI-compatible endpoints opt in.
+    fn uses_local_embedding_limiter(&self) -> bool {
+        false
+    }
+
     /// Embed a list of texts in provider-sized batches, preserving order.
     ///
     /// This is the same `_batched_encode` contract as RAGFlow: callers that hold
     /// more than one provider batch (ingestion, the OpenAI-compatible proxy) go
     /// through it instead of posting every input in one request.
     async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let batch_size = self.batch_size();
-        let batches = texts.len().div_ceil(batch_size);
-        let concurrency = embedding_concurrency().min(batches.max(1));
-        let mut ordered: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(batches);
-        if concurrency <= 1 {
-            for (index, batch) in texts.chunks(batch_size).enumerate() {
-                let vectors = self.embed(batch).await.map_err(|error| {
-                    anyhow::anyhow!(
-                        "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
-                        index + 1,
-                        batch.len()
-                    )
-                })?;
-                if vectors.len() != batch.len() {
-                    anyhow::bail!(
-                        "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
-                        vectors.len(),
-                        index + 1,
-                        batch.len()
-                    );
-                }
-                tracing::debug!(
-                    batch = index + 1,
-                    batches,
-                    texts = batch.len(),
-                    "embedded batch"
-                );
-                ordered.push((index + 1, vectors));
-            }
-        } else {
-            for window_start in (0..batches).step_by(concurrency) {
-                let window_end = (window_start + concurrency).min(batches);
-                let futures = (window_start..window_end).map(|index| {
-                    let start = index * batch_size;
-                    let end = (start + batch_size).min(texts.len());
-                    let batch = &texts[start..end];
-                    async move {
-                        let vectors = self.embed(batch).await.map_err(|error| {
-                            anyhow::anyhow!(
-                                "Embedding request for batch {}/{batches} ({} texts) failed: {error}",
-                                index + 1,
-                                batch.len()
-                            )
-                        })?;
-                        if vectors.len() != batch.len() {
-                            anyhow::bail!(
-                                "Embedding backend returned {} vectors for batch {}/{batches} of {} texts. Check the embedding provider API URL, credentials, model and output dimensions in Models and dataset Configuration, then parse again.",
-                                vectors.len(),
-                                index + 1,
-                                batch.len()
-                            );
-                        }
-                        tracing::debug!(
-                            batch = index + 1,
-                            batches,
-                            texts = batch.len(),
-                            "embedded batch"
-                        );
-                        Ok::<(usize, Vec<Vec<f32>>), anyhow::Error>((index + 1, vectors))
-                    }
-                });
-                for result in futures_util::future::join_all(futures).await {
-                    ordered.push(result?);
-                }
-            }
-        }
-        ordered.sort_by_key(|(index, _)| *index);
-        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-        for (_, vectors) in ordered {
-            embeddings.extend(vectors);
-        }
-        Ok(embeddings)
+        let limiter = embedding_limiter_for(self);
+        embed_texts_with_limiter(self, texts, limiter).await
     }
 
     /// Embed chunks in-place, setting their `embedding` field.
@@ -270,6 +387,10 @@ impl Embedder for HybridEmbedder {
     fn batch_size(&self) -> usize {
         self.primary.batch_size()
     }
+
+    fn uses_local_embedding_limiter(&self) -> bool {
+        self.primary.uses_local_embedding_limiter()
+    }
 }
 
 /// Convenience: create an OpenAI embedder pointing to MiniMax (your RAGFlow setup).
@@ -343,9 +464,12 @@ impl crate::structure_compile::EmbeddingBackend for EmbedderBridge {
             return Ok(Vec::new());
         }
         let borrowed: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // go through embed_texts so large inputs reuse the provider-batch
+        // splitting / concurrency (and the local-endpoint limiter) path instead
+        // of posting everything in one provider request.
         let vectors = self
             .embedder
-            .embed(&borrowed)
+            .embed_texts(&borrowed)
             .await
             .map_err(|error| error.to_string())?;
         if vectors.len() != texts.len() {
@@ -358,5 +482,7 @@ impl crate::structure_compile::EmbeddingBackend for EmbedderBridge {
         Ok(vectors)
     }
 }
+
+
 
 
