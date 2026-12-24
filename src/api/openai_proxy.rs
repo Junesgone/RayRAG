@@ -7,7 +7,10 @@
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{
+        HeaderName, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE},
+    },
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -165,6 +168,23 @@ pub(crate) fn normalize_message_content(value: Option<&Value>) -> Result<String,
     }
 }
 
+/// Upstream only filters retrieval when `extra_body.metadata_condition` carries
+/// at least one condition; an empty object (or an empty condition list) means
+/// "no filter" rather than "match nothing".
+fn normalize_metadata_condition(value: Option<&Value>) -> Result<Option<Value>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            let has_conditions = map
+                .get("conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|conditions| !conditions.is_empty());
+            Ok(has_conditions.then(|| Value::Object(map.clone())))
+        }
+        Some(_) => Err("metadata_condition must be an object."),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NormalizedMessage {
     pub role: String,
@@ -265,6 +285,7 @@ fn parse_tools(body: &Value) -> Result<Vec<Value>, String> {
     match body.get("tools") {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
+            let mut normalized = Vec::with_capacity(items.len());
             for item in items {
                 let Some(object) = item.as_object() else {
                     return Err("tools must be an array of objects.".to_string());
@@ -284,15 +305,30 @@ fn parse_tools(body: &Value) -> Result<Vec<Value>, String> {
                         Some(name) if !name.is_empty() => {}
                         _ => return Err("tools[].function.name is required.".to_string()),
                     }
+                    let mut canonical = object.clone();
+                    canonical
+                        .entry("type".to_string())
+                        .or_insert_with(|| Value::String("function".to_string()));
+                    normalized.push(Value::Object(canonical));
                 } else if object
                     .get("name")
                     .and_then(Value::as_str)
                     .is_none_or(|name| name.is_empty())
                 {
                     return Err("tools[].function.name is required.".to_string());
+                } else {
+                    // Accept the flattened `{type,name,description,parameters}`
+                    // convenience form but canonicalise it before forwarding:
+                    // OpenAI-compatible providers require `function.name`.
+                    let mut function = object.clone();
+                    function.remove("type");
+                    normalized.push(json!({
+                        "type": "function",
+                        "function": Value::Object(function),
+                    }));
                 }
             }
-            Ok(items.clone())
+            Ok(normalized)
         }
         Some(_) => Err("tools must be an array.".to_string()),
     }
@@ -332,6 +368,27 @@ fn chat_chunk(
 
 fn sse_data(value: &Value) -> Event {
     Event::default().data(value.to_string())
+}
+
+/// Upstream `_build_sse_response` headers: explicitly disable buffering so
+/// reverse proxies stream the chunks instead of holding the whole answer.
+fn sse_response(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    parts.headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    parts
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    parts
+        .headers
+        .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+    parts.headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Response::from_parts(parts, body)
 }
 
 enum V1StreamMsg {
@@ -386,16 +443,7 @@ pub async fn chat_completions(
     let legacy_alias = requested_model == "model" || requested_model == "rayrag-v1";
     let requested_selector = (!legacy_alias).then_some(requested_model.as_str());
     let selector = requested_selector.or(default_selector.as_deref());
-    let tenant_has_chat_models = state
-        .tenant_models
-        .list_configured(&auth.user_id)
-        .iter()
-        .any(|instance| {
-            instance
-                .models
-                .iter()
-                .any(|model| model.enabled && model.model_types.contains(&ModelCapability::Chat))
-        });
+    let tenant_has_chat_models = !tenant_added_models(&state, &auth.user_id, "chat").is_empty();
     let tenant_llm = match state.tenant_models.resolve(
         &state.providers,
         &auth.user_id,
@@ -546,11 +594,13 @@ pub async fn chat_completions(
                 usage,
             )));
             events.push(Event::default().data("[DONE]"));
-            return Sse::new(futures_util::stream::iter(
-                events.into_iter().map(Ok::<Event, Infallible>),
-            ))
-            .keep_alive(KeepAlive::default())
-            .into_response();
+            return sse_response(
+                Sse::new(futures_util::stream::iter(
+                    events.into_iter().map(Ok::<Event, Infallible>),
+                ))
+                .keep_alive(KeepAlive::default())
+                .into_response(),
+            );
         }
         let mut message = json!({
             "role": "assistant",
@@ -668,9 +718,11 @@ pub async fn chat_completions(
                         }
                     })
                 });
-                Sse::new(head.chain(tail))
-                    .keep_alive(KeepAlive::default())
-                    .into_response()
+                sse_response(
+                    Sse::new(head.chain(tail))
+                        .keep_alive(KeepAlive::default())
+                        .into_response(),
+                )
             }
             Some(V1StreamMsg::Error(message)) => llm_error_from_message(message),
             None => openai_error(
@@ -708,38 +760,58 @@ pub async fn chat_completions(
     Json(response).into_response()
 }
 
+/// Tenant-added models expanded through the same factory-catalog plan as
+/// `/api/v1/models`. Instances created with an empty `model_info` list are
+/// backed by the embedded factory catalog, so reading `instance.models`
+/// directly would hide their models from `/v1/models`.
+fn tenant_added_models(
+    state: &AppState,
+    tenant_id: &str,
+    capability: &str,
+) -> Vec<crate::api::tenant_models::AddedModelEntry> {
+    let providers: Vec<_> = state
+        .providers
+        .list_configured()
+        .into_iter()
+        .filter(|provider| provider.enabled)
+        .collect();
+    let instances = state.tenant_models.list_configured(tenant_id);
+    let compose_profiles = std::env::var("COMPOSE_PROFILES").unwrap_or_default();
+    let tei_model = std::env::var("TEI_MODEL").unwrap_or_default();
+    crate::api::tenant_models::plan_added_models(
+        &providers,
+        &instances,
+        crate::api::tenant_models::factory_llm_entries(),
+        &[capability.to_string()],
+        &compose_profiles,
+        &tei_model,
+    )
+}
+
 /// GET /v1/models — list the tenant's chat models plus the virtual legacy id.
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
 ) -> Response {
-    let providers = state.providers.list_configured();
+    let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
-    for instance in state.tenant_models.list_configured(&auth.user_id) {
-        let Some(provider) = providers
-            .iter()
-            .find(|provider| provider.id == instance.provider_id && provider.enabled)
-        else {
+    for entry in tenant_added_models(&state, &auth.user_id, "chat") {
+        if !entry.model_type.iter().any(|kind| kind == "chat") {
             continue;
-        };
-        for model in &instance.models {
-            if !model.enabled || !model.model_types.contains(&ModelCapability::Chat) {
-                continue;
-            }
-            let id = format!(
-                "{}@{}@{}",
-                model.name, instance.instance_name, provider.name
-            );
-            if data.iter().any(|entry: &Value| entry["id"] == id) {
-                continue;
-            }
-            data.push(json!({
-                "id": id,
-                "object": "model",
-                "created": 1752000000u64,
-                "owned_by": provider.name,
-            }));
         }
+        let id = format!(
+            "{}@{}@{}",
+            entry.name, entry.instance_name, entry.provider_name
+        );
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        data.push(json!({
+            "id": id,
+            "object": "model",
+            "created": 1752000000u64,
+            "owned_by": entry.provider_name,
+        }));
     }
     data.push(json!({
         "id": "rayrag-v1",
@@ -913,8 +985,22 @@ pub async fn rerank(
         _ => Vec::new(),
     };
     if query.trim().is_empty() || documents.is_empty() {
-        return invalid_request("query and documents are required", Some("documents"));
+        let param = if query.trim().is_empty() {
+            Some("query")
+        } else {
+            Some("documents")
+        };
+        return invalid_request("query and documents are required", param);
     }
+    let top_n = match object.get("top_n") {
+        None | Some(Value::Null) => documents.len(),
+        Some(value) => match value.as_u64() {
+            Some(limit) if limit > 0 => {
+                usize::try_from(limit).unwrap_or(usize::MAX).min(documents.len())
+            }
+            _ => return invalid_request("top_n must be a positive integer", Some("top_n")),
+        },
+    };
     let Some(reranker) = state.reranker.current() else {
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -924,10 +1010,7 @@ pub async fn rerank(
             None,
         );
     };
-    match reranker
-        .rerank_with_usage(query, &documents, documents.len())
-        .await
-    {
+    match reranker.rerank_with_usage(query, &documents, top_n).await {
         Ok(outcome) => {
             let results: Vec<Value> = outcome
                 .ranked
@@ -1172,11 +1255,11 @@ pub async fn openai_rag_chat_completions(
         }
         (requested_raw.to_string(), Some(requested_raw.to_string()))
     };
-    let metadata_condition = match extra_body.get("metadata_condition") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(Value::Object(map.clone())),
-        Some(_) => return rag_error(102, "metadata_condition must be an object."),
-    };
+    let metadata_condition =
+        match normalize_metadata_condition(extra_body.get("metadata_condition")) {
+            Ok(condition) => condition,
+            Err(message) => return rag_error(102, message),
+        };
     let generation = match crate::generation_params::GenerationParamsPatch::from_request(&body) {
         Ok(generation) => generation,
         Err(error) => {
@@ -1320,9 +1403,11 @@ pub async fn openai_rag_chat_completions(
             let _ = sender.send(Ok(Event::default().data(final_chunk.to_string())));
             let _ = sender.send(Ok(Event::default().data("[DONE]")));
         });
-        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return sse_response(
+            Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+                .keep_alive(KeepAlive::default())
+                .into_response(),
+        );
     }
 
     let generated = match crate::api::features::generate_chat_answer(

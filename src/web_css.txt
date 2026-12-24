@@ -1351,3 +1351,5 @@ select:disabled option{color:#8a8f98}
 @media(max-width:767px){.dataflow-body{flex-direction:column;gap:16px}.dataflow-doc,.dataflow-step{width:100%}.dataflow-divider{display:none}.dataflow-field{min-width:0;max-width:100%;flex-wrap:wrap}.dataflow-field select{max-width:100%}}
 @media(max-width:640px){.ds-test-grid{grid-template-columns:minmax(0,1fr)!important}.ds-test-grid>*{min-width:0}}
 @media(max-width:479px){.ds-card-grid{grid-template-columns:minmax(0,1fr)}.status-table td,.status-table th{padding:8px;overflow-wrap:anywhere}}
+@media(max-width:640px){.sb-config-head{flex-direction:column;align-items:stretch;gap:12px}.sb-config-title{min-width:0;width:100%}.sb-config-actions{flex-wrap:wrap;margin-left:0;width:100%;gap:12px}.sb-grid{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:767px),(hover:none){.agent-component-add{min-width:28px;min-height:28px}}

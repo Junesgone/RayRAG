@@ -1053,6 +1053,17 @@ fn convert_content_list_with_images_sized_and_method(
             .any(|position| {
                 position.bbox.x1 > position.bbox.x0 && position.bbox.bottom > position.bbox.top
             });
+        // Upstream `_transfer_to_tables` skips image/chart blocks without a
+        // readable resource; for the naive/manual/paper callers those media
+        // blocks are excluded from sections too, so a caption-only block with
+        // no geometry to crop is not emitted anywhere.
+        if excludes_media
+            && marker == Some("image")
+            && existing_image.is_none()
+            && !tag_has_area
+        {
+            continue;
+        }
         if section.is_empty()
             && existing_image.is_none()
             && !(marker == Some("image") && tag_has_area)

@@ -24,6 +24,7 @@
 //! fonts no longer come out as glyph indices.
 
 use lopdf::{Dictionary, Document, Object};
+use crate::parser::pdf_render::BBox;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -289,6 +290,12 @@ pub(crate) fn pdf_page_sizes(data: &[u8]) -> Vec<Option<(f64, f64)>> {
 pub(crate) struct PositionedExtraction {
     pub lines: Vec<PositionedLine>,
     pub image_pages: std::collections::BTreeSet<u32>,
+    /// Top-down glyph rectangles (PDF points) for pages that also paint
+    /// raster content, clipped to the active clip path. Hybrid OCR clips
+    /// these already-extracted glyphs out of the rendered page image so the
+    /// text layer is never read twice; pages without raster content keep an
+    /// empty list.
+    pub glyph_boxes: std::collections::BTreeMap<u32, Vec<BBox>>,
 }
 
 /// Extract every text line and record pages that paint images.
@@ -315,6 +322,7 @@ fn try_extract_positioned_with_cmap_dirs(
 ) -> crate::Result<PositionedExtraction> {
     let mut lines = Vec::new();
     let mut image_pages = std::collections::BTreeSet::new();
+    let mut glyph_boxes = std::collections::BTreeMap::new();
     let resource_limit = super::pdf_stream::stream_limit_bytes();
     let mut remaining_text_bytes = resource_limit;
     let mut pages: Vec<(u32, lopdf::ObjectId)> = doc
@@ -364,12 +372,19 @@ fn try_extract_positioned_with_cmap_dirs(
             ..State::default()
         };
         let resources = inherited(doc, page_id, b"Resources").and_then(|value| as_dict(doc, value));
+        // Glyph boxes are only needed to clip OCR input on pages that paint
+        // images. Inline images are already known; any XObject draw (`Do`) may
+        // reach an Image XObject directly or through a Form, so collect for
+        // those pages and keep only the image-bearing ones below.
+        let collect_glyphs =
+            had_inline_image || content.operations.iter().any(|operation| operation.operator == "Do");
         let mut interpreter = ContentInterpreter {
             doc,
             page_resources: resources,
             forms: Vec::new(),
             depth: 0,
             image_draw: false,
+            collect_glyphs,
             remaining_bytes: resource_limit,
             remaining_operations: 1_000_000,
             text_budget: PdfTextBudget {
@@ -384,30 +399,44 @@ fn try_extract_positioned_with_cmap_dirs(
             .map_err(|error| anyhow::anyhow!(
                 "PDF page {number} text extraction failed: {error}. Repair or export an unencrypted PDF with embedded fonts and upload it again, or select a configured OCR document parser and reparse. PDF 页面提取失败，请修复并嵌入字体重新导出上传，或配置 OCR 解析客户端后重新解析。"
             ))?;
-        if interpreter.image_draw || had_inline_image {
+        let page_paints_image = interpreter.image_draw || had_inline_image;
+        if page_paints_image {
             image_pages.insert(number);
         }
         drop(interpreter);
         drop(state);
         drop(content);
         let raw_text_bytes = runs.iter().map(|run| run.text.len() as u64).sum::<u64>();
-        let page_lines = geometry.lines(number as usize, runs);
+        let (page_lines, page_glyphs) = geometry.lines(number as usize, runs);
         let visible_text_bytes = page_lines
             .iter()
             .map(|line| line.text.len() as u64)
             .sum::<u64>();
+        let glyph_bytes = if page_paints_image {
+            page_glyphs.len() as u64 * std::mem::size_of::<BBox>() as u64
+        } else {
+            0
+        };
         let metadata_bytes = page_lines
             .iter()
             .map(|line| {
                 (line.text.capacity() - line.text.len()) as u64
                     + 2 * std::mem::size_of::<PositionedLine>() as u64
             })
-            .sum::<u64>();
+            .sum::<u64>()
+            .saturating_add(glyph_bytes);
         let cost = metadata_bytes.saturating_add(visible_text_bytes.saturating_sub(raw_text_bytes));
         remaining_text_bytes = remaining_text_bytes.checked_sub(cost).ok_or_else(|| anyhow::anyhow!("PDF page {number} position metadata exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES document budget. Split or export a smaller PDF and upload it again."))?;
+        if page_paints_image && !page_glyphs.is_empty() {
+            glyph_boxes.insert(number, page_glyphs);
+        }
         lines.extend(page_lines);
     }
-    Ok(PositionedExtraction { lines, image_pages })
+    Ok(PositionedExtraction {
+        lines,
+        image_pages,
+        glyph_boxes,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -545,9 +574,9 @@ impl PageGeometry {
 
     /// Group runs into lines (baseline proximity, pdfplumber's few-point
     /// `y_tolerance`) and give each line its union box, top-down.
-    fn lines(&self, page: usize, runs: Vec<Run>) -> Vec<PositionedLine> {
+    fn lines(&self, page: usize, runs: Vec<Run>) -> (Vec<PositionedLine>, Vec<BBox>) {
         if runs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut runs = runs;
         // Reading order is top-down: higher device y first, then left to right.
@@ -564,6 +593,7 @@ impl PageGeometry {
         });
 
         let mut lines = Vec::new();
+        let mut glyphs = Vec::new();
         let mut current: Vec<Run> = Vec::new();
         for run in runs {
             let same_line = current.last().is_some_and(|last| {
@@ -572,20 +602,23 @@ impl PageGeometry {
             });
             if !same_line
                 && !current.is_empty()
-                && let Some(line) = self.merge_runs(page, std::mem::take(&mut current))
+                && let Some((line, line_glyphs)) =
+                    self.merge_runs(page, std::mem::take(&mut current))
             {
                 lines.push(line);
+                glyphs.extend(line_glyphs);
             }
             current.push(run);
         }
-        if let Some(line) = self.merge_runs(page, current) {
+        if let Some((line, line_glyphs)) = self.merge_runs(page, current) {
             lines.push(line);
+            glyphs.extend(line_glyphs);
         }
         lines.retain(|line| !line.text.trim().is_empty());
-        lines
+        (lines, glyphs)
     }
 
-    fn merge_runs(&self, page: usize, mut runs: Vec<Run>) -> Option<PositionedLine> {
+    fn merge_runs(&self, page: usize, mut runs: Vec<Run>) -> Option<(PositionedLine, Vec<BBox>)> {
         if runs.is_empty() {
             return None;
         }
@@ -621,7 +654,7 @@ impl PageGeometry {
         let bottom = runs.iter().fold(f64::NEG_INFINITY, |acc, run| {
             acc.max(self.project_top(run.y_min))
         });
-        Some(PositionedLine {
+        let line = PositionedLine {
             page,
             x0: self.project_x(x0),
             x1: self.project_x(x1),
@@ -629,7 +662,21 @@ impl PageGeometry {
             bottom,
             text,
             page_height: self.height,
-        })
+        };
+        let glyphs = runs
+            .iter()
+            .flat_map(|run| {
+                run.glyph_boxes.iter().map(|[gx0, gx1, gy_min, gy_max]| {
+                    BBox::new(
+                        self.project_x(*gx0),
+                        self.project_x(*gx1),
+                        self.project_top(*gy_max),
+                        self.project_top(*gy_min),
+                    )
+                })
+            })
+            .collect();
+        Some((line, glyphs))
     }
 }
 
@@ -693,6 +740,9 @@ struct Run {
     /// Device y of the baseline, for line grouping.
     baseline: f64,
     size: f64,
+    /// Device-space glyph rectangles `[min_x, max_x, min_y, max_y]` clipped to
+    /// the active clip path; empty unless the page paints raster content.
+    glyph_boxes: Vec<[f64; 4]>,
 }
 
 fn as_number(object: &Object) -> Option<f64> {
@@ -801,6 +851,9 @@ struct ContentInterpreter<'a> {
     depth: usize,
     /// Set when an Image XObject is painted on the page or inside a Form.
     image_draw: bool,
+    /// Collect per-glyph device-space rectangles for pages that may paint
+    /// raster content (see [`PositionedExtraction::glyph_boxes`]).
+    collect_glyphs: bool,
     remaining_bytes: u64,
     remaining_operations: usize,
     text_budget: PdfTextBudget<'a>,
@@ -831,6 +884,7 @@ impl ContentInterpreter<'_> {
                     runs,
                     operation,
                     &mut self.text_budget,
+                    self.collect_glyphs,
                 )?;
                 continue;
             }
@@ -967,6 +1021,7 @@ fn apply_operation(
     runs: &mut Vec<Run>,
     operation: &lopdf::content::Operation,
     budget: &mut PdfTextBudget<'_>,
+    collect_glyphs: bool,
 ) -> crate::Result<()> {
     let operands = &operation.operands;
     match operation.operator.as_str() {
@@ -1170,7 +1225,7 @@ fn apply_operation(
         }
         "Tj" => {
             if let Some(Object::String(bytes, _)) = operands.first() {
-                show_text(state, runs, bytes, budget)?;
+                show_text(state, runs, bytes, budget, collect_glyphs)?;
             }
         }
         "'" | "\"" => {
@@ -1189,14 +1244,16 @@ fn apply_operation(
             state.tlm = Matrix::translate(0.0, -leading).mul(state.tlm);
             state.tm = state.tlm;
             if let Some(Object::String(bytes, _)) = operands.get(text_index) {
-                show_text(state, runs, bytes, budget)?;
+                show_text(state, runs, bytes, budget, collect_glyphs)?;
             }
         }
         "TJ" => {
             if let Some(Object::Array(items)) = operands.first() {
                 for item in items {
                     match item {
-                        Object::String(bytes, _) => show_text(state, runs, bytes, budget)?,
+                        Object::String(bytes, _) => {
+                            show_text(state, runs, bytes, budget, collect_glyphs)?
+                        }
                         other => {
                             if let Some(adjustment) = as_number(other) {
                                 let shift = -adjustment / 1000.0
@@ -1220,6 +1277,7 @@ fn show_text(
     runs: &mut Vec<Run>,
     bytes: &[u8],
     budget: &mut PdfTextBudget<'_>,
+    collect_glyphs: bool,
 ) -> crate::Result<()> {
     if bytes.is_empty() {
         return Ok(());
@@ -1237,72 +1295,112 @@ fn show_text(
     if codes.is_empty() {
         return Ok(());
     }
-    let text = font.decode(&codes, &mut *budget.output_bytes)?;
-    let advance: f64 = codes
-        .iter()
-        .map(|code| font.advance(*code, size, &state.text))
-        .sum();
-    if text.is_empty() {
-        anyhow::ensure!(advance.is_finite(), "PDF font advance is not finite");
-        state.tm = Matrix::translate(advance, 0.0).mul(state.tm);
-        return Ok(());
-    }
-
     // The text rendering matrix is `Tfs × Tm × CTM`; every coordinate below is
     // already in text space (multiples of the font size), so applying
     // `Tm × CTM` to them is equivalent.
     let rise = state.text.rise;
     let matrix = state.tm.mul(state.ctm);
-    let (start_x, start_y) = matrix.apply(0.0, rise);
-    let (end_x, end_y) = matrix.apply(advance, rise);
     let (ascent, descent) = (font.ascent * size, font.descent.abs() * size);
-    let corners = [
-        matrix.apply(0.0, rise + ascent),
-        matrix.apply(advance, rise + ascent),
-        matrix.apply(0.0, rise - descent),
-        matrix.apply(advance, rise - descent),
-    ];
-    let min_x = corners
-        .iter()
-        .fold(start_x.min(end_x), |acc, (x, _)| acc.min(*x));
-    let max_x = corners
-        .iter()
-        .fold(start_x.max(end_x), |acc, (x, _)| acc.max(*x));
-    let min_y = corners
-        .iter()
-        .fold(start_y.min(end_y), |acc, (_, y)| acc.min(*y));
-    let max_y = corners
-        .iter()
-        .fold(start_y.max(end_y), |acc, (_, y)| acc.max(*y));
+    let clipping = state.clip;
+    let mut advance = 0.0_f64;
+    let mut glyph_boxes: Vec<[f64; 4]> = Vec::new();
+    // Kept codes when a clip path removes individual glyphs from the run.
+    // Empty (and unused) while no clip is active.
+    let mut kept_codes: Vec<DecodedCode> = Vec::new();
+    let mut visible_bounds: Option<[f64; 4]> = None;
+    for code in &codes {
+        let step = font.advance(*code, size, &state.text);
+        anyhow::ensure!(step.is_finite(), "PDF font advance is not finite");
+        let next = advance + step;
+        anyhow::ensure!(next.is_finite(), "PDF font advance is not finite");
+        if clipping.is_none() && !collect_glyphs {
+            advance = next;
+            continue;
+        }
+        let glyph_box = glyph_device_box(&matrix, advance, next, rise, ascent, descent)?;
+        advance = next;
+        match clipping {
+            Some(clip) => {
+                // Clip at glyph granularity: glyphs outside the clip path are
+                // not painted by the viewer and must not be emitted as text or
+                // masked out of a hybrid page's OCR input.
+                let Some(clipped) = clip_glyph_box(glyph_box, clip) else {
+                    continue;
+                };
+                kept_codes.push(*code);
+                if collect_glyphs {
+                    glyph_boxes.push(clipped);
+                }
+                visible_bounds = Some(match visible_bounds {
+                    Some(current) => [
+                        current[0].min(clipped[0]),
+                        current[1].max(clipped[1]),
+                        current[2].min(clipped[2]),
+                        current[3].max(clipped[3]),
+                    ],
+                    None => clipped,
+                });
+            }
+            None => {
+                if collect_glyphs {
+                    glyph_boxes.push(glyph_box);
+                }
+            }
+        }
+    }
+    let decode_codes: &[DecodedCode] = if clipping.is_some() {
+        &kept_codes
+    } else {
+        &codes
+    };
+    let text = if decode_codes.is_empty() {
+        String::new()
+    } else {
+        font.decode(decode_codes, &mut *budget.output_bytes)?
+    };
+    if text.is_empty() {
+        state.tm = Matrix::translate(advance, 0.0).mul(state.tm);
+        return Ok(());
+    }
+    let (start_x, start_y) = matrix.apply(0.0, rise);
+    let (min_x, max_x, min_y, max_y) = match (clipping, visible_bounds) {
+        (Some(_), Some(visible)) => (visible[0], visible[1], visible[2], visible[3]),
+        _ => {
+            let (end_x, end_y) = matrix.apply(advance, rise);
+            let corners = [
+                matrix.apply(0.0, rise + ascent),
+                matrix.apply(advance, rise + ascent),
+                matrix.apply(0.0, rise - descent),
+                matrix.apply(advance, rise - descent),
+            ];
+            let min_x = corners
+                .iter()
+                .fold(start_x.min(end_x), |acc, (x, _)| acc.min(*x));
+            let max_x = corners
+                .iter()
+                .fold(start_x.max(end_x), |acc, (x, _)| acc.max(*x));
+            let min_y = corners
+                .iter()
+                .fold(start_y.min(end_y), |acc, (_, y)| acc.min(*y));
+            let max_y = corners
+                .iter()
+                .fold(start_y.max(end_y), |acc, (_, y)| acc.max(*y));
+            (min_x, max_x, min_y, max_y)
+        }
+    };
     anyhow::ensure!(
         [min_x, max_x, min_y, max_y, start_y, size]
             .iter()
             .all(|value| value.is_finite()),
         "PDF font metrics or text transform produced non-finite coordinates"
     );
-    let (min_x, max_x, min_y, max_y) = match state.clip {
-        Some(clip) => {
-            if clip.is_empty()
-                || min_x >= clip.max_x
-                || max_x <= clip.min_x
-                || min_y >= clip.max_y
-                || max_y <= clip.min_y
-            {
-                // Clipped text still advances the text matrix for the operators
-                // that follow.
-                state.tm = Matrix::translate(advance, 0.0).mul(state.tm);
-                return Ok(());
-            }
-            (
-                min_x.max(clip.min_x),
-                max_x.min(clip.max_x),
-                min_y.max(clip.min_y),
-                max_y.min(clip.max_y),
-            )
-        }
-        None => (min_x, max_x, min_y, max_y),
+    let glyph_cost = if collect_glyphs {
+        glyph_boxes.capacity() as u64 * std::mem::size_of::<[f64; 4]>() as u64
+    } else {
+        0
     };
-    let run_cost = text.capacity() as u64 + 2 * std::mem::size_of::<Run>() as u64;
+    let run_cost =
+        text.capacity() as u64 + 2 * std::mem::size_of::<Run>() as u64 + glyph_cost;
     budget.run_bytes = budget.run_bytes.checked_sub(run_cost).ok_or_else(|| {
         anyhow::anyhow!("PDF positioned text exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES page budget")
     })?;
@@ -1314,10 +1412,66 @@ fn show_text(
         y_max: max_y,
         baseline: start_y,
         size,
+        glyph_boxes,
     });
     // Advance the text matrix by the run width, in text-space units.
     state.tm = Matrix::translate(advance, 0.0).mul(state.tm);
     Ok(())
+}
+
+/// Axis-aligned device-space box of one glyph: the text-space rectangle
+/// `x0..x1 × (rise - descent)..(rise + ascent)` mapped through `Tm × CTM`.
+fn glyph_device_box(
+    matrix: &Matrix,
+    x0: f64,
+    x1: f64,
+    rise: f64,
+    ascent: f64,
+    descent: f64,
+) -> crate::Result<[f64; 4]> {
+    let corners = [
+        matrix.apply(x0, rise + ascent),
+        matrix.apply(x1, rise + ascent),
+        matrix.apply(x0, rise - descent),
+        matrix.apply(x1, rise - descent),
+    ];
+    anyhow::ensure!(
+        corners
+            .iter()
+            .all(|(x, y)| x.is_finite() && y.is_finite()),
+        "PDF font metrics or text transform produced non-finite coordinates"
+    );
+    let min_x = corners.iter().fold(f64::INFINITY, |acc, (x, _)| acc.min(*x));
+    let max_x = corners
+        .iter()
+        .fold(f64::NEG_INFINITY, |acc, (x, _)| acc.max(*x));
+    let min_y = corners.iter().fold(f64::INFINITY, |acc, (_, y)| acc.min(*y));
+    let max_y = corners
+        .iter()
+        .fold(f64::NEG_INFINITY, |acc, (_, y)| acc.max(*y));
+    Ok([min_x, max_x, min_y, max_y])
+}
+
+/// Intersect a glyph box with the active clip rectangle. Degenerate glyph
+/// boxes (zero-advance marks) are kept when their point lies inside the clip;
+/// any other box touching only the clip boundary is dropped.
+fn clip_glyph_box(bbox: [f64; 4], clip: ClipRect) -> Option<[f64; 4]> {
+    if clip.is_empty() {
+        return None;
+    }
+    let [min_x, max_x, min_y, max_y] = bbox;
+    let clipped_min_x = min_x.max(clip.min_x);
+    let clipped_max_x = max_x.min(clip.max_x);
+    let clipped_min_y = min_y.max(clip.min_y);
+    let clipped_max_y = max_y.min(clip.max_y);
+    if clipped_min_x > clipped_max_x || clipped_min_y > clipped_max_y {
+        return None;
+    }
+    let box_has_area = max_x > min_x && max_y > min_y;
+    if box_has_area && (clipped_min_x == clipped_max_x || clipped_min_y == clipped_max_y) {
+        return None;
+    }
+    Some([clipped_min_x, clipped_max_x, clipped_min_y, clipped_max_y])
 }
 
 // ---------------------------------------------------------------------------

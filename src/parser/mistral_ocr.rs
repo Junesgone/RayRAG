@@ -13,8 +13,10 @@
 //! Mistral reports bboxes in its own page-dimension space. Upstream renders
 //! page images at 72 DPI (zoomin=1) and rescales each box to those pixels;
 //! RayRAG rescales to the equivalent PDF page box (CropBox/MediaBox with
-//! rotation) instead. Figure captioning through the tenant vision model remains
-//! a documented divergence.
+//! rotation) instead. Figure captioning through the tenant vision model is
+//! performed by the pipeline's shared PDF image enrichment using the
+//! configured OCR-language prompt, so this module emits caption-only markers
+//! with position tags.
 
 use crate::Result;
 use crate::common::constants::ParseMethod;
@@ -425,7 +427,17 @@ impl MistralOcrClient {
             anyhow::bail!("Mistral OCR PDF content is empty");
         }
         let pages: Option<Vec<u32>> = if from_page > 0 || to_page < MAXIMUM_PAGE_NUMBER {
-            let end = to_page.min(MAXIMUM_PAGE_NUMBER);
+            let requested_end = to_page.min(MAXIMUM_PAGE_NUMBER);
+            // Upstream bounds the page selector by the real page count
+            // (`len(page_images)` or `total_page_number`), never by the
+            // whole-document sentinel. Keep the requested range when the PDF
+            // is not loadable so mocked/non-PDF callers still work.
+            let end = match crate::parser::pdf_render::page_count(data) {
+                Ok(total) if total > 0 => {
+                    requested_end.min(u32::try_from(total).unwrap_or(u32::MAX))
+                }
+                _ => requested_end,
+            };
             if end <= from_page {
                 return Ok(MistralOcrOutput {
                     content: String::new(),

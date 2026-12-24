@@ -14,6 +14,7 @@
 - External PDF parsing failures include the provider name and configuration checks. Ensure RayRAG can reach the provider endpoint and its models are loaded, then retry parsing after correcting the settings.
 - Local/LAN vision endpoints have no connection or total request timeout; public endpoints use a 10-second connection timeout and `RAYRAG_MODEL_TIMEOUT`. Response-size limits still apply.
 - The built-in PDF parser reads text layers only. For scanned PDFs select an OCR layout backend in the dataset parser settings and configure its endpoint/credentials. A generic image OCR client does not add PDF page rendering.
+- Local PDF page rendering (scanned-page OCR, figure crops) uses Ghostscript (`gs`). The Docker image ships it; a bare Linux or FPK install needs Ghostscript on `PATH` (for example `apt-get install ghostscript`) or `RAYRAG_GS_BIN` pointing at the `gs` executable. `RAYRAG_GS_CMAP_DIR` overrides the CMap resource directory (defaults to the Ghostscript installation's `Resource/CMap`).
 - In mixed PDFs, a page with drawn image or Form content and no extracted text reports its page number and OCR layout setup steps. Configure a PDF-capable OCR backend and reparse the whole document.
 - Nested PDF Form text is extracted with its local fonts and coordinates. Broken or cyclic Form references report the page and resource name with repair or OCR setup steps. Full page rendering and text inside scanned images still require a PDF-capable OCR backend.
 - PDF single-quote and double-quote text operations retain their text, line spacing and character/word spacing during extraction.
@@ -29,8 +30,8 @@
 
 - Written in **Rust**. It idles at **a few tens of MB of RAM** (RAGFlow needs ~1 GB to start).
 - The UI and feature set follow the open-source project RAGFlow, but RayRAG needs **no** MySQL,
-  Elasticsearch, Redis or MinIO: vectors live in [zvec](https://github.com/zvec-ai/zvec-rust)
-  and metadata lives in **PostgreSQL 18.7**.
+  Elasticsearch, Redis or MinIO: vectors live in [zvec](https://github.com/zvec-ai/zvec-rust),
+  and state is mirrored into **PostgreSQL 18.7**.
 - **Optional Microsoft GraphRAG v3.3.0**: Light/Global/Local/DRIFT modes per knowledge base,
   exact hierarchical Leiden communities, persisted community-report/entity/relationship
   embeddings, and grounded graph answers.
@@ -271,6 +272,19 @@ RERANK_MODEL=bge-reranker-v2-m3
 > **Important:** if the model server is not on the same machine as RayRAG, `127.0.0.1` will
 > never work — use the real IP. The `System` page shows whether each link is healthy.
 
+### 3.6 Use RayRAG from OpenAI-compatible apps
+
+RayRAG exposes an OpenAI-compatible API that existing tools can call directly:
+
+1. Avatar → **`API`** → **`Generate`** to create an API key.
+2. Point the client at `http://<your-host-ip>:9380/v1` and send the key as the Bearer token.
+3. Endpoints: `POST /v1/chat/completions` (streaming and tool calls), `POST /v1/embeddings`,
+   `POST /v1/rerank`, `GET /v1/models` — compatible with OpenAI SDKs, LangChain, OpenWebUI
+   and Dify.
+
+`POST /api/v1/chat/completions` is a different, guide-shaped endpoint (three RAG modes,
+`{code,message,data}` envelope); use the unversioned `/v1/...` paths for OpenAI clients.
+
 ---
 
 ## 4. FAQ (read this first when something breaks)
@@ -289,8 +303,9 @@ There is no preset admin account: the first account registered in the browser be
 administrator.
 
 **Q4 — I forgot the login password.**
-Use **Forgot password** on the login page and follow the verification-code flow.
-The response explains where the code was delivered. While signed in, use
+Use **Forgot password** on the login page and follow the verification-code flow (image captcha →
+code → new password). The response says where the code went; with no mail server configured the
+code is written to the RayRAG server log (`docker compose logs rayrag`). While signed in, use
 avatar → `Profile` → `Password`. An administrator can also reset another account's password
 from user management.
 
@@ -322,7 +337,9 @@ Cargo feature enables Docling's full layout/TableFormer/OCR pipeline (install th
 scanned PDFs and images additionally
 need an OCR / vision model configured (`OCR` tab, or a `VLM` default model). Mainland-China OCR
 options include PaddleOCR, MinerU, SoMark, OpenDataLoader, a remote Docling service and OXR, or a
-local vision model. Knowledge bases impose no artificial per-file size or file-count cap; the host's disk and available memory are the practical bound.
+local vision model. Knowledge bases impose no file-count cap; uploads follow `MAX_CONTENT_LENGTH`
+(1 GiB default — set `RAYRAG_MAX_UPLOAD_BYTES=0` to remove the per-file/request limit), and the
+host's disk and available memory are the practical bound.
 
 **Q9 — why is my reranker unavailable?**
 If the GPU is fully occupied by the chat model, the reranker cannot load. Move it to another
@@ -333,7 +350,7 @@ just without reranking.
 ```bash
 docker compose ps                      # both services should say healthy
 curl http://127.0.0.1:9380/api/v1/system/healthz
-# {"code":0,"data":{"status":"healthy","postgres":"healthy","zvec":"healthy"}}
+# {"code":0,"data":{"status":"healthy","postgres":"healthy","zvec":"healthy",...}}
 ```
 
 **Q11 — no Docker at all?**
@@ -351,7 +368,7 @@ If "Build navigation tree" or the artifact **Generate** button reports
 dataset. Check it in this order:
 
 1. **Is the endpoint actually running?** From the host:
-   `curl -s -o /dev/null -w '%{http_code}\n' "$LLM_API_BASE/v1/models"` — `000` means nothing is
+   `curl -s -o /dev/null -w '%{http_code}\n' "$LLM_API_BASE/models"` — `000` means nothing is
    listening. RayRAG logs the reason (`wiki_gen_json: the chat call failed error=error sending request
    for url (…)`) and reports the run as failed rather than pretending the dataset was empty.
 2. **Is it reachable from inside the container?** A service on the machine running RayRAG is **not**
@@ -404,6 +421,7 @@ Upgrading within the `0.x` line keeps the existing data volume and configuration
 ## 6. No Docker: pure Linux install
 
 You need three things: **Rust 1.100+**, a **PostgreSQL 18.7** and the **zvec shared library**.
+Add Ghostscript (`gs`) for scanned-PDF page rendering and figure crops.
 
 ```bash
 # 1) Rust
@@ -412,7 +430,7 @@ source "$HOME/.cargo/env"
 
 # 2) build (PostgreSQL metadata + the native zvec vector backend — both default)
 #    ZVEC_LIB_DIR points at the folder holding libzvec_c_api.so and TARGET
-export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # any version present under ~/.local/lib/zvec
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # matches the zvec-rust v0.9.0 pin
 cargo build --release --locked
 
 # 3) configure
@@ -432,7 +450,7 @@ Running it also needs `libzvec_c_api.so` to be findable. Building with `ZVEC_LIB
 directory into the binary's runpath (`readelf -d target/release/rayrag | grep RUNPATH` shows it), so
 no `LD_LIBRARY_PATH` is needed afterwards; if you build without it, or move the library, you will see
 `error while loading shared libraries: libzvec_c_api.so` — re-export `ZVEC_LIB_DIR` (this machine has
-0.7.2 under `$HOME/.local/lib/zvec/`) and rebuild, or run with
+0.9.0 under `$HOME/.local/lib/zvec/`) and rebuild, or run with
 `LD_LIBRARY_PATH=/path/to/zvec/lib`.
 
 `postgres-backend` and `zvec-backend` are the crate's default features, so the command above already
@@ -453,15 +471,21 @@ On a 飞牛 fnOS NAS you can install RayRAG as a normal App Center application i
 running Docker yourself. The package bundles the Rust server, PostgreSQL 18.7, zvec and
 every runtime library it needs, and registers a desktop icon.
 
-1. Download \`rayrag_<version>_x86_64.fpk\` from the [Releases](https://github.com/Junesgone/RayRAG/releases) page.
-2. App Center → **Manual install** → choose the \`.fpk\` and confirm.
-3. Accept the wizard (the bundled PostgreSQL password defaults to \`admin\`).
-register the first account (it becomes the administrator).
+1. Download `rayrag_<version>_x86_64.fpk` (x86 devices) or `rayrag_<version>_aarch64.fpk`
+   (ARM devices) from the [Releases](https://github.com/Junesgone/RayRAG/releases) page.
+2. App Center → **Manual install** → choose the `.fpk` and confirm.
+3. Accept the wizard (the bundled PostgreSQL password defaults to `admin`), then open the app
+   icon and **register the first account** (it becomes the administrator).
+4. The app listens on port **9395** by default (not 9380); if that port is busy it takes the next
+   free port and records `RAYRAG_PORT` in `/vol1/@appdata/rayrag/rayrag.env`.
 
-The database and user data live in the \`rayrag\` share on the volume you pick, so backups
-are a file-manager copy. Build your own package with \`./fpk/build-fpk.sh\` (details in
-[\`fpk/README.md\`](fpk/README.md)); the default portable-PostgreSQL download uses the
-Aliyun Maven mirror, reachable in mainland China.
+The database and user data live in the `rayrag` share on the volume you pick, so backups
+are a file-manager copy. An FPK install also needs `ffmpeg` and Ghostscript (`gs`) on `PATH`
+for video descriptions and local PDF page rendering (set `RAYRAG_GS_BIN` if `gs` is elsewhere).
+Build your own package with `./fpk/build-fpk.sh`; details are in [`fpk/README.md`](fpk/README.md)
+(the x86_64 package includes a baseline zvec library and a no-zvec fallback; the aarch64
+package is built with `RAYRAG_FPK_ARCH=aarch64`). The default portable-PostgreSQL download
+uses the Aliyun Maven mirror, reachable in mainland China.
 
 **CPU compatibility:** the x86_64 package and Docker image bundle a baseline zvec
 library built for x86-64-v2 (SSE4.2/POPCNT) with runtime-dispatched AVX2/AVX-512
@@ -486,7 +510,7 @@ index (useful for testing).
 | `Skills` | skill index configuration and search |
 | `Memories` | long-term memory (write and recall) |
 | `Model providers` | 71 vendors and local runtimes, default-model settings |
-| `Data sources` | sync from 35 sources (S3, Notion, Yuque, Feishu, GitLab, …) |
+| `Data sources` | sync from 40 sources (S3, Notion, Yuque, Feishu, GitLab, WebDAV, …) |
 | `System` / `Admin` | health, users and teams, permissions, monitoring |
 | `API` | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models` — drop-in for LangChain, OpenWebUI, Dify |
 
@@ -498,16 +522,19 @@ PostgreSQL + zvec, which makes deployment much lighter.
 
 ---
 
-WebDAV data sources served over HTTPS from a local-network host (private IP, single-label
-hostname or a .local/.lan/.home/.internal suffix) accept a NAS self-signed certificate;
-public hostnames keep normal certificate verification. Set
-RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1 to allow a self-signed certificate for any other host.
-WebDAV sync recursively walks every subfolder under the configured target and keeps the
-exact file bytes; the data source file limit bounds one batch. Re-running a sync is
-idempotent for unchanged files: a document with the same name and content hash is counted
-as `unchanged` instead of being uploaded again. One batch is capped by
-`RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES` (512 MiB default), and the data source's
-timeout setting bounds the whole connector run.
+### Data sources: WebDAV and local folders
+
+Add a **Data source** from the data-source page; WebDAV and local-folder sources sync
+recursively under the configured target and keep the exact file bytes. Re-running a sync
+is idempotent for unchanged files: a document with the same name and content hash is
+counted as `unchanged` instead of being uploaded again. One batch is capped by
+`RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES` (by default a quarter of currently available memory),
+and the data source's timeout setting bounds the whole connector run.
+
+WebDAV over HTTPS from a local-network host (private IP, single-label hostname or a
+`.local`/`.lan`/`.home`/`.internal` suffix) accepts a NAS self-signed certificate; public
+hostnames keep normal certificate verification. Set `RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1`
+to allow a self-signed certificate for any other host.
 
 ## 9. More documentation
 

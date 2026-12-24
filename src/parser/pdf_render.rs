@@ -74,6 +74,14 @@ impl RenderedPage {
     pub fn crop(&self, bbox: &BBox, zoom: f64) -> Result<Vec<u8>> {
         crop_png(&self.png, bbox, zoom)
     }
+
+    /// Paint the given glyph regions (PDF points, top-left origin) white over
+    /// this rendered page and return the result as PNG bytes. Hybrid OCR uses
+    /// this to clip the already-extracted text layer out of the raster so the
+    /// OCR pass only reads image content the text layer does not cover.
+    pub fn clip_glyphs(&self, glyphs: &[BBox], zoom: f64) -> Result<Vec<u8>> {
+        clip_png_glyphs(&self.png, glyphs, zoom)
+    }
 }
 
 /// A rectangle in PDF points: `x0..x1` horizontally and `top..bottom` measured
@@ -524,18 +532,7 @@ pub fn crop_png(png: &[u8], bbox: &BBox, zoom: f64) -> Result<Vec<u8>> {
             bbox.bottom
         );
     }
-    let mut reader = image::ImageReader::with_format(
-        std::io::Cursor::new(png),
-        image::ImageFormat::Png,
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
-        .map_err(|error| anyhow!("Cannot decode rendered PDF page image: {error}"))?;
+    let decoded = decode_png_limited(png)?;
     let width = decoded.width();
     let height = decoded.height();
     let left = (bbox.x0 * zoom).clamp(0.0, f64::from(width)).trunc() as u32;
@@ -557,6 +554,72 @@ pub fn crop_png(png: &[u8], bbox: &BBox, zoom: f64) -> Result<Vec<u8>> {
         .write_to(&mut out, image::ImageFormat::Png)
         .map_err(|error| anyhow!("Cannot encode PDF figure crop as PNG: {error}"))?;
     Ok(out.into_inner())
+}
+
+/// Paint glyph rectangles (PDF points, top-left origin, scaled by `zoom`)
+/// white on a rendered page PNG, mirroring pdfplumber's glyph clipping: the
+/// text layer is removed from the raster before an OCR pass so the same glyphs
+/// are not read twice. Regions are rounded outward (`floor`/`ceil`) to cover
+/// antialiased edges and clamped to the image; off-page regions are ignored.
+/// Returns the input bytes unchanged when no region overlaps the image.
+pub fn clip_png_glyphs(png: &[u8], glyphs: &[BBox], zoom: f64) -> Result<Vec<u8>> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        bail!("Invalid PDF glyph clip zoom {zoom}");
+    }
+    if glyphs.is_empty() {
+        return Ok(png.to_vec());
+    }
+    let mut rgb = decode_png_limited(png)?.to_rgb8();
+    let width = rgb.width();
+    let height = rgb.height();
+    let mut changed = false;
+    for glyph in glyphs {
+        anyhow::ensure!(
+            glyph.is_finite(),
+            "Invalid PDF glyph clip box (x0={}, x1={}, top={}, bottom={})",
+            glyph.x0,
+            glyph.x1,
+            glyph.top,
+            glyph.bottom
+        );
+        let left = (glyph.x0 * zoom).floor().clamp(0.0, f64::from(width)) as u32;
+        let right = (glyph.x1 * zoom).ceil().clamp(0.0, f64::from(width)) as u32;
+        let top = (glyph.top * zoom).floor().clamp(0.0, f64::from(height)) as u32;
+        let bottom = (glyph.bottom * zoom).ceil().clamp(0.0, f64::from(height)) as u32;
+        if right <= left || bottom <= top {
+            continue;
+        }
+        changed = true;
+        for y in top..bottom {
+            let row = (u64::from(y) * u64::from(width) * 3) as usize;
+            let start = row + left as usize * 3;
+            let end = row + right as usize * 3;
+            rgb.as_mut()[start..end].fill(255);
+        }
+    }
+    if !changed {
+        return Ok(png.to_vec());
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|error| anyhow!("Cannot encode clipped PDF page image as PNG: {error}"))?;
+    Ok(out.into_inner())
+}
+
+fn decode_png_limited(png: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(png),
+        image::ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|error| anyhow!("Cannot decode rendered PDF page image: {error}"))
 }
 
 fn read_limited_file(path: &Path, limit: u64) -> Result<Vec<u8>> {

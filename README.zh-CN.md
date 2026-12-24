@@ -14,28 +14,29 @@
 - MinerU 使用 `MINERU_APISERVER`、`MINERU_BACKEND`，服务要求认证时填写 `MINERU_API_KEY`。当前后端包括 `pipeline`、`vlm-engine`、`hybrid-engine`、`vlm-http-client`、`hybrid-http-client`，两个 HTTP 模型后端均需 `MINERU_SERVER_URL`，既有后端名称继续兼容。
 - 外部 PDF 解析失败会附带提供商名称和配置检查步骤。请确认 RayRAG 能访问服务端点、后端模型已加载，修正配置后重新解析。
 - 内置 PDF 解析器只读取文本层。扫描 PDF 需在知识库解析配置中选择 OCR 布局后端（如 PaddleOCR）并配置其服务地址和凭据；仅配置普通图片 OCR 不会给内置 PDF 解析器增加页面渲染能力。
+- PDF 本地页面渲染（扫描页 OCR、图片裁剪）使用 Ghostscript（`gs`）。Docker 镜像已内置；纯 Linux 或 FPK 安装需将 Ghostscript 放入 `PATH`（如 `apt-get install ghostscript`），或用 `RAYRAG_GS_BIN` 指向 `gs` 可执行文件。`RAYRAG_GS_CMAP_DIR` 可覆盖 CMap 资源目录（默认自动探测 Ghostscript 安装目录的 `Resource/CMap`）。
 - 扫描／文本混合 PDF 中，绘制了图像或 Form 内容却未提取到文字的页面会报告页码和 OCR 配置步骤。请配置支持 PDF 的 OCR 解析后端后重新解析全文。
 - PDF 嵌套 Form 中的文字按局部字体和坐标提取。Form 损坏或循环引用时显示页码、资源名和修复／OCR 配置步骤。完整页面渲染与扫描图片内文字仍需支持 PDF 的 OCR 后端。
 - PDF 单引号、双引号文本操作符保留文字、换行、字符间距及单词间距，避免换行文字遗漏。
 - PDF 任一页内容流或 ToUnicode 字体映射流解码失败时，解析会报告页码和恢复建议；字体映射错误同时包含字体名称。请修复并嵌入字体重新导出上传，或配置 OCR 文档解析客户端后重新解析。
-- Word/Excel 使用 DOCX/XLSX；旧版 DOC/XLS 请先另存为对应格式。CLI `parse` 使用环境客户端配置，不会自动加载网页租户的视觉模型。
+- Word/Excel 使用 DOCX/XLSX；旧版 DOC 请先转换为 DOCX，旧版 XLS 通过 calamine 原生读取。CLI `parse` 使用环境客户端配置，不会自动加载网页租户的视觉模型。
 - CSV／XLSX 正文提取包含 1000 行之后的数据及 XLSX 全部工作表。CSV 读取失败会提示修复、另存为 UTF-8 CSV 并重新上传。
 - 损坏或加密的 Office/PDF 会显示文件名、底层错误和修复步骤。请修复并导出未加密的 DOCX/XLSX/PPTX/PDF 后重新上传；PDF 错误同时提示检查所选 OCR 客户端的地址、密钥和模型配置。
 - 音频解析需要配置 `RAYRAG_ASR_API_BASE`、`RAYRAG_ASR_MODEL`，需要鉴权时填写 `RAYRAG_ASR_API_KEY`；服务须支持 `/audio/transcriptions`。缺少客户端、请求失败或转写为空均提示配置建议，不再把音频元数据当正文入库。
 
-- YAML/YML、TOML 和 EML 可作为文本类文档进入完整解析与检索管道。Office 文档使用 DOCX/XLSX/PPTX；旧版 DOC/XLS 请先转换。
+- YAML/YML、TOML 和 EML 可作为文本类文档进入完整解析与检索管道。Office 文档使用 DOCX/XLSX/PPTX；旧版 DOC 请先转换。
 
 **一句话：把你的一堆文档（PDF / Word / Excel / PPT / 图片 / 网页）丢进去，就能用大白话提问，它从你的文档里找答案。**
 
 - 用 **Rust** 写，启动后只占 **几十 MB 内存**（RAGFlow 启动约 1 GB）。
 - 界面和功能对标开源项目 RAGFlow，但**不需要** MySQL、Elasticsearch、Redis、MinIO：
-  向量库用 [zvec](https://github.com/zvec-ai/zvec-rust)，元数据用 **PostgreSQL 18.7**。
+  向量库用 [zvec](https://github.com/zvec-ai/zvec-rust)，状态以本地 JSON 为准并镜像到 **PostgreSQL 18.7**。
 - 全程**国内网络可用**：镜像、依赖源、联网搜索都用国内可达的地址。
 - **可选 Microsoft GraphRAG v3.3.0**：每个知识库可选 Light/Global/Local/DRIFT，
   精确 hierarchical Leiden 社区、持久化社区报告/实体/关系向量，并提供有依据的图谱问答。
 - 支持 **71 家模型厂商**（DeepSeek、通义千问、智谱、月之暗面、硅基流动、豆包、百川……）
   以及本机跑的 Ollama / vLLM / LM Studio / llama.cpp。
-- 不想用 Docker 也行：直接跑一个二进制文件（纯 Linux 模式）。
+- 不想用 Docker 也行：直接跑一个二进制文件（纯 Linux 模式），或在飞牛 fnOS 上安装打包的**原生 FPK 应用**。
 
 ---
 
@@ -211,6 +212,18 @@ RERANK_MODEL=bge-reranker-v2-m3
 > 划重点：**本地模型服务如果和 RayRAG 不在同一台机器，"127.0.0.1" 一定不通**，
 > 要写实际 IP。装完可以在 `System` 页面看各链路是否连通。
 
+### 3.5 用 OpenAI 兼容客户端接入
+
+RayRAG 提供 OpenAI 兼容接口，现成的客户端和工具可以直接指向它：
+
+1. 头像 → **`API`** → **`Generate`** 生成 API Key。
+2. 客户端 Base URL 填 `http://你的主机IP:9380/v1`，API Key 作为 Bearer Token。
+3. 可用接口：`POST /v1/chat/completions`（流式与工具调用）、`POST /v1/embeddings`、
+   `POST /v1/rerank`、`GET /v1/models`，兼容 OpenAI SDK、LangChain、OpenWebUI、Dify。
+
+`POST /api/v1/chat/completions` 是另一种 RAG 指南形状的接口（三种模式、`{code,message,data}` 包装），
+OpenAI 客户端请使用未带 `/api` 前缀的 `/v1/...` 路径。
+
 ---
 
 ## 4. 常见问题（遇到问题先看这里）
@@ -228,7 +241,8 @@ RERANK_MODEL=bge-reranker-v2-m3
 首次在浏览器注册的账户自动成为管理员。
 
 **Q4：忘记登录密码 / 密码写错了？**
-在登录页选择「忘记密码」，按验证码流程重置。接口会提示验证码的送达位置。
+在登录页选择「忘记密码」，按验证码流程（图片验证码 → 验证码 → 新密码）重置。接口会提示验证码的送达位置；
+未配置邮件服务时会写入 RayRAG 服务日志（`docker compose logs rayrag`）。
 已登录时可到 头像 → `Profile` → `Password` 修改，管理员也可以在用户管理中重置其他账号密码。
 
 **Q4b：怎么修改数据库账号密码？**
@@ -254,6 +268,7 @@ RAYRAG_MIRROR_PROFILE=cn docker compose build rayrag
 **Q8：能处理图片、扫描件 PDF 吗？**
 能，需要配一个 OCR / 视觉模型（`OCR` 页签或 `Vision` 模型）。
 国内可选 PaddleOCR、MinerU、SoMark、OpenDataLoader、Docling 和 OXR，也可以接本机的视觉大模型。
+知识库不限制文件数量；上传受 `MAX_CONTENT_LENGTH`（默认 1 GiB，`RAYRAG_MAX_UPLOAD_BYTES=0` 可取消单文件/请求上限）约束。
 
 **Q9：为什么我的 reranker 用不了？**
 本机显卡被大语言模型占满时，reranker 会加载失败。要么把 reranker 放到另一台机器/另一个端口，
@@ -263,7 +278,7 @@ RAYRAG_MIRROR_PROFILE=cn docker compose build rayrag
 ```bash
 docker compose ps                      # 两个服务都应显示 healthy
 curl http://127.0.0.1:9380/api/v1/system/healthz
-# {"code":0,"data":{"status":"healthy","postgres":"healthy","zvec":"healthy"}}
+# {"code":0,"data":{"status":"healthy","postgres":"healthy","zvec":"healthy",...}}
 ```
 
 **Q11：能不能不用 Docker？**
@@ -304,6 +319,7 @@ docker compose down -v
 ## 6. 不用 Docker：纯 Linux 安装
 
 需要三样：**Rust 1.100+**、一个 **PostgreSQL 18.7**、**zvec 动态库**。
+扫描 PDF 页面渲染与图片裁剪还需要 Ghostscript（`gs`）。
 
 ```bash
 # 1) 装 Rust
@@ -312,7 +328,7 @@ source "$HOME/.cargo/env"
 
 # 2) 编译（PostgreSQL 元数据 + zvec 原生向量后端，两者都是默认 feature）
 #    ZVEC_LIB_DIR 指向含 libzvec_c_api.so 与 TARGET 的目录
-export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.7.1"
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 与锁定的 zvec-rust v0.9.0 一致
 cargo build --release --locked
 
 # 3) 配置
@@ -338,14 +354,20 @@ export RAYRAG_POSTGRES_URL='postgresql://数据库角色:数据库密码@127.0.0
 在飞牛 fnOS NAS 上，可以直接从应用中心安装 RayRAG，不用自己装 Docker。安装包里自带
 Rust 服务、PostgreSQL 18.7、zvec 和全部运行库，安装后桌面会出现 RayRAG 图标。
 
-1. 到 [Releases](https://github.com/Junesgone/RayRAG/releases) 下载 \`rayrag_<版本>_x86_64.fpk\`；
-2. 打开飞牛「应用中心 → 手动安装」，选择该 .fpk 并确认；
-3. 按安装向导确认（内置 PostgreSQL 密码默认 \`admin\`）；
-注册第一个账号（自动成为管理员）。
+1. 到 [Releases](https://github.com/Junesgone/RayRAG/releases) 下载 `rayrag_<版本>_x86_64.fpk`（x86 设备）
+   或 `rayrag_<版本>_aarch64.fpk`（ARM 设备）；
+2. 打开飞牛「应用中心 → 手动安装」，选择该 `.fpk` 并确认；
+3. 按安装向导确认（内置 PostgreSQL 密码默认 `admin`），然后打开应用图标并**注册第一个账号**
+   （自动成为管理员）；
+4. 应用默认监听 **9395** 端口（不是 9380）；若该端口被占用会自动顺延到下一个空闲端口，
+   并把 `RAYRAG_PORT` 记录在 `/vol1/@appdata/rayrag/rayrag.env`。
 
-数据库和用户数据保存在安装时选择的存储空间里的 \`rayrag\` 共享目录中，备份时直接复制该目录即可。
-需要自行打包时执行 \`./fpk/build-fpk.sh\`（详见 [\`fpk/README.md\`](fpk/README.md)），
-便携版 PostgreSQL 默认从阿里云 Maven 镜像下载，国内网络可直接使用。
+数据库和用户数据保存在安装时选择的存储空间里的 `rayrag` 共享目录中，备份时直接复制该目录即可。
+FPK 安装同样需要 `PATH` 中有 `ffmpeg` 与 Ghostscript（`gs`），用于视频描述与本地 PDF 页面渲染
+（`gs` 不在 `PATH` 时设置 `RAYRAG_GS_BIN`）。需要自行打包时执行 `./fpk/build-fpk.sh`
+（详见 [`fpk/README.md`](fpk/README.md)）：x86_64 安装包包含基线 zvec 库与无 zvec 后备二进制，
+aarch64 安装包使用 `RAYRAG_FPK_ARCH=aarch64` 构建；便携版 PostgreSQL 默认从阿里云 Maven 镜像下载，
+国内网络可直接使用。
 
 **CPU 兼容性**：x86_64 安装包与 Docker 镜像内置按 x86-64-v2（SSE4.2/POPCNT）
 基线编译、保留运行时 AVX2/AVX-512 分发的 zvec 库，因此在没有 AVX2 的 CPU
@@ -368,24 +390,27 @@ Rust 服务、PostgreSQL 18.7、zvec 和全部运行库，安装后桌面会出�
 | `Skills` | 技能检索配置、技能索引 |
 | `Memories` | 长期记忆（对话记忆写入与召回） |
 | `Model providers` | 71 家厂商 / 本机模型的接入与默认模型设置 |
-| `Data sources` | 从 S3、Notion、语雀、飞书、GitLab 等 35 种来源同步文档 |
+| `Data sources` | 从 S3、Notion、语雀、飞书、GitLab、WebDAV 等 40 种来源同步文档 |
 | `System` / `Admin` | 运行状态、用户与团队、权限、监控 |
-| `API` | OpenAI 兼容接口：`/api/v1/chat/completions`、`/embeddings`、`/rerank`，可直接接 LangChain、OpenWebUI、Dify |
+| `API` | OpenAI 兼容接口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/rerank`、`/v1/models`，可直接接 LangChain、OpenWebUI、Dify |
 
 **技术栈**：Rust（Axum + Tokio）· zvec 向量库 · PostgreSQL 18.7 · 单二进制部署。
 
-**与 RAGFlow 的关系**：界面层级、按钮、交互对齐 RAGFlow v0.26.4；
+**与 RAGFlow 的关系**：界面层级、按钮、交互对齐 RAGFlow v0.27.2；
 解析管线用 Rust 重写；把 MySQL / Elasticsearch / Redis / MinIO 换成了
 PostgreSQL + zvec，部署更轻。
 
 ---
 
-WebDAV 数据源通过 HTTPS 连接本地局域网主机（私网 IP、单标签主机名或 .local/.lan/.home/.internal
+### 数据源：WebDAV 与本地目录
+
+在数据源页面添加 **Data source**；WebDAV 与本地目录数据源会递归遍历配置目标下的所有子目录，并保留文件原始字节。
+重复同步是幂等的：名称和内容哈希都未变化的文件会计入 `unchanged`，不会重复生成文档。
+单次同步批次受 `RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES` 限制（默认取当前可用内存的 1/4），数据源的 timeout 设置约束整次连接器运行。
+
+WebDAV 通过 HTTPS 连接本地局域网主机（私网 IP、单标签主机名或 `.local`/`.lan`/`.home`/`.internal`
 后缀）时，会自动接受 NAS 常见的自签名证书；公网主机仍进行完整证书校验。设置
-RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1 可对其他主机也允许自签名证书。
-WebDAV 同步会递归遍历目标目录下的所有子文件夹，并保留文件原始字节；单批文件数量受数据源文件上限约束。
-重复同步是幂等的：名称和内容哈希都未变化的文件会计入 unchanged，不会重复生成文档。
-单次同步批次受 RAYRAG_CONNECTOR_BATCH_LIMIT_BYTES 限制（默认 512 MiB），数据源的 timeout 设置约束整次连接器运行。
+`RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1` 可对其他主机也允许自签名证书。
 
 ## 9. 更多文档
 

@@ -9,7 +9,6 @@ use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
 use crate::common::constants::ParseMethod;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -254,6 +253,10 @@ impl DoclingClient {
                 return true;
             }
         }
+        tracing::warn!(
+            server_url = %self.config.server_url(),
+            "Docling external server not reachable"
+        );
         false
     }
 
@@ -330,6 +333,10 @@ impl DoclingClient {
                                 content: render_remote_sections(&chunks, parse_method),
                             });
                         }
+                        tracing::warn!(
+                            endpoint,
+                            "Docling server ignored the native chunking request; treating the response as a standard conversion"
+                        );
                         // Server ignored the chunking request (or returned no
                         // usable chunks): parse the same body as a standard
                         // conversion before falling back to a full retry.
@@ -342,6 +349,11 @@ impl DoclingClient {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            endpoint,
+                            %error,
+                            "Docling server rejected native chunking parameters; falling back"
+                        );
                         chunk_errors.push(format!("{endpoint}: {error}"));
                     }
                 }
@@ -478,80 +490,106 @@ fn output_from_response_with_method(
     body: &str,
     parse_method: ParseMethod,
 ) -> Result<DoclingOutput> {
-    let payload = serde_json::from_str::<DoclingResponse>(body)
+    let payload = serde_json::from_str::<Value>(body)
         .map_err(|error| anyhow::anyhow!("Docling response decode: {error}"))?;
-    let content = payload.content_with_method(parse_method);
+    let content = content_from_response(&payload, parse_method);
     if content.trim().is_empty() {
         anyhow::bail!("Docling returned no usable document content");
     }
     Ok(DoclingOutput { content })
 }
 
-#[derive(Deserialize, Default)]
-struct DoclingResponse {
-    #[serde(default)]
-    document: Option<ExportDocument>,
-    #[serde(default)]
-    documents: Vec<ExportDocument>,
-    #[serde(default)]
-    results: Vec<Value>,
-}
-
-impl DoclingResponse {
-    fn content_with_method(&self, parse_method: ParseMethod) -> String {
-        let mut docs = Vec::new();
-        if let Some(document) = &self.document {
-            docs.push(document.clone());
-        }
-        docs.extend(self.documents.clone());
-        for result in &self.results {
-            // Upstream `_extract_remote_document_entries` accepts `results[]`
-            // carrying `document`, `result`, or the document fields directly.
-            let candidate = result
-                .get("document")
-                .or_else(|| result.get("result"))
-                .unwrap_or(result);
-            if let Ok(document) = serde_json::from_value::<ExportDocument>(candidate.clone()) {
-                docs.push(document);
+fn content_from_response(payload: &Value, parse_method: ParseMethod) -> String {
+    let mut parts = Vec::new();
+    for document in extract_remote_document_entries(payload) {
+        if let Some(markdown) = document.md_content.as_deref() {
+            if !markdown.trim().is_empty() {
+                parts.push(markdown.to_owned());
+                continue;
             }
         }
-        let mut parts = Vec::new();
-        for document in docs {
-            if let Some(markdown) = document.md_content.as_deref() {
-                if !markdown.trim().is_empty() {
-                    parts.push(markdown.to_owned());
-                    continue;
-                }
+        if let Some(text) = document.text_content.as_deref() {
+            if !text.trim().is_empty() {
+                parts.push(text.to_owned());
+                continue;
             }
-            if let Some(text) = document.text_content.as_deref() {
-                if !text.trim().is_empty() {
-                    parts.push(text.to_owned());
-                    continue;
-                }
-            }
-            // Upstream only consults `json_content.md_content` while no
-            // sections have been collected yet (global `not sections`).
-            if parts.is_empty()
-                && let Some(markdown) = document
+        }
+        // Upstream only consults `json_content.md_content` while no
+        // sections have been collected yet (global `not sections`).
+        if parts.is_empty()
+            && let Some(markdown) = document
                 .json_content
                 .as_ref()
                 .and_then(|value| value.get("md_content"))
                 .and_then(Value::as_str)
-            {
-                if !markdown.trim().is_empty() {
-                    parts.push(markdown.to_owned());
-                }
+        {
+            if !markdown.trim().is_empty() {
+                parts.push(markdown.to_owned());
             }
         }
-        render_remote_sections(&parts, parse_method)
     }
+    render_remote_sections(&parts, parse_method)
 }
 
-#[derive(Deserialize, Clone, Default)]
+/// Upstream `_extract_remote_document_entries`: one response shape wins in
+/// priority order (`document`, then `documents`, then `results`); entries from
+/// different branches are not merged.
+fn extract_remote_document_entries(payload: &Value) -> Vec<ExportDocument> {
+    if !payload.is_object() {
+        return Vec::new();
+    }
+    if let Some(document) = payload.get("document").filter(|value| value.is_object()) {
+        return vec![export_document(document)];
+    }
+    if let Some(documents) = payload.get("documents").and_then(Value::as_array) {
+        return documents
+            .iter()
+            .filter(|value| value.is_object())
+            .map(export_document)
+            .collect();
+    }
+    if let Some(results) = payload.get("results").and_then(Value::as_array) {
+        let mut documents = Vec::new();
+        for item in results {
+            if !item.is_object() {
+                continue;
+            }
+            // Upstream `_extract_remote_document_entries` accepts `results[]`
+            // carrying `document`, `result`, or the document fields directly.
+            let candidate = item
+                .get("document")
+                .filter(|value| value.is_object())
+                .or_else(|| item.get("result").filter(|value| value.is_object()))
+                .unwrap_or(item);
+            documents.push(export_document(candidate));
+        }
+        return documents;
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Default)]
 struct ExportDocument {
     md_content: Option<String>,
     text_content: Option<String>,
     json_content: Option<Value>,
+}
+
+fn export_document(value: &Value) -> ExportDocument {
+    ExportDocument {
+        md_content: value
+            .get("md_content")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        text_content: value
+            .get("text_content")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        json_content: value
+            .get("json_content")
+            .filter(|value| value.is_object())
+            .cloned(),
+    }
 }
 
 /// Convert one document with the embedded Rust port of Docling
@@ -585,6 +623,13 @@ fn convert_embedded_with_options(
 /// callers (`manual`/`pipeline`/`paper`) get each text/equation block prefixed
 /// with its layout type (`[text] ` / `[equation] `); tables and pictures stay
 /// typed marker sections, matching upstream `_transfer_to_tables`.
+#[cfg(feature = "docling-ml")]
+const EMBEDDED_SCANNED_GUIDANCE: &str =
+    "install the Docling layout/OCR model files in the converter's configured model directory, or upload a text-based document";
+#[cfg(not(feature = "docling-ml"))]
+const EMBEDDED_SCANNED_GUIDANCE: &str =
+    "build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX";
+
 pub fn convert_embedded_with_method(
     name: &str,
     data: &[u8],
@@ -620,7 +665,7 @@ pub fn convert_embedded_with_method(
     let converter = converter.do_formula_enrichment(formula_enrichment);
     let result = converter.convert(source).map_err(|error| {
         anyhow::anyhow!(
-            "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the optional docling-ml build with OCR models."
+            "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the full Docling pipeline ({EMBEDDED_SCANNED_GUIDANCE})."
         )
     })?;
     // PDF pages carry page boxes and element provenance; pass the PDF page
@@ -635,7 +680,7 @@ pub fn convert_embedded_with_method(
         render_typed_markdown_with_method(&result.document, &page_sizes, parse_method);
     if content.trim().is_empty() {
         anyhow::bail!(
-            "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF; build RayRAG with the `docling-ml` feature and install the Docling OCR models, or upload a text-based PDF/DOCX."
+            "[Docling] produced no text for {name}. The file may be a scanned/image-only PDF or contain no typed sections for this parse method; {EMBEDDED_SCANNED_GUIDANCE}."
         );
     }
     Ok(DoclingOutput { content })
@@ -647,9 +692,12 @@ fn node_has_typed_markup(node: &::docling::Node) -> bool {
     use ::docling::Node;
     match node {
         Node::Table(_) | Node::Picture { .. } | Node::Chart { .. } => true,
-        Node::Group { children, .. }
-        | Node::TrackItem { children, .. }
-        | Node::PictureChildren(children) => children.iter().any(node_has_typed_markup),
+        Node::Group {
+            layer, children, ..
+        } => layer.is_none() && children.iter().any(node_has_typed_markup),
+        Node::TrackItem { children, .. } | Node::PictureChildren(children) => {
+            children.iter().any(node_has_typed_markup)
+        }
         Node::ScriptText { inner, .. }
         | Node::Commented { inner, .. }
         | Node::Located { inner, .. }
@@ -792,9 +840,18 @@ fn node_has_layout_provenance(node: &::docling::Node) -> bool {
     use ::docling::Node;
     match node {
         Node::PageInfo { .. } | Node::Located { .. } | Node::Prov { .. } => true,
-        Node::Group { children, .. }
-        | Node::TrackItem { children, .. }
-        | Node::PictureChildren(children) => children.iter().any(node_has_layout_provenance),
+        Node::Table(table) => table.location.is_some(),
+        Node::Chart { location, .. } => location.is_some(),
+        Node::Picture {
+            caption_location, ..
+        } => caption_location.is_some(),
+        Node::ListItem { location, layer, .. } => layer.is_none() && location.is_some(),
+        Node::Group {
+            layer, children, ..
+        } => layer.is_none() && children.iter().any(node_has_layout_provenance),
+        Node::TrackItem { children, .. } | Node::PictureChildren(children) => {
+            children.iter().any(node_has_layout_provenance)
+        }
         Node::ScriptText { inner, .. }
         | Node::Commented { inner, .. }
         | Node::Track { inner, .. } => node_has_layout_provenance(inner),
@@ -846,10 +903,35 @@ fn render_typed_markdown_with_method(
         parse_method,
         &mut blocks,
     );
-    if blocks.is_empty() {
+    // Typed callers use upstream `_transfer_to_sections`, which emits only
+    // the selected text/equation labels; falling back to the full Markdown
+    // export here would leak excluded code/caption/footnote blocks untyped.
+    if blocks.is_empty() && !typed_sections {
         document.export_to_markdown()
     } else {
         blocks.join("\n\n")
+    }
+}
+
+/// Upstream `_iter_doc_items` keeps only body text (`section_header`/`text`),
+/// list items and `formula` (as `equation`); code, captions, footnotes,
+/// checkbox items and other labels are excluded from sections.
+fn typed_layout_type(node: &::docling::Node) -> Option<&'static str> {
+    use ::docling::Node;
+    match node {
+        Node::Formula { .. } => Some("equation"),
+        Node::Heading { .. }
+        | Node::Paragraph { .. }
+        | Node::ListItem { .. }
+        | Node::InlineGroup { .. }
+        | Node::ListText { .. }
+        | Node::TextDump(_) => Some("text"),
+        Node::LabeledText { label, .. }
+            if matches!(label.as_str(), "text" | "section_header" | "list_item") =>
+        {
+            Some("text")
+        }
+        _ => None,
     }
 }
 
@@ -862,6 +944,10 @@ fn collect_markdown_blocks(
     blocks: &mut Vec<String>,
 ) {
     use ::docling::Node;
+    let typed_sections = matches!(
+        parse_method,
+        ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper
+    );
     let mut index = 0;
     while index < nodes.len() {
         match &nodes[index] {
@@ -927,21 +1013,29 @@ fn collect_markdown_blocks(
                 blocks.push(format!("<!--IMAGE_START-->\n{label}{tag}\n<!--IMAGE_END-->"));
                 index += 1;
             }
-            Node::Group { children, .. } => {
-                collect_markdown_blocks(
-                    children,
-                    document,
-                    layout,
-                    inherited_tag,
-                    parse_method,
-                    blocks,
-                );
+            Node::Group {
+                layer, children, ..
+            } => {
+                // Non-body layers (hidden spreadsheet sheets, site chrome)
+                // are omitted from Docling's Markdown export and from the
+                // upstream typed sections.
+                if layer.is_none() {
+                    collect_markdown_blocks(
+                        children,
+                        document,
+                        layout,
+                        inherited_tag,
+                        parse_method,
+                        blocks,
+                    );
+                }
                 index += 1;
             }
             Node::TrackItem {
                 caption, children, ..
             } => {
-                if let Some(caption) = caption
+                if !typed_sections
+                    && let Some(caption) = caption
                     .as_deref()
                     .map(str::trim)
                     .filter(|caption| !caption.is_empty())
@@ -1017,14 +1111,21 @@ fn collect_markdown_blocks(
                 while index < nodes.len() && matches!(nodes[index], Node::ListItem { .. }) {
                     index += 1;
                 }
+                let visible_items: Vec<&Node> = nodes[start..index]
+                    .iter()
+                    .filter(|node| matches!(node, Node::ListItem { layer: None, .. }))
+                    .collect();
+                if visible_items.is_empty() {
+                    continue;
+                }
                 let mut list_document = empty_like_document(document);
-                for node in &nodes[start..index] {
+                for node in visible_items.iter().copied() {
                     list_document.push(node.clone());
                 }
                 let markdown = list_document.export_to_markdown();
                 if !markdown.trim().is_empty() {
                     let mut tag = inherited_tag.unwrap_or_default().to_owned();
-                    for node in &nodes[start..index] {
+                    for node in visible_items.iter().copied() {
                         if let Node::ListItem {
                             location: Some(location),
                             ..
@@ -1055,6 +1156,11 @@ fn collect_markdown_blocks(
                 index += 1;
             }
             node => {
+                let layout_type = typed_layout_type(node);
+                if typed_sections && layout_type.is_none() {
+                    index += 1;
+                    continue;
+                }
                 let markdown = node_markdown(node, document);
                 if !markdown.trim().is_empty() {
                     let tag = inherited_tag
@@ -1066,14 +1172,9 @@ fn collect_markdown_blocks(
                             _ => None,
                         })
                         .unwrap_or_default();
-                    let layout_type = if matches!(node, Node::Formula { .. }) {
-                        "equation"
-                    } else {
-                        "text"
-                    };
                     blocks.push(format!(
                         "{}{}{tag}",
-                        typed_section_prefix(parse_method, layout_type),
+                        typed_section_prefix(parse_method, layout_type.unwrap_or("text")),
                         markdown.trim()
                     ));
                 }

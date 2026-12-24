@@ -589,6 +589,19 @@ fn convert_element(
                     .blocks
                     .push(format!("<!--TABLE_START-->\n{table}{tag}\n<!--TABLE_END-->"));
                 converted.tables += 1;
+            } else if !tag.is_empty() {
+                // Upstream `_transfer_from_json` keeps a table entry even when
+                // both HTML and text extraction are empty, carrying the
+                // cropped page region as its image. Keep a typed table
+                // section with the position tag and a `[Table]` placeholder
+                // (recognized by the pipeline's empty-table fallback) so the
+                // pipeline can crop the region from the rendered page and
+                // describe it with the tenant vision model. Without geometry
+                // there is no region to crop, so the empty table is skipped.
+                converted.blocks.push(format!(
+                    "<!--TABLE_START-->\n[Table]{tag}\n<!--TABLE_END-->"
+                ));
+                converted.tables += 1;
             }
         }
         "image" | "picture" | "figure" => {

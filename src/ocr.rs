@@ -358,7 +358,8 @@ impl OcrClient {
     /// Run OCR on raw image bytes (jpg/png).
     /// Returns extracted text.
     pub async fn ocr(&self, image_bytes: &[u8]) -> Result<String> {
-        self.ocr_file("image.png", image_bytes).await
+        self.ocr_file(image_upload_name(image_bytes), image_bytes)
+            .await
     }
 
     /// Run OCR with a stable upload filename. PaddleOCR accepts PDFs and
@@ -810,13 +811,37 @@ pub fn supports_ocr(mime_type: &str) -> bool {
     matches!(
         mime_type,
         "image/png"
+            | "image/apng"
             | "image/jpeg"
             | "image/jpg"
             | "image/gif"
             | "image/webp"
             | "image/bmp"
             | "image/tiff"
+            | "image/x-icon"
+            | "image/x-tga"
     )
+}
+
+/// Best-effort upload filename for callers that only hold image bytes;
+/// PaddleOCR/DeepSeek inspect the extension, and upstream picture.py passes
+/// the real suffix through a NamedTemporaryFile.
+fn image_upload_name(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image.png"
+    } else if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        "image.jpg"
+    } else if data.len() >= 6 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        "image.gif"
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image.webp"
+    } else if data.len() >= 2 && data[0] == b'B' && data[1] == b'M' {
+        "image.bmp"
+    } else if data.len() >= 4 && (&data[0..4] == b"II*\0" || &data[0..4] == b"MM\0*") {
+        "image.tiff"
+    } else {
+        "image.png"
+    }
 }
 
 fn is_pdf(file_name: &str, data: &[u8]) -> bool {

@@ -1202,6 +1202,7 @@ fn vertex_token_cache() -> &'static Mutex<HashMap<String, CachedVertexToken>> {
 /// signature.
 const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 const THOUGHT_SIGNATURE_CACHE_LIMIT: usize = 8192;
+const TOOL_REASONING_CACHE_LIMIT: usize = 8192;
 
 /// `ToolCall` is shared with every provider and with callers that construct it
 /// directly, so the provider-specific signature is kept beside the response
@@ -1219,7 +1220,7 @@ fn thought_signature_cache() -> &'static Mutex<ThoughtSignatureCache> {
     CACHE.get_or_init(|| Mutex::new(ThoughtSignatureCache::default()))
 }
 
-fn thought_signature_key(id: &str, name: &str, arguments: &str) -> String {
+fn tool_call_cache_key(id: &str, name: &str, arguments: &str) -> String {
     format!("{id}\u{0}{name}\u{0}{arguments}")
 }
 
@@ -1227,7 +1228,7 @@ fn remember_thought_signature(id: &str, name: &str, arguments: &str, signature: 
     if id.is_empty() || name.is_empty() || signature.is_empty() {
         return;
     }
-    let key = thought_signature_key(id, name, arguments);
+    let key = tool_call_cache_key(id, name, arguments);
     if let Ok(mut cache) = thought_signature_cache().lock() {
         if cache
             .values
@@ -1248,8 +1249,57 @@ fn thought_signature_for_call(call: &ToolCall) -> Option<String> {
     if call.id.is_empty() || call.function.name.is_empty() {
         return None;
     }
-    let key = thought_signature_key(&call.id, &call.function.name, &call.function.arguments);
+    let key = tool_call_cache_key(&call.id, &call.function.name, &call.function.arguments);
     thought_signature_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.values.get(&key).cloned())
+}
+
+/// DeepSeek thinking mode with tool calls requires the assistant
+/// `reasoning_content` to be replayed in later tool rounds (upstream
+/// `LiteLLMBase._need_reasoning_content_back`). `ToolChatMessage` is shared
+/// with every provider and constructed by callers that do not carry provider
+/// metadata, so the reasoning is cached beside the response keyed by the call
+/// identity plus function payload, like the Gemini thought signature.
+#[derive(Default)]
+struct ToolReasoningCache {
+    values: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+fn tool_reasoning_cache() -> &'static Mutex<ToolReasoningCache> {
+    static CACHE: std::sync::OnceLock<Mutex<ToolReasoningCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ToolReasoningCache::default()))
+}
+
+fn remember_tool_reasoning(id: &str, name: &str, arguments: &str, reasoning: &str) {
+    if id.is_empty() || reasoning.is_empty() {
+        return;
+    }
+    let key = tool_call_cache_key(id, name, arguments);
+    if let Ok(mut cache) = tool_reasoning_cache().lock() {
+        if cache
+            .values
+            .insert(key.clone(), reasoning.to_string())
+            .is_none()
+        {
+            cache.order.push_back(key);
+            while cache.order.len() > TOOL_REASONING_CACHE_LIMIT {
+                if let Some(expired) = cache.order.pop_front() {
+                    cache.values.remove(&expired);
+                }
+            }
+        }
+    }
+}
+
+fn tool_reasoning_for_call(call: &ToolCall) -> Option<String> {
+    if call.id.is_empty() {
+        return None;
+    }
+    let key = tool_call_cache_key(&call.id, &call.function.name, &call.function.arguments);
+    tool_reasoning_cache()
         .lock()
         .ok()
         .and_then(|cache| cache.values.get(&key).cloned())
@@ -3044,10 +3094,13 @@ pub(crate) fn replicate_predictions_endpoint(base: &str, model: &str) -> (String
 
 /// RAGFlow `ReplicateChat` input shape: the first system message becomes
 /// `system_prompt`, the last five non-system turns become `role:content` lines
-/// in `prompt`, plus the generation parameters.
+/// in `prompt`, plus the generation parameters. Both upstream streaming
+/// methods delete `max_tokens` from `gen_conf` before posting the prediction,
+/// so `stream` omits it while non-streaming keeps it.
 fn build_replicate_input(
     messages: &[ChatMessage],
     generation: GenerationParams,
+    stream: bool,
 ) -> serde_json::Value {
     let mut system_parts: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
@@ -3070,13 +3123,16 @@ fn build_replicate_input(
     }
     let skip = lines.len().saturating_sub(5);
     let prompt = lines[skip..].join("\n");
-    serde_json::json!({
+    let mut input = serde_json::json!({
         "system_prompt": system_parts.join("\n\n"),
         "prompt": prompt,
-        "max_tokens": generation.max_tokens,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
-    })
+    });
+    if !stream {
+        input["max_tokens"] = serde_json::json!(generation.max_tokens);
+    }
+    input
 }
 
 pub(crate) fn replicate_error_message(status: reqwest::StatusCode, raw: &str) -> anyhow::Error {
@@ -3157,6 +3213,19 @@ pub(crate) fn chat_endpoint_for(
     model: &str,
     api_key: &str,
 ) -> (String, Option<(&'static str, String)>) {
+    chat_endpoint_for_provider(api_base, model, api_key, None)
+}
+
+/// [`chat_endpoint_for`] with provider context. MiniMax appends its `GroupId`
+/// query parameter whenever the provider is MiniMax, even when the instance
+/// uses a custom proxy base that does not contain "minimax" (upstream
+/// `LiteLLMBase._construct_completion_args`).
+fn chat_endpoint_for_provider(
+    api_base: &str,
+    model: &str,
+    api_key: &str,
+    provider: Option<&str>,
+) -> (String, Option<(&'static str, String)>) {
     if crate::azure_openai::is_azure_base(api_base) {
         let (url, header, value) = crate::azure_openai::chat_endpoint(api_base, model, api_key);
         return (url, Some((header, value)));
@@ -3171,7 +3240,11 @@ pub(crate) fn chat_endpoint_for(
         return (format!("{origin}/compatibility/v1/chat/completions"), None);
     }
     let mut url = chat_completions_url(api_base);
-    if lower.contains("minimax")
+    let provider_is_minimax = provider
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("minimax");
+    if (lower.contains("minimax") || provider_is_minimax)
         && let Some(group_id) = minimax_group_id(api_key)
     {
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -4658,7 +4731,7 @@ impl LlmClient {
         messages: &[ChatMessage],
         generation: GenerationParams,
     ) -> Result<ChatCompletion> {
-        let input = build_replicate_input(messages, generation);
+        let input = build_replicate_input(messages, generation, false);
         let prediction = self.replicate_create_prediction(&input).await?;
         let prediction = self.replicate_wait_prediction(prediction).await?;
         let content = replicate_output_text(&prediction)?;
@@ -4678,7 +4751,7 @@ impl LlmClient {
         on_chunk: &mut F,
     ) -> Result<String> {
         use futures_util::StreamExt;
-        let input = build_replicate_input(messages, generation);
+        let input = build_replicate_input(messages, generation, true);
         let prediction = self.replicate_create_prediction(&input).await?;
         if prediction.get("status").and_then(serde_json::Value::as_str) == Some("succeeded") {
             let text = replicate_output_text(&prediction)?;
@@ -6267,10 +6340,11 @@ impl LlmClient {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
-        let (url, azure_auth) = chat_endpoint_for(
+        let (url, azure_auth) = chat_endpoint_for_provider(
             &self.config.api_base,
             &self.config.model,
             &self.config.api_key,
+            self.config.provider.as_deref(),
         );
         let token = provider_bearer_token(
             self.config.provider.as_deref(),
@@ -6546,7 +6620,7 @@ impl LlmClient {
         }
         let mut public_messages = messages
             .iter()
-            .map(openai_tool_history_message)
+            .map(|message| openai_tool_history_message_for_config(&self.config, message))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if is_gemini_openai_endpoint(self.config.provider.as_deref(), &self.config.api_base)
             && gemini_requires_thought_signature(&self.config.model)
@@ -6597,10 +6671,11 @@ impl LlmClient {
         settings: LlmRetrySettings,
     ) -> Result<serde_json::Value> {
         ensure_mws_token(&self.config.api_base, &self.config.api_key)?;
-        let (url, azure_auth) = chat_endpoint_for(
+        let (url, azure_auth) = chat_endpoint_for_provider(
             &self.config.api_base,
             &self.config.model,
             &self.config.api_key,
+            self.config.provider.as_deref(),
         );
         let provider = self.config.provider.as_deref();
         let api_base = self.config.api_base.as_str();
@@ -6876,6 +6951,18 @@ fn build_chat_request_body(
     messages: Vec<serde_json::Value>,
     generation: GenerationParams,
 ) -> serde_json::Value {
+    // Upstream `MWSChat._request_body`: the documented request carries only
+    // model/messages plus temperature and `max_completion_tokens`. It does not
+    // run the shared model-family policy or request-context `user` injection,
+    // so return that strict envelope before any of those fields are added.
+    if crate::mws::mws_endpoint_if_project(&config.api_base, "openai/v1").is_some() {
+        return serde_json::json!({
+            "model": config.model,
+            "messages": messages,
+            "temperature": generation.temperature,
+            "max_completion_tokens": generation.max_tokens,
+        });
+    }
     let model = config.model.as_str();
     let mut body = serde_json::json!({
         "model": model,
@@ -7048,23 +7135,6 @@ fn build_chat_request_body(
             Some(serde_json::Value::Array(existing)) => existing.push(tool),
             _ => body["tools"] = serde_json::Value::Array(vec![tool]),
         }
-    }
-    // Upstream MWSChat sends a strict body: only temperature and
-    // max_completion_tokens alongside model/messages.
-    if crate::mws::mws_endpoint_if_project(&config.api_base, "openai/v1").is_some() {
-        if let Some(object) = body.as_object_mut() {
-            for key in [
-                "top_p",
-                "frequency_penalty",
-                "presence_penalty",
-                "max_tokens",
-                "max_completion_tokens",
-                "n",
-            ] {
-                object.remove(key);
-            }
-        }
-        body["max_completion_tokens"] = serde_json::json!(generation.max_tokens);
     }
     inject_current_llm_user(&mut body);
     body
@@ -7349,6 +7419,49 @@ fn openai_tool_history_message(message: &ToolChatMessage) -> Result<serde_json::
     Ok(value)
 }
 
+/// Upstream `LiteLLMBase._need_reasoning_content_back`: only DeepSeek's
+/// thinking mode requires the assistant `reasoning_content` back in the next
+/// tool round. Other providers must not receive the extra field.
+fn provider_replays_reasoning_content(config: &LlmConfig) -> bool {
+    config
+        .provider
+        .as_deref()
+        .is_some_and(|provider| provider.to_ascii_lowercase().contains("deepseek"))
+        || is_deepseek_endpoint(&config.api_base)
+}
+
+/// Re-attach the cached DeepSeek reasoning to an assistant tool-call message
+/// when building the next tool round's history.
+fn openai_tool_history_message_for_config(
+    config: &LlmConfig,
+    message: &ToolChatMessage,
+) -> Result<serde_json::Value> {
+    let mut value = openai_tool_history_message(message)?;
+    if provider_replays_reasoning_content(config)
+        && message.role.trim().eq_ignore_ascii_case("assistant")
+        && !message.tool_calls.is_empty()
+        && value.get("reasoning_content").is_none()
+        && let Some(reasoning) = message.tool_calls.iter().find_map(tool_reasoning_for_call)
+    {
+        value["reasoning_content"] = serde_json::Value::String(reasoning);
+    }
+    Ok(value)
+}
+
+fn remember_openai_tool_reasoning(tool_calls: &[ToolCall], reasoning: Option<&str>) {
+    let Some(reasoning) = reasoning.filter(|value| !value.is_empty()) else {
+        return;
+    };
+    for call in tool_calls {
+        remember_tool_reasoning(
+            &call.id,
+            &call.function.name,
+            &call.function.arguments,
+            reasoning,
+        );
+    }
+}
+
 fn remember_openai_tool_thought_signatures(
     raw_tool_calls: Option<&serde_json::Value>,
     tool_calls: &[ToolCall],
@@ -7470,17 +7583,19 @@ fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
         content = CONTENT_REFUSAL_MESSAGE.to_string();
     }
     // Same <think> prefix contract as async_chat_with_tools: reasoning is only
-    // attached when the model made no tool calls.
+    // attached to the answer when the model made no tool calls; with tool calls
+    // it is replayed on the assistant tool-call history for DeepSeek instead.
+    let reasoning = message
+        .get("reasoning_content")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| message.get("reasoning").and_then(serde_json::Value::as_str))
+        .filter(|value| !value.is_empty());
     let has_tool_calls = message
         .get("tool_calls")
         .filter(|value| !value.is_null())
         .is_some_and(|value| !value.as_array().is_none_or(|calls| calls.is_empty()));
     if !has_tool_calls
-        && let Some(reasoning) = message
-            .get("reasoning_content")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| message.get("reasoning").and_then(serde_json::Value::as_str))
-            .filter(|value| !value.is_empty())
+        && let Some(reasoning) = reasoning
     {
         content = format!("<think>{reasoning}</think>") + &content;
     }
@@ -7498,6 +7613,7 @@ fn parse_openai_tool_chat_completion(json: &serde_json::Value) -> Result<ToolCha
         .transpose()?
         .unwrap_or_default();
     remember_openai_tool_thought_signatures(raw_tool_calls, &tool_calls);
+    remember_openai_tool_reasoning(&tool_calls, reasoning);
     Ok(ToolChatCompletion {
         content,
         tool_calls,

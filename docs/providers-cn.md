@@ -2,7 +2,7 @@
 
 RayRAG 的模型接入统一走 OpenAI 兼容协议：
 
-- **LLM / 视觉**：配置里 `model@provider`（如 `Qwen/Qwen2.5-VL-7B-Instruct@SILICONFLOW`），提供商目录在 `src/data/providers/llm_factories.json`（73 提供商 / 1008 模型，含类型标签 `t`：chat / embedding / rerank / image2text / tts / speech2text）。
+- **LLM / 视觉**：配置里 `model@provider`（如 `Qwen/Qwen2.5-VL-7B-Instruct@SILICONFLOW`），提供商目录在 `src/data/providers/llm_factories.json`（73 提供商 / 1008 个模型，按模型名去重；含类型标签 `t`：chat / embedding / rerank / image2text / tts / speech2text）。
 - **Embedding**：环境变量 `EMBED_API_BASE` + `EMBED_API_KEY` + `EMBED_MODEL`（OpenAI 兼容 `/embeddings`）。
 - **Rerank**：环境变量 `RERANK_API_BASE` + `RERANK_API_KEY` + `RERANK_MODEL`（OpenAI 兼容 `/rerank`）。
 - 本机 GPU（llama.cpp 已实测 8/8）优先：
@@ -45,10 +45,10 @@ RayRAG 的模型接入统一走 OpenAI 兼容协议：
 ## 四、Chat / 推理推荐（LLM 工厂 chat 类型，国内直连）
 
 - **DeepSeek**：`https://api.deepseek.com/v1`（`deepseek-flash` / `deepseek-v4-flash` / `deepseek-v4-pro`；兼容 `deepseek-chat` / `deepseek-reasoner`；`deepseek-flash` 支持内置联网搜索、读链接、安全校验与图片输入）
-- **硅基流动**：`Qwen/Qwen3-...`、`deepseek-ai/DeepSeek-V3` 等 66 模型
-- **通义**：`qwen3-*` 系列 61 模型
-- **智谱**：`glm-4.5` 等 21 模型
-- **月之暗面**：`kimi-*` 15 模型
+- **硅基流动**：`Qwen/Qwen3-...`、`deepseek-ai/DeepSeek-V3` 等 71 个模型
+- **通义**：`qwen3-*` 系列 132 个模型
+- **智谱**：`glm-4.5` 等 25 个模型
+- **月之暗面**：`kimi-*` 等 18 个模型
 - **MiniMax**：`https://api.minimaxi.com/v1`（国内版用 `https://api.minimax.chat/v1`）
 
 ## 五、外网工具的国内替代（agent/tools 对照）

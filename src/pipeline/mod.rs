@@ -702,7 +702,14 @@ impl Pipeline {
                 .map_err(|error| {
                     anyhow::anyhow!("OpenDataLoader parsing failed for {name}: {error}. {guidance}")
                 })?;
-            let mut document = parser::new_document(name, output.content, mime, data.len());
+            // Render-page crops + tenant vision descriptions for image blocks
+            // and empty tables (the OpenDataLoader adapter emits `[Table]`
+            // placeholders for tables with no extracted HTML/text). Missing
+            // Ghostscript or a vision model keeps the caption/placeholder.
+            let content = self
+                .enrich_pdf_image_sections(name, data, output.content)
+                .await;
+            let mut document = parser::new_document(name, content, mime, data.len());
             document.metadata.insert(
                 crate::chunk::RAGFLOW_POSITION_TAGS_METADATA.to_string(),
                 "true".to_string(),
@@ -1068,8 +1075,8 @@ impl Pipeline {
     /// remote backends emit `<!--IMAGE_START-->` sections carrying position
     /// tags; this fills in the crop + description step. Local rendering needs
     /// Ghostscript (`gs`). It is best-effort: a missing renderer, a failed
-    /// render or a vision error logs a warning and keeps the caption-only
-    /// section, mirroring upstream `_describe_image`.
+    /// render, a missing tenant vision model or a vision error logs a warning
+    /// and keeps the caption-only section, mirroring upstream `_describe_image`.
     async fn enrich_pdf_image_sections(&self, name: &str, pdf: &[u8], content: String) -> String {
         let renderer = crate::parser::pdf_render::PdfRenderer::from_env();
         self.enrich_pdf_image_sections_with(name, pdf, content, &renderer)
@@ -1083,13 +1090,11 @@ impl Pipeline {
         content: String,
         renderer: &crate::parser::pdf_render::PdfRenderer,
     ) -> String {
-        let Some(vision) = self.vision.as_ref() else {
-            return content;
-        };
         // Images always need local cropping + description. Empty table
-        // sections (Docling `cropout_docling_table` fallback) use the same
-        // rendered-page crop so an unreadable table still yields retrievable
-        // text instead of being dropped.
+        // sections (Docling `cropout_docling_table` fallback; OpenDataLoader
+        // `[Table]` placeholders) use the same rendered-page crop so an
+        // unreadable table still yields retrievable text instead of being
+        // dropped.
         let mut sections: Vec<(PdfMediaKind, usize, crate::parser::pdf_render::TagPosition)> =
             image_section_positions(&content)
                 .into_iter()
@@ -1114,6 +1119,13 @@ impl Pipeline {
         if sections.is_empty() {
             return content;
         }
+        let Some(vision) = self.vision.as_ref() else {
+            tracing::warn!(
+                %name,
+                "No tenant vision (image-to-text) model is configured; keeping PDF image captions and table placeholders without crops or descriptions. Configure the default vision model in Models to enable PDF figure/empty-table descriptions."
+            );
+            return content;
+        };
         let page_count = match crate::parser::pdf_render::page_count(pdf) {
             Ok(page_count) => page_count,
             Err(error) => {

@@ -383,6 +383,37 @@ fn base_has_version_segment(base_url: &str) -> bool {
     })
 }
 
+/// Upstream HuggingfaceRerank: add `http://` when the base has no scheme and
+/// append `/rerank` only when it is not already an endpoint.
+fn huggingface_rerank_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let base = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if base.ends_with("/rerank") {
+        base
+    } else {
+        format!("{base}/rerank")
+    }
+}
+
+/// Upstream XInferenceRerank resolves any base without `/rerank` to the
+/// origin's `/v1/rerank` (via `urljoin(base, "/v1/rerank")`).
+fn xinference_rerank_endpoint(base_url: &str) -> String {
+    if base_url.to_ascii_lowercase().contains("/rerank") {
+        return base_url.to_string();
+    }
+    match base_url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            format!("{scheme}://{host}/v1/rerank")
+        }
+        None => format!("{}/v1/rerank", base_url.trim_end_matches('/')),
+    }
+}
+
 /// Upstream LocalAIRerank keeps a full /rerank endpoint, otherwise
 /// urljoin(base_url, "/rerank") replaces the base path with /rerank.
 fn localai_rerank_endpoint(base_url: &str) -> String {
@@ -459,6 +490,45 @@ impl RemoteReranker {
         self
     }
 
+    fn normalized_provider(&self) -> String {
+        self.provider
+            .as_deref()
+            .map(crate::providers::normalize_provider_name)
+            .unwrap_or_default()
+    }
+
+    /// Upstream provider classes that do not read a token count from the
+    /// response compute one locally (`num_tokens_from_string` over the query
+    /// and/or documents). Returns `Some(include_query)` when such a local
+    /// fallback applies, or `None` when the provider reports usage itself
+    /// (Voyage, SiliconFlow, BaiduYiyan, 302.AI, DashScope) and should report 0
+    /// rather than a locally estimated count.
+    fn local_usage_includes_query(&self, protocol: RerankProtocol) -> Option<bool> {
+        let provider = self.normalized_provider();
+        let base = self.base_url.to_ascii_lowercase();
+        match protocol {
+            RerankProtocol::Nvidia | RerankProtocol::Cohere | RerankProtocol::Mws => Some(true),
+            RerankProtocol::OpenAi => {
+                let jina_family = matches!(
+                    provider.as_str(),
+                    "jina" | "greenpt" | "novitaai" | "giteeai" | "jiekouai"
+                ) || base.contains("jina.ai")
+                    || base.contains("greenpt.ai")
+                    || base.contains("novita.ai")
+                    || base.contains("moark.com")
+                    || base.contains("jiekou.ai");
+                if jina_family {
+                    Some(true)
+                } else if provider == "302ai" || base.contains("302.ai") {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn protocol(&self) -> RerankProtocol {
         // A Bedrock JSON key is unambiguous: `auth_mode`/`bedrock_*` fields are
         // part of upstream `BedrockRerank`'s key protocol.
@@ -481,48 +551,45 @@ impl RemoteReranker {
         {
             return RerankProtocol::Baidu;
         }
-        if self.base_url.to_ascii_lowercase().contains("siliconflow") {
+        let provider = self.normalized_provider();
+        let base = self.base_url.to_ascii_lowercase();
+        if base.contains("siliconflow") || provider.starts_with("siliconflow") {
             return RerankProtocol::SiliconFlow;
         }
         // An MWS project root (`/projects/<project>`) is unambiguous; upstream
         // `MWSRerank` addresses `/cohere/v2/rerank` under it.
-        if crate::mws::normalize_mws_project_url(Some(&self.base_url)).is_ok() {
+        if provider == "mws"
+            || crate::mws::normalize_mws_project_url(Some(&self.base_url)).is_ok()
+        {
             return RerankProtocol::Mws;
         }
-        let base = self.base_url.to_ascii_lowercase();
         // Upstream CoHereRerank always requests `return_documents=False`; Cohere
         // hosts (including the /compatibility/v1 base) and the Cohere factory use
         // that payload.
         if base.contains("cohere.com")
-            || self
-                .provider
-                .as_deref()
-                .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("Cohere"))
+            || provider == "cohere"
+            || provider == "vllm"
         {
             return RerankProtocol::Cohere;
         }
         // DashScope (Tongyi) rerank uses the native TextReRank REST API rather
         // than an OpenAI-compatible /rerank endpoint.
-        if base.contains("dashscope") || base.contains("/services/rerank/") {
+        if base.contains("dashscope")
+            || base.contains("/services/rerank/")
+            || provider == "tongyiqianwen"
+            || provider == "dashscope"
+        {
             return RerankProtocol::DashScope;
         }
         // Voyage AI names the coverage parameter `top_k`; `top_n` is ignored or
         // rejected, so it gets its own body shape.
-        if base.contains("voyageai.com") {
+        if base.contains("voyageai.com") || provider == "voyageai" {
             return RerankProtocol::Voyage;
         }
-        if self
-            .provider
-            .as_deref()
-            .is_some_and(|provider| provider.to_ascii_lowercase().contains("huggingface"))
-        {
+        if provider.contains("huggingface") {
             return RerankProtocol::HuggingFace;
         }
-        if self
-            .provider
-            .as_deref()
-            .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("Xinference"))
-        {
+        if provider == "xinference" {
             return RerankProtocol::Xinference;
         }
         let model = self
@@ -534,10 +601,7 @@ impl RemoteReranker {
             || base.contains("/retrieval/nvidia")
             || model.starts_with("nvidia/")
             || model.starts_with("nv-")
-            || self
-                .provider
-                .as_deref()
-                .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("NVIDIA"))
+            || provider == "nvidia"
         {
             RerankProtocol::Nvidia
         } else {
@@ -595,15 +659,26 @@ impl RemoteReranker {
                 None => String::new(),
             };
         }
+        if self.protocol() == RerankProtocol::HuggingFace {
+            return huggingface_rerank_endpoint(&self.base_url);
+        }
+        if self.protocol() == RerankProtocol::Xinference {
+            return xinference_rerank_endpoint(&self.base_url);
+        }
+        if self.protocol() == RerankProtocol::SiliconFlow {
+            let base = self.base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return "https://api.siliconflow.cn/v1/rerank".to_string();
+            }
+            if base.to_ascii_lowercase().contains("/rerank") {
+                return base.to_string();
+            }
+            return format!("{base}/rerank");
+        }
         if self.base_url.ends_with("/rerank") {
             return self.base_url.clone();
         }
-        let provider = self
-            .provider
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let provider = self.normalized_provider();
         let lower_base = self.base_url.to_ascii_lowercase();
         // Upstream GiteeRerank defaults to the Moark endpoint while the
         // shared GiteeAI provider preset base still points at ai.gitee.com.
@@ -621,14 +696,10 @@ impl RemoteReranker {
         {
             return format!("{}/rerank", self.base_url.trim_end_matches('/'));
         }
-        if self.protocol() == RerankProtocol::HuggingFace {
-            // Upstream HuggingfaceRerank appends "/rerank" directly to the base.
-            return format!("{}/rerank", self.base_url);
-        }
         // Upstream NewAPIRerank builds `urljoin(base + "/", "rerank")`: a
         // bare-root base targets `/rerank` (no implicit `/v1`), while base
         // paths such as `/v1` are preserved (`/v1/rerank`).
-        if crate::providers::normalize_provider_name(&provider) == "newapi" {
+        if provider == "newapi" {
             if lower_base.contains("/rerank") {
                 return self.base_url.clone();
             }
@@ -638,7 +709,10 @@ impl RemoteReranker {
         // `OpenAI-API-Compatible` base targets `/rerank` (no implicit `/v1`),
         // versioned or custom bases keep their path (`/v1/rerank`), and a full
         // `/rerank` endpoint is kept as configured.
-        if crate::providers::normalize_provider_name(&provider) == "openaiapicompatible" {
+        if matches!(
+            provider.as_str(),
+            "openaiapicompatible" | "futurmix" | "ragcon"
+        ) {
             if lower_base.contains("/rerank") {
                 return self.base_url.clone();
             }
@@ -700,6 +774,8 @@ impl RemoteReranker {
     /// HuggingFace TEI rerank (upstream `HuggingfaceRerank`): batches of 8,
     /// body `{query, texts, raw_scores: false, truncate: false}`, response is a
     /// bare array `[{index, score}]`; missing entries keep score 0.0.
+    /// Upstream posts without an Authorization header, catches per-batch
+    /// failures and raises the last one after every batch was attempted.
     async fn huggingface_rerank(
         &self,
         query: &str,
@@ -708,47 +784,23 @@ impl RemoteReranker {
     ) -> Result<Vec<(usize, f32)>> {
         let url = self.endpoint();
         let mut scores = vec![0.0_f32; documents.len()];
+        let mut last_error: Option<anyhow::Error> = None;
         for (offset, batch) in documents.chunks(8).enumerate() {
-            let body = serde_json::json!({
-                "query": query,
-                "texts": batch,
-                "raw_scores": false,
-                "truncate": false,
-            });
-            let mut req = self.client.post(&url).json(&body);
-            if let Some(ref key) = self.api_key {
-                req = req.bearer_auth(key);
+            let batch_number = offset / 8 + 1;
+            match self
+                .huggingface_rerank_batch(&url, query, batch, batch_number)
+                .await
+            {
+                Ok(batch_scores) => {
+                    for (index, score) in batch_scores.into_iter().enumerate() {
+                        scores[offset + index] = score;
+                    }
+                }
+                Err(error) => last_error = Some(error),
             }
-            let resp = req.send().await.map_err(|error| {
-                anyhow::anyhow!(
-                    "HuggingFace rerank batch {} request failed: {}. {RERANKER_GUIDANCE}",
-                    offset / 8 + 1,
-                    error.without_url()
-                )
-            })?;
-            let status = resp.status();
-            let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
-                resp,
-                crate::common::cmd_timeout::body_limit_bytes(),
-                "HuggingFace rerank",
-            )
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "HuggingFace rerank batch {} response failed (HTTP {status}): {error}. {RERANKER_GUIDANCE}",
-                    offset / 8 + 1
-                )
-            })?;
-            if !status.is_success() {
-                anyhow::bail!(
-                    "HuggingFace rerank batch {} returned HTTP {status}: {json}. {RERANKER_GUIDANCE}",
-                    offset / 8 + 1
-                );
-            }
-            let batch_scores = parse_hf_rerank_batch(&json, batch.len())?;
-            for (index, score) in batch_scores.into_iter().enumerate() {
-                scores[offset + index] = score;
-            }
+        }
+        if let Some(error) = last_error {
+            return Err(error);
         }
         let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
         normalize_rerank_scores(&mut ranked);
@@ -760,6 +812,46 @@ impl RemoteReranker {
         });
         ranked.truncate(top_k.min(documents.len()));
         Ok(ranked)
+    }
+
+    async fn huggingface_rerank_batch(
+        &self,
+        url: &str,
+        query: &str,
+        batch: &[String],
+        batch_number: usize,
+    ) -> Result<Vec<f32>> {
+        let body = serde_json::json!({
+            "query": query,
+            "texts": batch,
+            "raw_scores": false,
+            "truncate": false,
+        });
+        // Upstream `HuggingfaceRerank.post` sends only Content-Type.
+        let resp = self.client.post(url).json(&body).send().await.map_err(|error| {
+            anyhow::anyhow!(
+                "HuggingFace rerank batch {batch_number} request failed: {}. {RERANKER_GUIDANCE}",
+                error.without_url()
+            )
+        })?;
+        let status = resp.status();
+        let json: serde_json::Value = crate::common::cmd_timeout::read_json_limited(
+            resp,
+            crate::common::cmd_timeout::body_limit_bytes(),
+            "HuggingFace rerank",
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "HuggingFace rerank batch {batch_number} response failed (HTTP {status}): {error}. {RERANKER_GUIDANCE}"
+            )
+        })?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "HuggingFace rerank batch {batch_number} returned HTTP {status}: {json}. {RERANKER_GUIDANCE}"
+            );
+        }
+        parse_hf_rerank_batch(&json, batch.len())
     }
 
     async fn baidu_access_token(&self, root: &str) -> Result<String> {
@@ -1128,7 +1220,8 @@ impl RemoteReranker {
         if protocol == RerankProtocol::Bedrock {
             return Ok(RerankOutcome {
                 ranked: self.bedrock_rerank(query, documents, top_k).await?,
-                usage: None,
+                // Upstream BedrockRerank counts query + documents locally.
+                usage: local_rerank_tokens(query, documents, true),
             });
         }
         if protocol == RerankProtocol::Baidu {
@@ -1137,24 +1230,18 @@ impl RemoteReranker {
         if protocol == RerankProtocol::HuggingFace {
             return Ok(RerankOutcome {
                 ranked: self.huggingface_rerank(query, documents, top_k).await?,
-                usage: None,
+                // Upstream HuggingfaceRerank counts documents locally.
+                usage: local_rerank_tokens(query, documents, false),
             });
         }
-        let url = self.endpoint();
-        if protocol == RerankProtocol::Mws {
+        let url = if protocol == RerankProtocol::Mws {
+            // Upstream MWSRerank validates the bearer token and resolves the
+            // project root to `/cohere/v2/rerank` at construction time.
             crate::mws::require_mws_token(self.api_key.as_deref())?;
-        }
-        if protocol == RerankProtocol::DashScope
-            && self
-                .model
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        {
-            anyhow::bail!(
-                "DashScope/Tongyi rerank requires a model name (for example gte-rerank-v2 or qwen3-rerank). {RERANKER_GUIDANCE}"
-            );
-        }
+            crate::mws::mws_api_url(Some(&self.base_url), "cohere/v2/rerank")?
+        } else {
+            self.endpoint()
+        };
         let mut body = match protocol {
             RerankProtocol::OpenAi | RerankProtocol::Mws => serde_json::json!({
                 "query": query,
@@ -1180,7 +1267,15 @@ impl RemoteReranker {
                 "top_n": documents.len(),
             }),
             RerankProtocol::DashScope => {
-                let model = self.model.clone().unwrap_or_default();
+                // Upstream QWenRerank defaults an omitted/empty model to
+                // `gte-rerank-v2`.
+                let model = self
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or("gte-rerank-v2")
+                    .to_string();
                 // qwen3-rerank rejects `return_documents`; upstream omits it
                 // for that model family and sends false for gte-rerank-v2.
                 let mut parameters = serde_json::json!({"top_n": documents.len()});
@@ -1272,7 +1367,10 @@ impl RemoteReranker {
             anyhow::bail!("Reranker API error ({status}): {err_msg}. {RERANKER_GUIDANCE}");
         }
 
-        let usage = parse_rerank_usage(&json);
+        let usage = parse_rerank_usage(&json).or_else(|| {
+            self.local_usage_includes_query(protocol)
+                .and_then(|include_query| local_rerank_tokens(query, documents, include_query))
+        });
         let mut ranked = match protocol {
             RerankProtocol::OpenAi
             | RerankProtocol::Cohere
@@ -1605,6 +1703,16 @@ fn parse_rerank_usage(json: &serde_json::Value) -> Option<TokenUsage> {
     if prompt == 0
         && completion == 0
         && total == 0
+        && let Some(metadata) = json
+            .get("usage_metadata")
+            .or_else(|| json.get("usageMetadata"))
+            .filter(|value| value.is_object())
+    {
+        (prompt, completion, total) = rerank_usage_fields(metadata);
+    }
+    if prompt == 0
+        && completion == 0
+        && total == 0
         && let Some(billed) = json
             .pointer("/meta/billed_units")
             .filter(|value| value.is_object())
@@ -1617,6 +1725,33 @@ fn parse_rerank_usage(json: &serde_json::Value) -> Option<TokenUsage> {
         total_tokens: total,
     }
     .normalized()
+}
+
+/// Local token estimate matching upstream `num_tokens_from_string` fallbacks.
+/// `include_query` mirrors providers that count query + documents (Jina family,
+/// Cohere, MWS, NVIDIA, Bedrock) vs documents only (OpenAI-compatible/local
+/// adapters, HuggingFace, RAGcon, New API, GPUStack, XInference, LocalAI).
+fn local_rerank_tokens(
+    query: &str,
+    documents: &[String],
+    include_query: bool,
+) -> Option<TokenUsage> {
+    let mut total = if include_query {
+        crate::chunk::tokenizer::token_count(query) as u64
+    } else {
+        0
+    };
+    for document in documents {
+        total += crate::chunk::tokenizer::token_count(document) as u64;
+    }
+    if total == 0 {
+        return None;
+    }
+    Some(TokenUsage {
+        prompt_tokens: total,
+        completion_tokens: 0,
+        total_tokens: total,
+    })
 }
 
 fn parse_rerank_results(json: &serde_json::Value, expected: usize) -> Result<Vec<(usize, f32)>> {

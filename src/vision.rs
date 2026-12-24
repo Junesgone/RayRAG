@@ -38,6 +38,18 @@ Transcribe the content from the provided PDF page image into clean Markdown form
 > If you do not detect valid content in the image, return an empty string.
 "#;
 
+/// Frames preamble added by upstream CV `_describe_video_frame`.
+pub const VIDEO_FRAMES_PREFIX: &str = "The attached images are representative frames sampled from a video in chronological order. Summarize the visible video content based on these frames.";
+
+/// Upstream `_resolve_video_prompt` fallback when no video prompt is configured.
+pub const DEFAULT_VIDEO_PROMPT: &str = "Please summarize this video in proper sentences.";
+
+fn video_frame_prompt(prompt: &str) -> String {
+    let prompt = prompt.trim();
+    let prompt = if prompt.is_empty() { DEFAULT_VIDEO_PROMPT } else { prompt };
+    format!("{VIDEO_FRAMES_PREFIX}\n\n{prompt}")
+}
+
 /// Vision model client configuration.
 #[derive(Debug, Clone)]
 pub struct VisionConfig {
@@ -143,6 +155,8 @@ impl VisionClient {
         if images.is_empty() {
             anyhow::bail!("Vision request needs at least one image");
         }
+        let prompt = video_frame_prompt(prompt);
+        let prompt = prompt.as_str();
         if crate::llm::is_bedrock_chat_endpoint(&self.config.api_base, &self.config.api_key) {
             return self.post_bedrock(images, prompt).await;
         }

@@ -34,6 +34,8 @@ pub enum ProviderDialect {
     Mws,
     FunAsr,
     Hubris,
+    Bedrock,
+    BaiduYiyan,
     OpenAiCompatible,
 }
 
@@ -91,6 +93,12 @@ impl ProviderDialect {
         if matches(&["hubris"]) {
             return Some(Self::Hubris);
         }
+        if matches(&["bedrock"]) {
+            return Some(Self::Bedrock);
+        }
+        if matches(&["baiduyiyan", "qianfan", "baidu"]) {
+            return Some(Self::BaiduYiyan);
+        }
         None
     }
 
@@ -108,6 +116,8 @@ impl ProviderDialect {
             "lmstudio" => Self::LmStudio,
             "newapi" => Self::NewApi,
             "replicate" => Self::Replicate,
+            "bedrock" => Self::Bedrock,
+            "baiduyiyan" | "qianfan" | "baidu" => Self::BaiduYiyan,
             _ => match normalized_name.as_str() {
                 "volcengine" | "doubao" => Self::VolcEngine,
                 "ollama" => Self::Ollama,
@@ -118,6 +128,8 @@ impl ProviderDialect {
                 "lmstudio" => Self::LmStudio,
                 "newapi" => Self::NewApi,
                 "replicate" => Self::Replicate,
+                "bedrock" => Self::Bedrock,
+                "baiduyiyan" | "qianfan" | "baidu" => Self::BaiduYiyan,
                 _ => Self::OpenAiCompatible,
             },
         }
@@ -186,15 +198,7 @@ pub fn normalize_provider_api_key(
 ) -> Option<String> {
     // Explicitly configured key wins; otherwise consult the provider's
     // recommended environment variable (e.g. ZHIPU_API_KEY, DEEPSEEK_API_KEY).
-    let key = match api_key {
-        Some(key) if !key.trim().is_empty() => key.to_string(),
-        _ => {
-            let env_name = crate::providers::provider_api_key_env(provider_id, provider_name)?;
-            std::env::var(env_name)
-                .ok()
-                .filter(|key| !key.trim().is_empty())?
-        }
-    };
+    let key = raw_provider_api_key(provider_id, provider_name, api_key)?;
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
     let field = match dialect {
         ProviderDialect::VolcEngine => "ark_api_key",
@@ -205,6 +209,79 @@ pub fn normalize_provider_api_key(
         _ => return Some(key),
     };
     normalize_json_secret(&key, field)
+}
+
+/// Resolve the configured or environment-provided credential before any
+/// provider-specific JSON field extraction. Mirrors the common preamble of
+/// RAGFlow's provider model discovery (`Base._get_api_key` overrides).
+fn raw_provider_api_key(
+    provider_id: &str,
+    provider_name: &str,
+    api_key: Option<&str>,
+) -> Option<String> {
+    match api_key {
+        Some(key) if !key.trim().is_empty() => Some(key.to_string()),
+        _ => {
+            let env_name = crate::providers::provider_api_key_env(provider_id, provider_name)?;
+            std::env::var(env_name)
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+        }
+    }
+}
+
+/// Resolve a model-discovery credential the way `rag/llm/model_meta.py`
+/// subclasses do (Base._get_api_key, VolcEngine, OpenRouter, New API,
+/// Ollama/LocalAI). Inference keeps using `normalize_provider_api_key`, which
+/// deliberately preserves OpenRouter's full JSON object for provider_order
+/// routing and Google Cloud service-account payloads.
+fn resolve_discovery_api_key(dialect: ProviderDialect, raw: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|key| !key.trim().is_empty())?;
+    match dialect {
+        ProviderDialect::Bedrock => return Some(raw.to_string()),
+        ProviderDialect::BaiduYiyan => return None,
+        ProviderDialect::OpenRouter => {
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                return Some(raw.to_string());
+            };
+            let Some(object) = value.as_object() else {
+                return Some(raw.to_string());
+            };
+            return match object.get("api_key") {
+                Some(Value::String(key)) if !key.is_empty() => Some(key.clone()),
+                Some(value) if json_truthy(value) => Some(value.to_string()),
+                _ => Some(raw.to_string()),
+            };
+        }
+        ProviderDialect::NewApi | ProviderDialect::Replicate => {
+            return normalize_json_secret(raw, "api_key").filter(|key| !key.is_empty());
+        }
+        ProviderDialect::VolcEngine => {
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                return Some(raw.to_string());
+            };
+            let Some(object) = value.as_object() else {
+                return Some(raw.to_string());
+            };
+            return match object.get("ark_api_key") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(key)) => (!key.is_empty()).then(|| key.clone()),
+                Some(value) => Some(value.to_string()),
+            };
+        }
+        _ => {}
+    }
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return Some(raw.to_string());
+    };
+    let Some(object) = value.as_object() else {
+        return Some(raw.to_string());
+    };
+    match object.get("api_key") {
+        Some(Value::String(key)) if !key.is_empty() => Some(key.clone()),
+        Some(value) if json_truthy(value) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 pub fn deserialize_optional_api_key<'de, D>(
@@ -313,13 +390,27 @@ pub async fn discover_provider_models(
     static_models: &[String],
 ) -> Result<Vec<DiscoveredModel>> {
     let dialect = ProviderDialect::from_provider(provider_id, provider_name);
-    let normalized_key = normalize_provider_api_key(provider_id, provider_name, api_key);
+    let raw_key = raw_provider_api_key(provider_id, provider_name, api_key);
+    let normalized_key = resolve_discovery_api_key(dialect, raw_key.as_deref());
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()?;
 
+    if dialect == ProviderDialect::Bedrock {
+        // Upstream `provider_api_service.list_provider_models`: Bedrock only
+        // fetches foundation models when the credential is a Bedrock API key
+        // JSON config; other auth modes fall back to configured static models.
+        return discover_bedrock_provider_models(
+            &client,
+            raw_key.as_deref(),
+            static_models,
+        )
+        .await;
+    }
+
     let remote = match dialect {
+        ProviderDialect::BaiduYiyan => qianfan_discovered_models(),
         ProviderDialect::Ollama | ProviderDialect::LocalAi => {
             discover_ollama_models(
                 &client,
@@ -330,6 +421,7 @@ pub async fn discover_provider_models(
             .await?
         }
         ProviderDialect::Replicate => Vec::new(),
+        ProviderDialect::Bedrock => Vec::new(),
         _ => discover_http_models(&client, dialect, api_base, normalized_key.as_deref()).await?,
     };
 
@@ -347,6 +439,234 @@ pub async fn discover_provider_models(
         merged.insert(model.name.clone(), model);
     }
     Ok(merged.into_values().collect())
+}
+
+const BEDROCK_FOUNDATION_MODELS: &str = "foundation-models?byInferenceType=ON_DEMAND";
+
+fn bedrock_foundation_models_url(region: &str) -> String {
+    format!("https://bedrock.{region}.amazonaws.com/{BEDROCK_FOUNDATION_MODELS}")
+}
+
+fn bedrock_api_key_config(raw: Option<&str>) -> Option<serde_json::Map<String, Value>> {
+    let raw = raw?;
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let object = value.as_object()?;
+    if object.get("auth_mode").and_then(Value::as_str) != Some("bedrock_api_key") {
+        return None;
+    }
+    Some(object.clone())
+}
+
+fn validate_bedrock_discovery_config(
+    object: &serde_json::Map<String, Value>,
+) -> Result<(String, String)> {
+    let field = |name: &str| -> Option<String> {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let Some(api_key) = field("bedrock_api_key") else {
+        anyhow::bail!("Bedrock API key must be provided");
+    };
+    let Some(region) = field("bedrock_region") else {
+        anyhow::bail!("Bedrock region must be provided in the key");
+    };
+    if !crate::aws_sigv4::valid_region(&region) {
+        anyhow::bail!("Provided region_name '{region}' doesn't match a supported format.");
+    }
+    Ok((api_key, region))
+}
+
+fn parse_bedrock_models(raw: &Value) -> Vec<DiscoveredModel> {
+    let Some(summaries) = raw.get("modelSummaries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for summary in summaries {
+        let Some(summary) = summary.as_object() else {
+            continue;
+        };
+        let Some(model_id) = summary
+            .get("modelId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let input_modalities = string_array(summary.get("inputModalities"));
+        let output_modalities = string_array(summary.get("outputModalities"));
+        let inference_types = string_array(summary.get("inferenceTypesSupported"));
+        let lifecycle_status = summary
+            .get("modelLifecycle")
+            .and_then(Value::as_object)
+            .and_then(|lifecycle| lifecycle.get("status"))
+            .and_then(Value::as_str);
+        if !input_modalities.contains(&"TEXT") || model_id.to_lowercase().contains("rerank") {
+            continue;
+        }
+        if !inference_types.is_empty() && !inference_types.contains(&"ON_DEMAND") {
+            continue;
+        }
+        if let Some(status) = lifecycle_status {
+            if !status.is_empty() && status != "ACTIVE" {
+                continue;
+            }
+        }
+        let model_types = if output_modalities.contains(&"EMBEDDING")
+            && (model_id.starts_with("amazon.titan-embed-text")
+                || model_id.starts_with("cohere.embed-"))
+        {
+            vec![ModelCapability::Embedding]
+        } else if output_modalities.contains(&"TEXT") {
+            let mut types = vec![ModelCapability::Chat];
+            if input_modalities.contains(&"IMAGE") {
+                types.push(ModelCapability::ImageToText);
+            }
+            types
+        } else {
+            continue;
+        };
+        models.push(DiscoveredModel {
+            name: model_id.to_string(),
+            model_types,
+            features: Vec::new(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            status: None,
+        });
+    }
+    models
+}
+
+async fn discover_bedrock_models(
+    client: &Client,
+    endpoint: &str,
+    region: &str,
+    api_key: &str,
+) -> Result<Vec<DiscoveredModel>> {
+    let response = client
+        .get(endpoint)
+        .timeout(Duration::from_secs(10))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to list models from Amazon Bedrock"))?;
+    if !response.status().is_success() {
+        anyhow::bail!("Failed to list models from Amazon Bedrock in region '{region}'");
+    }
+    let raw: Value = response
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to list models from Amazon Bedrock"))?;
+    let models = parse_bedrock_models(&raw);
+    if models.is_empty() {
+        anyhow::bail!("No Bedrock models were discovered");
+    }
+    Ok(models)
+}
+
+async fn discover_bedrock_provider_models(
+    client: &Client,
+    raw_key: Option<&str>,
+    static_models: &[String],
+) -> Result<Vec<DiscoveredModel>> {
+    let Some(config) = bedrock_api_key_config(raw_key) else {
+        let mut merged = BTreeMap::new();
+        for name in static_models {
+            let name = name.trim();
+            if !name.is_empty() {
+                merged.insert(
+                    name.to_string(),
+                    DiscoveredModel::inferred(name.to_string()),
+                );
+            }
+        }
+        return Ok(merged.into_values().collect());
+    };
+    let (api_key, region) = validate_bedrock_discovery_config(&config)?;
+    let endpoint = bedrock_foundation_models_url(&region);
+    discover_bedrock_models(client, &endpoint, &region, &api_key).await
+}
+
+/// Qianfan SDK v0.4.6 static catalog used by upstream `BaiduYiyan` discovery
+/// (`qianfan.ChatCompletion._real_base("1").models()` plus
+/// `qianfan.Embedding.models()`). Chat `max_input_tokens` come from
+/// `get_model_info`; absent values fall back to 8192 like the upstream loop.
+const QIANFAN_CHAT_MODELS: &[(&str, u64)] = &[
+    ("ERNIE-4.0-8K-Latest", 5120),
+    ("ERNIE-4.0-8K-0613", 5120),
+    ("ERNIE-4.0-Turbo-8K", 5120),
+    ("ERNIE-Lite-AppBuilder-8K-0614", 7168),
+    ("ERNIE-3.5-8K-0701", 5120),
+    ("ERNIE-3.5-8K-0613", 5120),
+    ("ERNIE-Lite-8K-0922", 7168),
+    ("ERNIE-Lite-8K-0308", 7168),
+    ("ERNIE-Lite-V", 7168),
+    ("ERNIE-3.5-8K", 5120),
+    ("ERNIE-4.0-8K", 5120),
+    ("ERNIE-4.0-8K-0329", 5120),
+    ("ERNIE-4.0-8K-0104", 5120),
+    ("ERNIE-4.0-8K-Preview-0518", 5120),
+    ("ERNIE-4.0-8K-preview", 5120),
+    ("ERNIE-3.5-128K", 126976),
+    ("ERNIE-3.5-8K-preview", 5120),
+    ("ERNIE-3.5-8K-0205", 5120),
+    ("ERNIE-3.5-8K-0329", 2048),
+    ("ERNIE-Speed-8K", 7168),
+    ("ERNIE-Speed-128K", 126976),
+    ("ERNIE Speed-AppBuilder", 7168),
+    ("ERNIE-Tiny-8K", 6144),
+    ("ERNIE-Novel-8K", 6144),
+    ("ERNIE-Function-8K", 6144),
+    ("ERNIE-Character-8K", 6144),
+    ("ERNIE-Character-Fiction-8K", 6144),
+    ("BLOOMZ-7B", DEFAULT_MAX_TOKENS),
+    ("Llama-2-7B-Chat", DEFAULT_MAX_TOKENS),
+    ("Llama-2-13B-Chat", DEFAULT_MAX_TOKENS),
+    ("Llama-2-70B-Chat", DEFAULT_MAX_TOKENS),
+    ("Meta-Llama-3-8B", DEFAULT_MAX_TOKENS),
+    ("Meta-Llama-3-70B", DEFAULT_MAX_TOKENS),
+    ("Qianfan-BLOOMZ-7B-compressed", DEFAULT_MAX_TOKENS),
+    ("Qianfan-Chinese-Llama-2-7B", DEFAULT_MAX_TOKENS),
+    ("ChatGLM2-6B-32K", DEFAULT_MAX_TOKENS),
+    ("AquilaChat-7B", DEFAULT_MAX_TOKENS),
+    ("XuanYuan-70B-Chat-4bit", DEFAULT_MAX_TOKENS),
+    ("Qianfan-Chinese-Llama-2-13B", DEFAULT_MAX_TOKENS),
+    ("Qianfan-Chinese-Llama-2-70B", DEFAULT_MAX_TOKENS),
+    ("ChatLaw", DEFAULT_MAX_TOKENS),
+    ("Yi-34B-Chat", DEFAULT_MAX_TOKENS),
+    ("Mixtral-8x7B-Instruct", DEFAULT_MAX_TOKENS),
+    ("Gemma-7B-it", DEFAULT_MAX_TOKENS),
+];
+
+const QIANFAN_EMBEDDING_MODELS: &[&str] = &[
+    "Embedding-V1",
+    "bge-large-en",
+    "bge-large-zh",
+    "tao-8k",
+];
+
+fn qianfan_discovered_models() -> Vec<DiscoveredModel> {
+    let mut models: Vec<DiscoveredModel> = QIANFAN_CHAT_MODELS
+        .iter()
+        .map(|(name, max_tokens)| DiscoveredModel {
+            name: (*name).to_string(),
+            model_types: vec![ModelCapability::Chat],
+            features: Vec::new(),
+            max_tokens: *max_tokens,
+            status: None,
+        })
+        .collect();
+    models.extend(QIANFAN_EMBEDDING_MODELS.iter().map(|name| DiscoveredModel {
+        name: (*name).to_string(),
+        model_types: vec![ModelCapability::Embedding],
+        features: Vec::new(),
+        max_tokens: DEFAULT_MAX_TOKENS,
+        status: None,
+    }));
+    models
 }
 
 fn is_azure_provider(provider_id: &str, provider_name: &str, api_base: &str) -> bool {
@@ -799,6 +1119,7 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::Mws
             | ProviderDialect::FunAsr
             | ProviderDialect::Hubris
+            | ProviderDialect::BaiduYiyan
     );
     let embed_ok = matches!(
         dialect,
@@ -819,6 +1140,7 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::Mws
             | ProviderDialect::FunAsr
             | ProviderDialect::Hubris
+            | ProviderDialect::BaiduYiyan
     );
     let rerank_ok = matches!(
         dialect,
@@ -835,6 +1157,7 @@ pub async fn verify_provider_capabilities(
             | ProviderDialect::Mws
             | ProviderDialect::FunAsr
             | ProviderDialect::Hubris
+            | ProviderDialect::BaiduYiyan
     );
     if dialect == ProviderDialect::Replicate {
         return verify_provider_connection(provider_id, provider_name, api_base, api_key).await;
@@ -1523,7 +1846,7 @@ fn parse_xinference_models(raw: &Value) -> Vec<DiscoveredModel> {
                 "rerank" => ModelCapability::Rerank,
                 "image" => ModelCapability::ImageToText,
                 "TTS" => ModelCapability::TextToSpeech,
-                "speech2text" => ModelCapability::SpeechToText,
+                "asr" | "speech2text" => ModelCapability::SpeechToText,
                 "ocr" => ModelCapability::Ocr,
                 _ => ModelCapability::Chat,
             };
@@ -1666,11 +1989,14 @@ fn parse_openrouter_models(raw: &Value) -> Vec<DiscoveredModel> {
                 max_tokens: model
                     .pointer("/top_provider/max_completion_tokens")
                     .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
                     .or_else(|| model.get("context_length").and_then(Value::as_u64))
+                    .filter(|value| *value > 0)
                     .or_else(|| {
                         model
                             .pointer("/top_provider/context_length")
                             .and_then(Value::as_u64)
+                            .filter(|value| *value > 0)
                     })
                     .unwrap_or(DEFAULT_MAX_TOKENS),
                 status: None,
@@ -2128,6 +2454,7 @@ fn parse_ollama_detail(name: &str, detail: &Value, local_ai: bool) -> Option<Dis
         model_info
             .get("general.context_length")
             .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
     } else {
         let family = detail
             .pointer("/details/family")
@@ -2237,7 +2564,12 @@ fn string_array(value: Option<&Value>) -> Vec<&str> {
 fn first_u64(value: &Value, fields: &[&str]) -> Option<u64> {
     fields
         .iter()
-        .find_map(|field| value.get(*field).and_then(Value::as_u64))
+        .find_map(|field| {
+            value
+                .get(*field)
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+        })
 }
 
 fn deduplicate_capabilities(capabilities: &mut Vec<ModelCapability>) {

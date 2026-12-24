@@ -4,20 +4,17 @@ RAGFlow 解析管线 Rust 重写 + zvec 向量数据库。
 
 ## 项目状态
 
-- 版本：**v0.4.95**，对齐切片 **v0.3.10ah**（task-6 收敛轮）（每次切片推进 RAGFlow v0.27.2 的逐文件、逐行对齐，
-  见 `CHANGELOG.md` 与 the internal operations log）。
+- 版本：**v0.130.141**（见 `CHANGELOG.md` 与 `Cargo.toml`；每轮推进 RAGFlow v0.27.2 的逐文件、逐行对齐）。
 - 测试基线：`cargo test --locked --lib`（`postgres-backend` 与 `zvec-backend` 已是默认 feature，无需显式指定）
-  **1636 passed / 0 failed / 27 ignored**；27 个 ignored 为需要显式 GPU 模型端点、
-  凭据、公网或 MinIO 的 live 测试。
+  **3039 passed / 0 failed / 34 ignored**；ignored 为需要显式 GPU 模型端点、凭据、公网或 MinIO 的 live 测试。
 - 覆盖台账（RAGFlow v0.27.2 固定快照 `a024bea0cd93`，5977 个文件，
-  `内部对标台账`）：v0.3.10v（W-5 续：重解析计数器释放）—— full **607** / aligned **279** /
-  replaced **123** / N/A **61** / partial **75** / reference **4832** / unmapped **0**；
-  partial 逐条带书面注记（搜索提供商、数据源、OCR 解析器、agentic harness、结构图/编译器、沙箱
-  六类收敛队列，以及 UI 残留与上游变更复核队列）；`cargo run --locked --bin ragflow-coverage -- --check <ref-tree>`
-  可复核（`--write` 刷新 Summary，`--migrate` 迁移基线）。
-- 运行形态：纯 Linux（直接运行 `target/release/rayrag`）与纯 Docker
-  （`docker compose up -d`）均为一等支持；向量后端 zvec，元数据 PostgreSQL 18.7，
-  不使用 MySQL。
+  `内部对标台账`）：full **629** / aligned **328** / replaced **124** / N/A **61** /
+  partial **3** / reference **4832** / unmapped **0**；3 条 partial 集中在 Docling 本地全量模型构建、PDF layout/Adobe 表与 chat_model 请求边界（其余已按代码对等转为 aligned）；原 9 条中的解析器 `parse_method` 分节与
+  大纲元数据、本地 Docling 全流水线（非默认 `docling-ml` feature）、PDF 原生渲染/Form clipping/CMap、
+  OpenDataLoader 图片/表格裁剪、图片解析器短 OCR 视觉增强、BaiduYiyan 工具调用与 rerank 端点/token usage；
+  `cargo run --locked --bin ragflow-coverage -- --check <ref-tree>` 可复核（`--write` 刷新 Summary，`--migrate` 迁移基线）。
+- 运行形态：纯 Linux（直接运行 `target/release/rayrag`）、纯 Docker（`docker compose up -d`）与 fnOS FPK
+  均为一等支持；向量后端 zvec，元数据写入 PostgreSQL 18.7（本地 JSON 状态为运行真源并镜像入库），不使用 MySQL。
 
 ## 许可证
 
@@ -560,13 +557,22 @@ item 的局部 Canvas 状态；每次恢复只消费当前稳定 item 地址，�
 # 安装 Rust（如未安装）
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# 构建
-cd /vol1/1000/RayRAG
-cargo build --release
+# 构建（postgres-backend + zvec-backend 是默认 feature）
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 含 libzvec_c_api.so 与 TARGET
+cargo build --release --locked
 
-# 运行
+# 运行 CLI
 cargo run --bin rayrag -- parse document.pdf
 ```
+
+## PDF 本地页面渲染（Ghostscript）
+
+扫描页 OCR 与 Docling/MinerU/Mistral/SoMark/OpenDataLoader 的图片裁剪共用本地 PDF 页面渲染：
+
+- 默认从 `PATH` 查找 `gs`；`RAYRAG_GS_BIN=/opt/gs/bin/gs` 可指定可执行文件。
+- `RAYRAG_GS_CMAP_DIR` 覆盖预定义 Adobe CMap/CID 宽度资源目录（默认自动探测 gs 安装目录的 `Resource/CMap`）。
+- Docker 镜像已内置 `ghostscript`；纯 Linux 与 FPK 需自行安装（如 `apt-get install ghostscript`）。缺失时会给出
+  安装或设置 `RAYRAG_GS_BIN` 的修复指引，而不是静默丢弃页面。
 
 ## PaddleOCR provider
 
@@ -756,20 +762,18 @@ Python/Go 两份目标 parser、`rag/nlp/__init__.py` 和四-provider wrapper �
 ## zvec Rust 后端
 
 默认使用 `zvec-ai/zvec-rust` 原生向量后端（`zvec-backend` 是默认 feature）。构建时需要提供
-`libzvec_c_api` 并显式开启 feature。当前锁定 **v0.7.1**：crate 走 git tag
-`v0.7.1`（该 patch 版本尚未发布到 crates.io），native 库取同名 release 预编译包，
+`libzvec_c_api`。当前锁定 **v0.9.0**：crate 走 git tag `v0.9.0`，native 库取同名 release 预编译包，
 `ZVEC_LIB_DIR` 指向其解压目录（内含 `libzvec_c_api.so`、`TARGET` 与
-`data/jieba_dict/`）：
+`data/jieba_dict/`）。`ZVEC_LIB_DIR` 会写入二进制 RUNPATH，运行时无需再设 `LD_LIBRARY_PATH`：
 
 ```bash
-export ZVEC_LIB_DIR=$HOME/.local/lib/zvec/0.7.1
-export RAYRAG_VECTOR_BACKEND=zvec
+export ZVEC_LIB_DIR=$HOME/.local/lib/zvec/0.9.0
 export RAYRAG_ZVEC_DIR=./zvec-data
-cargo run --bin rayrag --features zvec-backend -- parse document.pdf \
+cargo run --bin rayrag -- parse document.pdf \
   --embed --mode openai --api-key "$EMBED_API_KEY" --collection knowledge-base
 ```
 
-不设置 `RAYRAG_VECTOR_BACKEND` 时：编译进了 `zvec-backend`（默认构建）就用 zvec，没有该 feature 的构建才回退 JSON，便于无原生库环境运行。
+不设置 `RAYRAG_VECTOR_BACKEND` 时：编译进了 `zvec-backend`（默认构建）就用 zvec，没有该 feature 的构建才回退 JSON，便于无原生库环境运行；显式设置 `zvec` 但二进制未编译该 feature 时会启动失败，不会静默回退。
 
 服务端启用 zvec 后，HTTP 文档解析、文档删除、手工 chunk CRUD 和反馈权重更新会
 在同一提交边界内同步 JSON 混合检索索引与 zvec。zvec 按知识库创建独立 collection，
@@ -785,7 +789,7 @@ PostgreSQL 保存 RayRAG JSON 状态快照，zvec 仍负责向量索引。该模
 cp .env.example .env
 # 设置 RAYRAG_POSTGRES_PASSWORD
 docker compose --env-file .env up -d postgres
-cargo run --bin rayrag --features postgres-backend,zvec-backend -- serve
+cargo run --bin rayrag -- serve   # postgres-backend 与 zvec-backend 都是默认 feature
 ```
 
 服务启动会执行 `SELECT VERSION()`；设置
@@ -799,14 +803,15 @@ PostgreSQL `ON CONFLICT` 原子 upsert，并按快照键获取事务级 advisory
 
 ```bash
 export RAYRAG_POSTGRES_URL=postgresql://admin:admin@127.0.0.1:5432/rayrag   # 初始与首个登录一致
-export RAYRAG_VECTOR_BACKEND=zvec
 export RAYRAG_ZVEC_DIR=/var/lib/rayrag/zvec
-export ZVEC_LIB_DIR=/path/to/zvec/build/lib
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"   # 含 libzvec_c_api.so；会被写入 RUNPATH
 # 不预置任何管理员账户：首次在浏览器注册的账户自动成为管理员，
 # 其密码会同步到 PostgreSQL 管理员角色。
 cargo build --release --locked   # postgres-backend + zvec-backend 都是默认 feature
 ./target/release/rayrag serve --port 9380
 ```
+
+本地 PDF 页面渲染需要 Ghostscript：`apt-get install ghostscript`，或设置 `RAYRAG_GS_BIN`。
 
 纯 Docker 模式默认构建 PostgreSQL + zvec 双后端。`zvec-rust` 在 builder 阶段通过
 Xget 下载对应 Linux 架构的预编译 `libzvec_c_api`，运行镜像将其安装到
@@ -836,15 +841,19 @@ feature 时静默回退。下载源均可通过 `.env` 的 `DEBIAN_MIRROR`、
 同理，若设置了 `RAYRAG_POSTGRES_URL`，二进制必须包含 `postgres-backend` feature；
 配置与编译能力不匹配时启动即失败，避免误以为状态已镜像到 PostgreSQL。
 
+fnOS NAS 可直接安装打包的 FPK（x86_64 / aarch64，默认端口 9395，自动避开已占用端口），
+数据与内置 PostgreSQL 位于所选卷的 `rayrag` share；安装与构建见 `fpk/README.md`。
+
 ## UI 与 OpenAI 兼容层
 
 - ✅ 16 页面 Rust 手写 UI（dashboard/kbs/search/chat/agents/memories/files/skills/
   providers/settings/admin/status/api-docs/login/404 + dataset/document-viewer），
   全面对标 RAGFlow 页面层级，每个功能均有真实交互按钮（批量上传/删除/清空/重命名、
   chunk 分页编辑、会话管理、知识图谱环形可视化、搜索多 KB 过滤、模型选择器）
-- ✅ OpenAI 兼容端点：`POST /v1/chat/completions`（含 SSE 流式）、
-  `GET /v1/models`、`POST /v1/embeddings`、`POST /v1/rerank`（另有 `GET /api/v1/openai/models` 等旧别名）——
-  LangChain/OpenWebUI 等外部生态可直接接入
+- ✅ OpenAI 兼容端点（`Authorization: Bearer <API key>`，密钥在 `API` 页生成）：
+  `POST /v1/chat/completions`（SSE 流式、tools/tool_calls）、`GET /v1/models`、`POST /v1/embeddings`、
+  `POST /v1/rerank`；`/api/v1/openai/models`、`/api/v1/embeddings`、`/api/v1/rerank` 保留旧别名。
+  `POST /api/v1/chat/completions` 是 RAG 指南的三模式接口，不走 OpenAI 形状。
 - ✅ 聊天 SSE 流式（打字机效果 + 推理模型思考占位 + 引用卡片）
 - ✅ SearXNG 自托管接入（`SEARXNG_URL`，cn.bing 引擎国内网络适配）
 - ✅ 容器性能开关：`RAYRAG_NO_FSYNC=1`（overlay 文件系统上传提速 30%）
@@ -853,14 +862,14 @@ feature 时静默回退。下载源均可通过 `.env` 的 `DEBIAN_MIRROR`、
 
 ```bash
 # 纯 Linux（宿主机）
-cargo build --release --features postgres-backend,zvec-backend
-RAYRAG_PORT=9390 ./target/release/rayrag
+export ZVEC_LIB_DIR="$HOME/.local/lib/zvec/0.9.0"
+cargo build --release --locked
+./target/release/rayrag serve --port 9380   # 优先级：--port > .env RAYRAG_PORT > 9380
 
-# 纯 Docker
-RAYRAG_FEATURES=postgres-backend,zvec-backend \
-RAYRAG_POSTGRES_PASSWORD=xxx \
-docker compose up -d --build
-# 浏览器打开 http://<host>:9390，注册的第一个账户即管理员（无预置账户）
+# 纯 Docker（默认构建 PostgreSQL + zvec）
+cp .env.example .env   # 按需修改 RAYRAG_PORT / RAYRAG_POSTGRES_PASSWORD
+docker compose --env-file .env up -d --build
+# 浏览器打开 http://<host>:9380（或 .env 中的 RAYRAG_PORT），注册的第一个账户即管理员（无预置账户）
 ```
 
 GPU 四链路（embedding/LLM/rerank/OCR）通过环境变量注入：

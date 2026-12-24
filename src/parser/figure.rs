@@ -9,9 +9,9 @@
 //!   Markdown via a vision model (JPEG preferred, PNG fallback, tiny-image
 //!   skip) — mirrors picture.py `vision_llm_chunk` (used by figure_parser
 //!   and pdf_parser upstream).
-//! - Video files are NOT handled here (picture.py routes them to the CV
-//!   model's async video description); RayRAG's video support lives in
-//!   `app_parsers.rs` and requires an explicit vision client.
+//! - Video files (`VIDEO_EXTS`): sample representative frames with
+//!   `ffmpeg`/`ffprobe` and summarize them in one vision request. A missing
+//!   vision client or ffmpeg/ffprobe runtime fails with setup guidance.
 //!
 //! Embeds result as image context marker for pipeline.
 
@@ -21,6 +21,7 @@ use crate::vision::VisionClient;
 use crate::{Document, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use std::future::Future;
 
 /// MIME types accepted by Gemini-style video-capable vision models
 /// (mirrors picture.py `VIDEO_EXTS`).
@@ -85,11 +86,11 @@ impl FigureParser {
     }
 
     fn extract_text(&self, name: &str, data: &[u8]) -> Result<String> {
-        let ext = std::path::Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+        let ext = extension_lower(name);
+
+        if crate::parser::video::is_video_name(name) || video_mime_for_extension(&ext).is_some() {
+            return self.parse_video(name, data);
+        }
 
         match ext.as_str() {
             "svg" => parse_svg(data),
@@ -101,25 +102,56 @@ impl FigureParser {
             }
         }
     }
+
+    /// RAGFlow `picture.py` video branch: ffmpeg/ffprobe frame sampling +
+    /// one multi-image vision request. Missing dependencies keep the original
+    /// cause and add installation/configuration guidance.
+    fn parse_video(&self, name: &str, data: &[u8]) -> Result<String> {
+        let guidance = "Configure the default vision (image-to-text) model in Models and make sure `ffmpeg` and `ffprobe` are on PATH (the Docker image ships them; on a host or FPK run `apt-get install ffmpeg`), then parse the video again.";
+        let vision = self.vision.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Video {name}: no vision model configured. {guidance}")
+        })?;
+        check_video_tool("ffmpeg", guidance)?;
+        check_video_tool("ffprobe", guidance)?;
+        let frames = crate::parser::video::extract_video_frames(data, name)
+            .map_err(|error| anyhow::anyhow!("Video {name}: {error}. {guidance}"))?;
+        let images: Vec<String> = frames
+            .iter()
+            .map(|frame| VisionClient::normalize_image(frame, "image/jpeg"))
+            .collect();
+        let description = run_sync(vision.describe_images(
+            &images,
+            crate::parser::video::DEFAULT_VIDEO_PROMPT,
+        ))
+        .map_err(|error| {
+            anyhow::anyhow!("Video {name}: vision request failed: {error}. {guidance}")
+        })?;
+        let content = description.content.trim();
+        if content.is_empty() {
+            anyhow::bail!("Video {name}: vision model returned no description. {guidance}");
+        }
+        Ok(format!(
+            "<!--VIDEO_START-->\n[DOCUMENT_LAYOUT: VisionLLM]\n{content}\n<!--VIDEO_END-->\n"
+        ))
+    }
 }
 
 impl Parse for FigureParser {
     fn parse(&self, name: &str, data: &[u8]) -> Result<Document> {
         let content = self.extract_text(name, data)?;
-        let mime = match std::path::Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-        {
-            Some("png") => "image/png",
-            Some("jpg") | Some("jpeg") => "image/jpeg",
-            Some("gif") => "image/gif",
-            Some("webp") => "image/webp",
-            Some("bmp") => "image/bmp",
-            Some("svg") => "image/svg+xml",
-            Some("tiff") | Some("tif") => "image/tiff",
-            _ => "application/octet-stream",
-        };
-        Ok(new_document(name, content, mime, data.len()))
+        let mime = mime_for_name(name, data);
+        let mut document = new_document(name, content, mime, data.len());
+        let ext = extension_lower(name);
+        if crate::parser::video::is_video_name(name) || video_mime_for_extension(&ext).is_some() {
+            document
+                .metadata
+                .insert("doc_type_kwd".to_string(), "video".to_string());
+        } else if mime.starts_with("image/") {
+            document
+                .metadata
+                .insert("doc_type_kwd".to_string(), "image".to_string());
+        }
+        Ok(document)
     }
 }
 
@@ -143,10 +175,7 @@ pub fn vision_llm_chunk_sync(
     if tiny {
         return Ok(String::new());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(describe_image_bytes(vision, image_bytes, mime, prompt))
+    run_sync(describe_image_bytes(vision, image_bytes, mime, prompt))
 }
 
 /// Describe an image, converting BMP/TIFF to PNG for vision providers.
@@ -157,13 +186,34 @@ pub async fn describe_image_bytes(
     mime: &str,
     prompt: Option<&str>,
 ) -> Result<String> {
-    let format = match mime {
-        "image/bmp" | "image/x-ms-bmp" => Some(image::ImageFormat::Bmp),
-        "image/tiff" | "image/x-tiff" => Some(image::ImageFormat::Tiff),
-        _ => None,
-    };
-    let data_url = if let Some(format) = format {
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(image_bytes), format);
+    let passthrough = matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+    );
+    let data_url = if passthrough {
+        VisionClient::normalize_image(image_bytes, mime)
+    } else {
+        let format = match mime {
+            "image/bmp" | "image/x-ms-bmp" => Some(image::ImageFormat::Bmp),
+            "image/tiff" | "image/x-tiff" => Some(image::ImageFormat::Tiff),
+            _ => None,
+        };
+        let label = match mime {
+            "image/bmp" | "image/x-ms-bmp" | "image/tiff" | "image/x-tiff" => "BMP/TIFF",
+            other => other,
+        };
+        let mut reader = match format {
+            Some(format) => {
+                image::ImageReader::with_format(std::io::Cursor::new(image_bytes), format)
+            }
+            None => image::ImageReader::new(std::io::Cursor::new(image_bytes))
+                .with_guessed_format()
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Cannot decode {label} image: {error}. Export a valid PNG/JPEG image and parse again."
+                    )
+                })?,
+        };
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(16_384);
         limits.max_image_height = Some(16_384);
@@ -171,7 +221,7 @@ pub async fn describe_image_bytes(
         reader.limits(limits);
         let decoded = reader.decode().map_err(|error| {
             anyhow::anyhow!(
-                "Cannot decode BMP/TIFF image: {error}. Export a valid PNG/JPEG image, reduce oversized image dimensions, and parse again."
+                "Cannot decode {label} image: {error}. Export a valid PNG/JPEG image, reduce oversized image dimensions, and parse again."
             )
         })?;
         let mut png = std::io::Cursor::new(Vec::new());
@@ -179,8 +229,6 @@ pub async fn describe_image_bytes(
             anyhow::anyhow!("Cannot convert image to PNG: {error}. Export a valid PNG/JPEG image and parse again.")
         })?;
         VisionClient::normalize_image(png.get_ref(), "image/png")
-    } else {
-        VisionClient::normalize_image(image_bytes, mime)
     };
     let description = match prompt {
         Some(p) => vision.describe_with_prompt(&data_url, p).await?,
@@ -439,52 +487,72 @@ Do not use bullet lists or structured fields in this mode."#;
 
 /// Detect (width, height) from image magic bytes; None for unknown formats.
 fn detect_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    if data.len() >= 24 && data[0] == 0x89 && data[1] == b'P' && data[2] == b'N' && data[3] == b'G'
-    {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if data.len() < 24 {
+            return None;
+        }
         // PNG: width/height at bytes 16..24 (big-endian).
         let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
         let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        return Some((w, h));
+        return (w > 0 && h > 0).then_some((w, h));
     }
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
-        // JPEG: scan for SOF0/SOF2 marker (0xFFC0/0xFFC2) with dims at +5/+7.
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        // JPEG: walk marker segments (skipping payloads) to SOF0..SOF15.
         let mut i = 2usize;
-        while i + 9 <= data.len() {
-            if data[i] == 0xFF {
-                let marker = data[i + 1];
-                if matches!(
-                    marker,
-                    0xC0 | 0xC1
-                        | 0xC2
-                        | 0xC3
-                        | 0xC5
-                        | 0xC6
-                        | 0xC7
-                        | 0xC9
-                        | 0xCA
-                        | 0xCB
-                        | 0xCD
-                        | 0xCE
-                        | 0xCF
-                ) {
-                    let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
-                    let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-                    return Some((w, h));
-                }
-                i += 2;
-            } else {
+        while i + 1 < data.len() {
+            if data[i] != 0xFF {
                 i += 1;
+                continue;
+            }
+            let mut marker_index = i + 1;
+            while marker_index < data.len() && data[marker_index] == 0xFF {
+                marker_index += 1;
+            }
+            if marker_index >= data.len() {
+                return None;
+            }
+            let marker = data[marker_index];
+            match marker {
+                0xD8 | 0x01 | 0xD0..=0xD7 => i = marker_index + 1,
+                0xD9 | 0xDA => return None,
+                _ => {
+                    if matches!(
+                        marker,
+                        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                    ) {
+                        if marker_index + 7 >= data.len() {
+                            return None;
+                        }
+                        let h = u16::from_be_bytes([
+                            data[marker_index + 4],
+                            data[marker_index + 5],
+                        ]) as u32;
+                        let w = u16::from_be_bytes([
+                            data[marker_index + 6],
+                            data[marker_index + 7],
+                        ]) as u32;
+                        return (w > 0 && h > 0).then_some((w, h));
+                    }
+                    if marker_index + 2 >= data.len() {
+                        return None;
+                    }
+                    let length =
+                        u16::from_be_bytes([data[marker_index + 1], data[marker_index + 2]])
+                            as usize;
+                    if length < 2 {
+                        return None;
+                    }
+                    i = marker_index + 1 + length;
+                }
             }
         }
         return None;
     }
-    if data.len() >= 30 && data[0] == b'R' && data[1] == b'I' && data[2] == b'F' && data[3] == b'F'
-    {
-        // WEBP: "VP8 " at +12 → dims at +26/+28 (LE); "VP8L" at +12 → dims at +21.
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         if data.len() >= 30 && &data[12..16] == b"VP8 " {
             let w = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3FFF;
             let h = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3FFF;
-            return Some((w, h));
+            return (w > 0 && h > 0).then_some((w, h));
         }
         if data.len() >= 25 && &data[12..16] == b"VP8L" {
             let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
@@ -492,25 +560,92 @@ fn detect_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             let h = ((bits >> 14) & 0x3FFF) + 1;
             return Some((w, h));
         }
-        return None;
-    }
-    if data.len() >= 10 && data[0] == b'G' && data[1] == b'I' && data[2] == b'F' && data[3] == b'8'
-    {
-        // GIF: dims at +6/+8 (LE).
-        let w = u16::from_le_bytes([data[6], data[7]]) as u32;
-        let h = u16::from_le_bytes([data[8], data[9]]) as u32;
-        return Some((w, h));
-    }
-    if data.len() >= 8 && data[0] == b'B' && data[1] == b'M' {
-        // BMP: dims at +18/+22 (LE, signed).
-        let w = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
-        let h = i32::from_le_bytes([data[22], data[23], data[24], data[25]]);
-        if w > 0 && h > 0 {
-            return Some((w as u32, h as u32));
+        if data.len() >= 30 && &data[12..16] == b"VP8X" {
+            let w = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
+            let h = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
+            return Some((w, h));
         }
         return None;
     }
-    None
+    if data.len() >= 10 && data.starts_with(b"GIF8") {
+        // GIF: dims at +6/+8 (LE).
+        let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+        let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if data.len() >= 26 && data[0] == b'B' && data[1] == b'M' {
+        // BMP: dims at +18/+22 (LE, signed; negative height is top-down).
+        let w = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
+        let h = i32::from_le_bytes([data[22], data[23], data[24], data[25]]);
+        if w > 0 && h != 0 {
+            return Some((w as u32, h.unsigned_abs()));
+        }
+        return None;
+    }
+    tiff_dimensions(data)
+}
+
+/// First-IFD width/height for baseline TIFF (II/MM); bounded and offset-checked.
+fn tiff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let (little_endian, ifd_offset) = match &data[0..4] {
+        b"II*\0" => (
+            true,
+            u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize,
+        ),
+        b"MM\0*" => (
+            false,
+            u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize,
+        ),
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes = data.get(offset..offset.checked_add(2)?)?;
+        Some(if little_endian {
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        } else {
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes = data.get(offset..offset.checked_add(4)?)?;
+        Some(if little_endian {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+    };
+    let count = read_u16(ifd_offset)? as usize;
+    let entries_start = ifd_offset.checked_add(2)?;
+    let mut width = None;
+    let mut height = None;
+    for index in 0..count.min(4096) {
+        let entry = entries_start.checked_add(index.checked_mul(12)?)?;
+        if entry.checked_add(12)? > data.len() {
+            break;
+        }
+        let tag = read_u16(entry)?;
+        let field_type = read_u16(entry + 2)?;
+        if read_u32(entry + 4)? == 0 {
+            continue;
+        }
+        let value = match field_type {
+            3 => read_u16(entry + 8)? as u32,
+            4 => read_u32(entry + 8)?,
+            _ => continue,
+        };
+        match tag {
+            256 => width = Some(value),
+            257 => height = Some(value),
+            _ => {}
+        }
+    }
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    }
 }
 
 /// Parse SVG: extract text from <text> and <tspan> elements.
@@ -559,7 +694,7 @@ fn parse_svg(data: &[u8]) -> Result<String> {
     Ok(format!("<!--IMAGE_START-->\n{text}<!--IMAGE_END-->\n"))
 }
 
-/// Parse raster image: OCR first; when OCR text is short (<32 tokens) and a
+/// Parse raster image: OCR first; when OCR text is short (<=32 chars) and a
 /// vision client is available, enrich with a vision-model description
 /// (mirrors picture.py's "OCR results is too long to use CV LLM" gate).
 fn parse_raster(
@@ -577,32 +712,18 @@ fn parse_raster(
         .unwrap_or("image");
     text.push_str(&format!("[Image: {}]\n", basename));
 
-    let mime = std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mime = match mime.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "tiff" | "tif" => "image/tiff",
-        _ => "application/octet-stream",
-    };
+    let mime = raster_mime(name, data);
 
     // Try OCR if client is available
     let mut ocr_text = String::new();
     let mut extraction_failure = String::from("OCR client is not configured");
     if let Some(client) = ocr {
-        // 已在 tokio runtime 内执行时禁止再建 runtime；用 block_in_place + 当前
-        // handle 同步等待（对齐 RAGFlow figure_parser 的同步 OCR 调用语义）。
-        let result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(client.ocr(data))
-        });
+        // Keep the real upload filename so providers that inspect the extension
+        // (PaddleOCR/DeepSeek) see the original format, like upstream's
+        // NamedTemporaryFile suffix.
+        let result = run_sync(client.ocr_file(name, data));
         match result {
-            Ok(found) if !found.trim().is_empty() => ocr_text = found,
+            Ok(found) if !found.trim().is_empty() => ocr_text = found.trim().to_string(),
             Ok(_) => {
                 extraction_failure = "OCR returned no text".into();
             }
@@ -618,27 +739,18 @@ fn parse_raster(
 
     if long_enough {
         text.push_str(&ocr_text);
-        if let Some(_vision) = vision {
-            // Also attach the vision description when available — RAGFlow
-            // appends `txt += "\n" + ans` after describe for short text, but
-            // for long OCR text it returns early with OCR only.
-        }
     } else if let Some(vision) = vision {
         // "Use CV LLM to describe the picture."
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(describe_image_bytes(vision, data, mime, None))
-        {
+        match run_sync(describe_image_bytes(vision, data, mime, None)) {
             Ok(description) if !description.is_empty() => {
-                if !ocr_text.trim().is_empty() {
+                if !ocr_text.is_empty() {
                     text.push_str(&ocr_text);
                     text.push('\n');
                 }
                 text.push_str(&description);
             }
             Ok(_) => {
-                if !ocr_text.trim().is_empty() {
+                if !ocr_text.is_empty() {
                     text.push_str(&ocr_text);
                 } else {
                     anyhow::bail!(
@@ -652,7 +764,7 @@ fn parse_raster(
                     %error,
                     "Vision description failed for image; check the configured image-to-text model and API endpoint"
                 );
-                if !ocr_text.trim().is_empty() {
+                if !ocr_text.is_empty() {
                     text.push_str(&ocr_text);
                 } else {
                     anyhow::bail!(
@@ -661,7 +773,7 @@ fn parse_raster(
                 }
             }
         }
-    } else if !ocr_text.trim().is_empty() {
+    } else if !ocr_text.is_empty() {
         text.push_str(&ocr_text);
     } else {
         tracing::warn!(
@@ -669,7 +781,7 @@ fn parse_raster(
             "Image text was not extracted; configure RAYRAG_OCR_PROVIDER with its endpoint/key or a tenant image-to-text model"
         );
         anyhow::bail!(
-            "Image {name} ({}): no text extracted ({extraction_failure}). Configure RAYRAG_OCR_PROVIDER and RAYRAG_OCR_BASE_URL/API key, verify the OCR service is reachable, or select an image-to-text model in tenant settings with a valid API base URL/key and vision support. 图片未提取到内容，请检查 OCR 客户端地址、密钥和服务状态，或配置支持图片输入的图像转文本模型。",
+            "Image {name} ({}): no text extracted ({extraction_failure}). Check that the file is a supported image format (PNG, JPEG, GIF, WebP, BMP, TIFF, SVG), configure RAYRAG_OCR_PROVIDER and RAYRAG_OCR_BASE_URL/API key, verify the OCR service is reachable, or select an image-to-text model in tenant settings with a valid API base URL/key and vision support. 图片未提取到内容，请检查 OCR 客户端地址、密钥和服务状态，或配置支持图片输入的图像转文本模型。",
             detect_format(data)
         );
     }
@@ -678,37 +790,184 @@ fn parse_raster(
     Ok(text)
 }
 
-/// RAGFlow `picture.py` OCR length gate: OCR text longer than 32 English
-/// words or 32 characters (other languages) is used directly and skips the
-/// vision call; shorter text is enriched by the vision model. The tokenizer
-/// count is an additional fallback in both branches.
+/// RAGFlow `picture.py` OCR length gate: `(eng and len(txt.split()) > 32) or
+/// len(txt) > 32` after `txt.strip()`. Because 33 whitespace-separated words
+/// always exceed 32 characters, the observable rule is the 32-character
+/// threshold; longer OCR text skips the vision call.
 pub fn ocr_text_is_long_enough(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() {
         return false;
     }
-    let tokens = crate::chunk::token_count(text);
-    if text.chars().all(|c| {
-        c.is_ascii()
-            && (c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || c.is_ascii_punctuation())
-    }) {
-        text.split_whitespace().count() > 32 || tokens > 32
-    } else {
-        text.chars().count() > 32 || tokens > 32
+    text.chars().count() > 32
+}
+
+/// Language-aware form of the same upstream gate (`eng = lang.lower() ==
+/// "english"`), kept separate for callers that know the document language.
+pub fn ocr_text_is_long_enough_for_language(text: &str, language: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let english = language.trim().eq_ignore_ascii_case("english");
+    (english && text.split_whitespace().count() > 32) || text.chars().count() > 32
+}
+
+fn extension_lower(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn image_mime_for_extension(extension: &str) -> Option<&'static str> {
+    match extension {
+        "png" => Some("image/png"),
+        "apng" => Some("image/apng"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "tiff" | "tif" => Some("image/tiff"),
+        "ico" | "icon" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        "psd" => Some("image/vnd.adobe.photoshop"),
+        "pcx" => Some("image/x-pcx"),
+        "tga" => Some("image/x-tga"),
+        "fpx" => Some("image/x-fpx"),
+        "pcd" => Some("image/x-photo-cd"),
+        "wmf" => Some("image/wmf"),
+        "raw" => Some("image/x-raw"),
+        _ => None,
+    }
+}
+
+fn video_mime_for_extension(extension: &str) -> Option<&'static str> {
+    match extension {
+        "mp4" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "avi" => Some("video/x-msvideo"),
+        "flv" => Some("video/x-flv"),
+        "mpeg" | "mpg" => Some("video/mpeg"),
+        "webm" => Some("video/webm"),
+        "wmv" => Some("video/x-ms-wmv"),
+        "3gp" | "3gpp" => Some("video/3gpp"),
+        "mkv" => Some("video/x-matroska"),
+        _ => None,
+    }
+}
+
+/// Sniff image MIME from magic bytes so mismatched/uppercase extensions and
+/// extension-less uploads still reach the right provider format.
+fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if data.len() >= 6 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if data.len() >= 2 && data[0] == b'B' && data[1] == b'M' {
+        return Some("image/bmp");
+    }
+    if data.len() >= 4 && (&data[0..4] == b"II*\0" || &data[0..4] == b"MM\0*") {
+        return Some("image/tiff");
+    }
+    if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0 {
+        return Some("image/x-icon");
+    }
+    None
+}
+
+fn mime_for_name(name: &str, data: &[u8]) -> &'static str {
+    let extension = extension_lower(name);
+    video_mime_for_extension(&extension)
+        .or_else(|| image_mime_for_extension(&extension))
+        .or_else(|| sniff_image_mime(data))
+        .unwrap_or("application/octet-stream")
+}
+
+fn raster_mime(name: &str, data: &[u8]) -> &'static str {
+    let extension = extension_lower(name);
+    sniff_image_mime(data)
+        .or_else(|| image_mime_for_extension(&extension))
+        .unwrap_or("application/octet-stream")
+}
+
+/// Run a future from synchronous parser code. Safe outside a runtime, inside a
+/// multi-thread runtime (block_in_place) and inside a current-thread runtime
+/// (dedicated scoped thread with its own runtime).
+fn run_sync<F>(future: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread
+            ) =>
+        {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("build worker runtime for synchronous parser");
+                        runtime.block_on(future)
+                    })
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        }
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build runtime for synchronous parser");
+            runtime.block_on(future)
+        }
+    }
+}
+
+fn check_video_tool(tool: &str, guidance: &str) -> Result<()> {
+    match std::process::Command::new(tool).arg("-version").output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "Video parsing requires `{tool}` and `ffprobe`/`ffmpeg` on PATH, but `{tool}` failed to run ({}): {}. {guidance}",
+                output.status,
+                stderr.trim()
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "Video parsing requires `ffmpeg` and `ffprobe` on PATH; `{tool}` was not found. {guidance}"
+        ),
+        Err(error) => anyhow::bail!("Could not run `{tool}` for video frame sampling: {error}. {guidance}"),
     }
 }
 
 /// Detect image format from magic bytes.
 fn detect_format(data: &[u8]) -> &'static str {
-    if data.len() < 4 {
-        return "unknown";
-    }
-    match &data[0..4] {
-        [0x89, b'P', b'N', b'G'] => "PNG",
-        [0xFF, 0xD8, 0xFF, _] => "JPEG",
-        [b'G', b'I', b'F', b'8'] => "GIF",
-        [b'R', b'I', b'F', b'F'] => "WEBP/TIFF",
-        [b'B', b'M', _, _] => "BMP",
+    match sniff_image_mime(data) {
+        Some("image/png") => "PNG",
+        Some("image/jpeg") => "JPEG",
+        Some("image/gif") => "GIF",
+        Some("image/webp") => "WEBP",
+        Some("image/bmp") => "BMP",
+        Some("image/tiff") => "TIFF",
+        Some("image/x-icon") => "ICO",
         _ => "unknown",
     }
 }

@@ -12,7 +12,7 @@
 
 use crate::ocr::OcrClient;
 use crate::parser::pdf_text;
-use crate::parser::pdf_render::{OCR_RENDER_DPI, PdfRenderer};
+use crate::parser::pdf_render::{OCR_RENDER_DPI, POINTS_PER_INCH, PdfRenderer};
 use crate::parser::{Parse, new_document};
 use crate::{Document, Result};
 use serde::{Deserialize, Serialize};
@@ -123,9 +123,11 @@ impl PdfParser {
     /// the fallback for streams the interpreter cannot follow.
     async fn extract_text(&self, data: &[u8]) -> Result<String> {
         let doc = super::pdf_stream::load_document(data)?;
-        let extraction = pdf_text::try_extract_positioned(&doc)?;
-        let image_pages = extraction.image_pages;
-        let lines = extraction.lines;
+        let pdf_text::PositionedExtraction {
+            lines,
+            image_pages,
+            glyph_boxes,
+        } = pdf_text::try_extract_positioned(&doc)?;
         let text_pages: std::collections::HashSet<usize> =
             lines.iter().map(|line| line.page).collect();
         let mut visual_pages: Vec<u32> = Vec::new();
@@ -276,10 +278,14 @@ impl PdfParser {
         // Same-page text/image coverage: a hybrid page keeps its text layer and
         // additionally OCRs the rendered page for the image body. Unlike an
         // image-only page this is best-effort — the text layer still indexes
-        // when rendering or OCR is unavailable — and OCR lines already covered
-        // by the text layer are dropped so the page is not duplicated.
+        // when rendering or OCR is unavailable. Before OCR, the already-extracted
+        // text-layer glyphs are painted white on the raster (pdfplumber-style
+        // glyph clipping), so the OCR pass reads only the image content; OCR
+        // lines still covered by the text layer are dropped as a fallback when
+        // clipping is unavailable and so the page is never duplicated.
         if !hybrid_pages.is_empty() && use_ocr {
             let ocr = self.ocr.as_ref().expect("OCR availability checked above");
+            let zoom = f64::from(OCR_RENDER_DPI) / POINTS_PER_INCH;
             let page_indices: Vec<usize> = hybrid_pages
                 .iter()
                 .map(|number| (*number as usize).saturating_sub(1))
@@ -305,7 +311,27 @@ impl PdfParser {
                             continue;
                         };
                         let file_name = format!("page-{number}.png");
-                        match ocr.ocr_file(&file_name, &page.png).await {
+                        let clipped;
+                        let ocr_png = match glyph_boxes.get(number) {
+                            Some(glyphs) if !glyphs.is_empty() => {
+                                match page.clip_glyphs(glyphs, zoom) {
+                                    Ok(png) => {
+                                        clipped = png;
+                                        clipped.as_slice()
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            page = number,
+                                            "Could not clip PDF text-layer glyphs from the rendered page; OCR reads the full page and duplicate lines are merged by text"
+                                        );
+                                        page.png.as_slice()
+                                    }
+                                }
+                            }
+                            _ => page.png.as_slice(),
+                        };
+                        match ocr.ocr_file(&file_name, ocr_png).await {
                             Ok(text) if !text.trim().is_empty() => {
                                 let existing = lines
                                     .iter()

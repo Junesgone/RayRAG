@@ -440,10 +440,11 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         kinds: &[
             ProviderKind::Chat,
             ProviderKind::Embedding,
+            ProviderKind::Rerank,
             ProviderKind::ImageToText,
         ],
-        models: &["Qwen/Qwen3-32B-Instruct"],
-        note: "vLLM 自托管; 发现走 /v1/models",
+        models: &["Qwen/Qwen3-32B-Instruct", "BAAI/bge-reranker-v2-m3"],
+        note: "vLLM 自托管; 发现走 /v1/models；rerank 走 Cohere v1 协议（return_documents: false）",
     },
     ProviderPreset {
         id: "Ollama",
@@ -488,10 +489,11 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         kinds: &[
             ProviderKind::Chat,
             ProviderKind::Embedding,
+            ProviderKind::Rerank,
             ProviderKind::ImageToText,
         ],
-        models: &["gpt-4"],
-        note: "LocalAI 本地 OpenAI 兼容；验证走 /v1/chat/completions 与 /v1/embeddings",
+        models: &["gpt-4", "bge-reranker-v2-m3"],
+        note: "LocalAI 本地 OpenAI 兼容；验证走 /v1/chat/completions 与 /v1/embeddings；rerank 走源站 /rerank",
     },
     ProviderPreset {
         id: "LM-Studio",

@@ -2,6 +2,35 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.141] - 2026-12-24
+
+Twelve-agent integration wave: LLM/provider discovery, rerank, OpenAI proxy, parser/PDF/OCR parity, UI and docs; coverage converges to 3 partial rows.
+
+### LLM, rerank and providers
+
+- **chat_model**: DeepSeek tool-round `reasoning_content` replay; Replicate streaming omits `max_tokens`; MiniMax `GroupId` follows provider even behind custom proxies; MWS strict request body.
+- **Model discovery**: Bedrock foundation-model discovery (API-key auth, region/status filtering), BaiduYiyan/Qianfan static 48-model catalog, discovery credential resolution, Xinference ASR and zero-token fallbacks.
+- **Rerank**: DashScope default model, HuggingFace TEI endpoint normalization and no-auth/batch behavior, local usage fallbacks, VLLM Cohere protocol, SiliconFlow/Voyage/FuturMix/RAGcon/Xinference/MWS endpoint rules, LocalAI/VLLM rerank presets.
+- **OpenAI proxy**: `/v1/models` lists factory chat models for empty-model instances; empty `metadata_condition` no longer drops RAG context; flat `tools` normalized; SSE headers aligned; `/v1/rerank` supports `top_n` and returns provider usage; 7 new HTTP protocol tests.
+
+### Parser, PDF and picture
+
+- **Docling**: parse_method typed body-text exclusions, non-body layer filtering, remote entry precedence (`document`/`documents`/`results`), native chunking warnings and feature guidance; outline/typed table/image support retained.
+- **MinerU/Mistral/SoMark**: MinerU naive/manual/paper drops caption-only unreachable media; Mistral bounds page selectors by actual PDF page count; SoMark audited unchanged.
+- **OpenDataLoader**: empty positioned tables kept for cropping; image/table crop + tenant vision enrichment wired with caption fallback and warnings.
+- **PDF**: glyph-level clipping before hybrid-page OCR, Form clipping, hybrid merge; `parser::pdf` 145 tests pass.
+- **Picture/vision/OCR**: corrected 32-character OCR length gate, stripped OCR text, real file extension uploads, safe sync bridge across runtimes, video ffmpeg/ffprobe preflight guidance, BMP/TIFF/WebP/JPEG dimension and MIME hardening, video frame prompt alignment across protocols.
+
+### UI and docs
+
+- **UI**: `/admin/sandbox-settings` 320/390px header/actions overflow fixed; legacy KB tabs become accessible tabs; agent component add buttons reach touch size.
+- **Docs**: README/README.zh-CN/advanced/providers docs updated for v0.130.141, 3039 tests, Ghostscript/env vars, `/v1` OpenAI-compatible usage, FPK dual-arch details, 40 data sources, zvec 0.9.0, WebDAV limits and provider model counts.
+- **Coverage**: code-parity re-audit moved 6 rows to `aligned`; **partial rows reduced from 9 to 3** (Docling local full model build, PDF layout/Adobe tables, chat_model request boundary); summary aligned 328 / partial 3.
+
+### Verification
+
+- **Tests**: full library suite **3,039 passed / 0 failed** (34 ignored).
+
 ## [0.130.140] - 2026-12-21
 
 Tenth multi-agent batch: parse_method sections, PDF clipping/hybrid OCR, BaiduYiyan tools, rerank usage and picture OCR fallback.
