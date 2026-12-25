@@ -33,8 +33,17 @@ COPY vendor ./vendor
 # (layout / TableFormer / OCR); it is NOT part of the default image because
 # the build downloads a prebuilt ONNX Runtime and the runtime needs the
 # Docling model files mounted under `/app/.models` (or DOCLING_RS_MODELS_DIR).
-# Opt in with --build-arg RAYRAG_FEATURES=postgres-backend,zvec-backend,docling-ml.
+# Opt in with --build-arg RAYRAG_DOCLING_ML=1 or add docling-ml to
+# --build-arg RAYRAG_FEATURES. Building it fetches a prebuilt ONNX Runtime
+# from cdn.pyke.io (ort-sys `download-binaries`) unless the ORT cache mount
+# is pre-seeded; offline image builds must pre-seed /opt/ort-cache (host
+# builds can also point ORT_LIB_LOCATION at a local runtime). Models
+# (~311 MB int8 / ~468 MB fp32) are never
+# baked into the image: mount them at /app/.models or set
+# DOCLING_RS_MODELS_DIR, then audit with
+# /opt/rayrag/fetch-docling-models.sh --verify-only --models-dir /app/.models
 ARG RAYRAG_FEATURES=postgres-backend,zvec-backend
+ARG RAYRAG_DOCLING_ML=0
 ARG ZVEC_RUST_VERSION=0.9.0
 ARG ZVEC_RELEASE_BASE=https://xget.xi-xu.me/gh/zvec-ai/zvec-rust/releases/download
 ARG ZVEC_RELEASE_FALLBACK_BASE=https://github.com/zvec-ai/zvec-rust/releases/download
@@ -46,6 +55,9 @@ ARG TARGETARCH
 # Supplied by docker compose from `git rev-parse --short HEAD`; the build
 # context has no .git, so build.rs cannot discover it on its own.
 ARG RAYRAG_BUILD_GIT_REV=
+# Prebuilt ONNX Runtime archives downloaded by ort-sys (docling-ml builds).
+# Kept in a cache mount shared across rebuilds; pre-seed it for offline builds.
+ENV ORT_CACHE_DIR=/opt/ort-cache
 # BuildKit cache mounts: the crates.io registry, the git checkouts (a git dependency
 # pulls its whole history — the arrow repository alone is ~250k objects) and the target
 # directory are reused between builds, so a rebuild only recompiles what changed. The
@@ -54,12 +66,20 @@ ARG RAYRAG_BUILD_GIT_REV=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
+    --mount=type=cache,target=/opt/ort-cache,sharing=locked \
     set -eux; \
+    FEATURES="${RAYRAG_FEATURES}"; \
+    if [ "${RAYRAG_DOCLING_ML}" = "1" ] && ! echo ",${FEATURES}," | grep -q ',docling-ml,'; then \
+      FEATURES="${FEATURES},docling-ml"; \
+    fi; \
+    if echo ",${FEATURES}," | grep -q ',docling-ml,'; then \
+      echo "== docling-ml enabled: ONNX Runtime fetched from cdn.pyke.io unless /opt/ort-cache is pre-seeded; runtime models must be mounted (not baked in)"; \
+    fi; \
     # Point the git dependency at the vendored crates so the build performs no
     # GitHub fetch; the lock file keeps every other dependency pinned.
     printf '\n[patch."https://github.com/zvec-ai/zvec-rust"]\nzvec-rust = { path = "/src/vendor/zvec-rust/zvec" }\nzvec-rust-sys = { path = "/src/vendor/zvec-rust/zvec-sys" }\n' >> Cargo.toml; \
     mkdir -p /opt/zvec/lib; \
-    if echo ",${RAYRAG_FEATURES}," | grep -q ',zvec-backend,'; then \
+    if echo ",${FEATURES}," | grep -q ',zvec-backend,'; then \
       if [ "${TARGETARCH:-amd64}" = "amd64" ] && [ -f /src/vendor/zvec-baseline/x86_64/libzvec_c_api.so ]; then \
         echo "== using vendored baseline zvec (x86-64-v2) for amd64"; \
         cp /src/vendor/zvec-baseline/x86_64/libzvec_c_api.so /opt/zvec/lib/libzvec_c_api.so; \
@@ -94,11 +114,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       test -f /opt/zvec/lib/libzvec_c_api.so; \
     fi; \
     ZVEC_LIB_DIR=/opt/zvec/lib LIBRARY_PATH=/opt/zvec/lib ZVEC_STRICT_LIB=1 \
-      cargo build --release --features "${RAYRAG_FEATURES}"; \
+      cargo build --release --features "${FEATURES}"; \
     install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-built; \
-    if echo ",${RAYRAG_FEATURES}," | grep -q ',zvec-backend,'; then \
+    if echo ",${FEATURES}," | grep -q ',zvec-backend,'; then \
       echo "== building JSON-index fallback binary (no zvec)"; \
-      cargo build --release --no-default-features --features postgres-backend; \
+      JSON_FEATURES="postgres-backend"; \
+      if echo ",${FEATURES}," | grep -q ',docling-ml,'; then JSON_FEATURES="${JSON_FEATURES},docling-ml"; fi; \
+      cargo build --release --no-default-features --features "${JSON_FEATURES}"; \
     fi; \
     install -D -m 0755 target/release/rayrag /usr/local/bin/rayrag-json-built
 
@@ -126,7 +148,10 @@ COPY --from=builder /opt/zvec/lib /opt/zvec/lib
 COPY vendor/zvec-baseline/LICENSE /opt/zvec/LICENSE.zvec
 COPY web/static /opt/rayrag-static
 COPY docker-entrypoint.sh /usr/local/bin/rayrag-entrypoint
-RUN chmod 0755 /usr/local/bin/rayrag-entrypoint \
+# Offline model tooling for docling-ml images (models themselves stay outside
+# the image, under a mounted /app/.models or DOCLING_RS_MODELS_DIR).
+COPY scripts/fetch-docling-models.sh scripts/docling-models.tsv /opt/rayrag/
+RUN chmod 0755 /usr/local/bin/rayrag-entrypoint /opt/rayrag/fetch-docling-models.sh \
     && mkdir -p /app/web
 
 ENV RUST_LOG=info \

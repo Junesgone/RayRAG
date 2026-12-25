@@ -2,9 +2,10 @@
 
 RayRAG 的模型接入统一走 OpenAI 兼容协议：
 
-- **LLM / 视觉**：配置里 `model@provider@instance`（如 `Qwen/Qwen2.5-VL-7B-Instruct@SILICONFLOW`）；`GET /v1/models` 会返回租户的对话模型选择器。内置 RAGFlow 兼容的工厂目录（73 个提供商、约 1000 条模型记录，各提供商内按模型名去重后 1008 个；类型标签 `t`：chat / embedding / rerank / image2text / tts / speech2text），`Model providers` 页面按 RAGFlow 规则展示 71 个可用提供商卡片，并支持本机 Ollama / vLLM / LM Studio / llama.cpp 等运行时。
+- **LLM / 视觉**：配置里 `model@instance@provider`（也支持省略实例的 `model@provider`；如 `Qwen/Qwen2.5-VL-7B-Instruct@default@SILICONFLOW`）；`GET /v1/models` 会返回租户的对话模型选择器。内置 RAGFlow 兼容的模型目录（73 家提供商、1009 条模型记录，按模型名去重后 1008 个；类型标签 `t`：chat / embedding / rerank / image2text（视觉）/ tts / speech2text（ASR）/ ocr）；`Model providers` 页面内置 71 张可直接添加的提供商卡片（含本机 Ollama / vLLM / LM Studio / llama.cpp 等运行时，以及 OCR / ASR / TTS 服务）。
 - **Embedding**：环境变量 `EMBED_API_BASE` + `EMBED_API_KEY` + `EMBED_MODEL`（OpenAI 兼容 `/embeddings`），或在页面设置默认向量模型；`POST /v1/embeddings` 省略 `model` 时使用该默认模型。
 - **Rerank**：环境变量 `RERANK_API_BASE` + `RERANK_API_KEY` + `RERANK_MODEL`（OpenAI 兼容 `/rerank`），或在页面设置默认重排模型；`POST /v1/rerank` 支持 `query`、`documents` 与可选 `top_n`。
+- **语音（TTS / ASR）与 OCR**：TTS/ASR 由模型工厂按提供商协议创建：TTS 支持 Fish Audio、Qwen/DashScope、智谱与 OpenAI 兼容 `/audio/speech`（StepFun、SiliconFlow、GPUStack、Xinference、Ollama 变体）；ASR 支持 GreenPT、Qwen/DashScope（含 Fun-ASR）、智谱、腾讯云及 OpenAI 兼容 `/audio/transcriptions`（GPUStack、Xinference、FunASR 等变体）；通用 `RAYRAG_TTS_*` / `RAYRAG_ASR_*` 仍可指向自定义 OpenAI 兼容端点。OCR 类型目录条目（MinerU、PaddleOCR、OpenDataLoader、SoMark、Mistral OCR）复用对应解析客户端，需配置解析器地址/密钥（见 README「OCR 与 PDF 版面后端」），不通过通用对话模型调用。
 - **本机 GPU 端点**：推荐先用本机 OpenAI 兼容服务，例如：
   - LLM/视觉：`http://127.0.0.1:8000/v1`（vLLM）或 `http://127.0.0.1:11434`（Ollama）
   - Embedding：本机向量服务或同一兼容服务的 `/v1/embeddings`（例如 `http://127.0.0.1:8001/v1`）

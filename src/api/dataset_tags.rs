@@ -42,19 +42,7 @@ pub struct RenameTagRequest {
 /// The `tag_kwd` values on one chunk: upstream stores a list, RayRAG keeps the
 /// doc-store representation (a JSON array string or a comma-joined string).
 fn chunk_tags(metadata: &std::collections::HashMap<String, String>) -> Vec<String> {
-    let Some(raw) = metadata.get("tag_kwd") else {
-        return Vec::new();
-    };
-    let trimmed = raw.trim();
-    if trimmed.starts_with('[') {
-        return serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default();
-    }
-    trimmed
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .map(str::to_string)
-        .collect()
+    crate::search::chunk_tags(metadata)
 }
 
 fn set_chunk_tags(metadata: &mut std::collections::HashMap<String, String>, tags: &[String]) {
@@ -73,15 +61,11 @@ fn set_chunk_tags(metadata: &mut std::collections::HashMap<String, String>, tags
 /// runs an aggregation over the chunks' `tag_kwd` field — document metadata tags
 /// are a different concept and do not feed this endpoint.
 pub fn tag_counts(state: &AppState, dataset_id: &str) -> Vec<(String, usize)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for chunk in state.engine.read().unwrap().chunks_for_kb(dataset_id) {
-        for tag in chunk_tags(&chunk.metadata) {
-            *counts.entry(tag).or_default() += 1;
-        }
-    }
-    let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
-    counts.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    counts
+    // Share `SearchEngine::all_tags` with the tag-QA prior so chunk tag
+    // lists (`a###b` / JSON / comma) and per-chunk de-duplication match
+    // upstream terms-aggregation semantics.
+    let engine = state.engine.read().unwrap();
+    engine.all_tags(&[dataset_id.to_string()])
 }
 
 /// Rewrite the chunks' `tag_kwd` lists with `rewrite` applied. Returns the number
@@ -298,3 +282,37 @@ pub async fn rename_tag(
 pub fn tag_summary(state: &AppState, dataset_id: &str) -> BTreeMap<String, usize> {
     tag_counts(state, dataset_id).into_iter().collect()
 }
+
+/// `retriever.all_tags_in_portion(tenant_id, tag_kb_ids, S)` over the tag
+/// KBs — the smoothed tag prior map `tag_content`/`tag_query` score against.
+pub fn all_tags_in_portion(
+    engine: &crate::search::SearchEngine,
+    dataset_ids: &[String],
+    s: f64,
+) -> HashMap<String, f64> {
+    engine.all_tags_in_portion(dataset_ids, s)
+}
+
+/// `retriever.tag_query(question, tenant_ids, tag_kb_ids, all_tags, topn_tags)`
+/// — the tag QA labelling call (`rag/app/tag.py::label_question`). The tag map
+/// is computed from `dataset_ids` when `all_tags` is not supplied.
+pub fn tag_query(
+    engine: &crate::search::SearchEngine,
+    question: &str,
+    dataset_ids: &[String],
+    all_tags: Option<&HashMap<String, f64>>,
+    topn_tags: usize,
+    s: f64,
+) -> HashMap<String, f64> {
+    let computed;
+    let all_tags = match all_tags {
+        Some(map) => map,
+        None => {
+            computed = engine.all_tags_in_portion(dataset_ids, s);
+            &computed
+        }
+    };
+    engine.tag_query(question, &[], dataset_ids, all_tags, topn_tags, s)
+}
+
+

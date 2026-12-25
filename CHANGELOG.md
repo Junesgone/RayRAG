@@ -2,6 +2,41 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.143] - 2026-12-25
+
+Parity expansion wave: LLM model factories, app-domain parser wiring, 9 chat-channel adapters, local GraphRAG NER, tag/search, built-in PDF layout heuristics, Docling model fetcher, and UI/API polish.
+
+### LLM model factories and request policy
+
+- **OCR / TTS / ASR / CV factories**: `ocr_model_for` now builds MinerU, PaddleOCR, OpenDataLoader, SoMark and Mistral OCR backends with explicit configuration errors; TTS covers FishAudio, Qwen/DashScope, Zhipu and OpenAI-compatible providers (StepFun/SiliconFlow/GPUStack/Xinference/Ollama); ASR covers GreenPT, Qwen/DashScope, Zhipu, TencentCloud, GPUStack/Xinference/FunASR/New API and OpenAI-compatible endpoints; CV routes Anthropic/Bedrock/Azure/Responses through the vision client and supports multiple images/video frames.
+- **tool_decorator**: exported Rust `FunctionTool`/`FunctionToolSession` with function-doc schema introspection and OpenAI tool schemas.
+- **Token limits**: non-DeepSeek Anthropic Messages, Responses, Bedrock and Vertex requests omit generation-limit fields, matching upstream `_clean_conf`; DeepSeek retains `max_tokens`/`max_output_tokens`.
+
+### Parsers and ingestion
+
+- **App-domain parsing**: book, paper, laws, Q&A, tag, manual, one, naive, email, table, presentation and resume are wired into ingestion with rich chunkers, domain marker stripping, raw-text domain delivery and explicit fallbacks; resume supports regex extraction plus an optional LLM extraction interface (production ingestion uses the regex path unless a client is supplied).
+- **Table / presentation / resume**: markdown and delimited table grids, numbered slide splitting, resume schema handling, `__resume__` chunk metadata and regression tests.
+- **PDF**: built-in no-model layout heuristics detect column-aligned tables and figure/caption/large-image regions, emit upstream `<!--TABLE_START-->` / `<!--IMAGE_START-->` markers and fall back to positioned text; rendering is batched (8 pages/batch, 1000-page and 512 MiB budget via `RAYRAG_PDF_RENDER_BUDGET_BYTES`), removes temporary PNGs per batch and offloads blocking Ghostscript/text work.
+- **Docling**: kept `docling-ml` opt-in for offline-safe builds, added 内部辅助脚本 with SHA-256-verified model manifest (`scripts/docling-models.tsv`, `scripts/docling-models.md`), mirror/cache/offline support, Docker `RAYRAG_DOCLING_ML` + ONNX Runtime cache mount, FPK `RAYRAG_FPK_DOCLING_ML`/`RAYRAG_FPK_DOCLING_MODELS`, and OCR-detector diagnostics (`DOCLING_OCR_DET_ONNX`).
+
+### Retrieval, GraphRAG and channels
+
+- **NLP / tag search**: fixed tag-relevance feature field and Chinese question preprocessing; aligned Python rounding; added `tag_content`, `tag_query`, `all_tags_in_portion`, `sql_retrieval`, `FulltextQueryer.paragraph` and `MatchTextExpr` equivalents, chunk tag enrichment hooks and dialog SQL-retrieval tests.
+- **GraphRAG NER**: local rule/dictionary POS, NER and dependency relation extraction for Chinese/English with entity-type filtering; merges with LLM extraction (LLM wins) and powers rule/light checkpoints; no spaCy model dependency.
+- **Chat channels**: added 9 built-in adapters (Feishu, DingTalk, Discord, LINE, QQBot, Telegram, WeCom, WhatsApp + gateway) with signature verification, inbound normalization, outbound replies, retries/timeouts, bootstrap persistence, generic `/api/v1/channels/{platform}/{account_id}/event` public callbacks, registry-wide message handler registration, agent-target binding (env/config/credential/chat_id, default-agent fallback or explicit notice) and MCP/agent replies; LINE expired-reply-token fallback to push and monotonic WhatsApp gateway cursor.
+
+### API, UI and docs
+
+- **API**: named `tool_choice` must reference an offered tool; sessionless `/api/v1/chat/completions` resolves `llm_id`/`chat_model` → tenant default → deployment default.
+- **UI**: fixed legacy knowledge-base enable/disable labels, unclosed download anchor, double-escaped Langfuse documentation string and missing tooltip quote; localized `/user-setting/api` and `/admin` table chrome/controls and English-mode legacy KB messages; responsive audit 34 pages × 1280/390/320 (102 checks, 0 problems) and page audit 0 console/page/network errors.
+- **Docs**: public README/advanced/provider docs rewritten for the new capabilities; `.env.example` now 277 keys and the interface registry 277 env vars / 427 routes; all operator-only/internal artifacts remain out of the public snapshot.
+
+### Verification
+
+- Full Rust library suite: 3,202 passed, 0 failed, 34 ignored.
+- Docling model-fetcher self-test: 46 passed; PDF parser suite: 166 passed; LLM, channels, GraphRAG, NLP, UI/API targeted suites pass.
+- Docker and fnOS FPK validated on x86_64/aarch64; public release includes English notes and SHA-256 checksums.
+
 ## [0.130.142] - 2026-12-25
 
 Reliability and memory hardening wave: runtime scheduling, request limits, OpenAI proxy errors/session history, Docling 2.117.3, PDF CMap/layout, and multi-viewport UI fixes.

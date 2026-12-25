@@ -29,79 +29,39 @@ pub enum EntityType {
     Unknown,
 }
 
-/// Regex-based NER using common patterns.
+/// Local NER adapter over the rule/dictionary POS/NER pipeline in
+/// `crate::graphrag::ner`. spaCy models are not bundled in the Rust runtime, so
+/// this keeps the `graphrag_enhanced` API while delegating to the shared local
+/// backend instead of maintaining a second regex-only detector.
 pub struct NerExtractor {
-    patterns: Vec<(regex::Regex, EntityType)>,
+    language: &'static str,
 }
 
 impl NerExtractor {
     pub fn new() -> Self {
-        let patterns = [
-            (
-                r"\b(?:Dr\.|Mr\.|Mrs\.|Ms\.|Prof\.)\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b",
-                EntityType::Person,
-            ),
-            (r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", EntityType::Person),
-            (r"\b[A-Z]{2,6}\b", EntityType::Organization),
-            (
-                r"\b[A-Z][a-zA-Z&\. ]+(?:Inc\.?|Ltd\.?|Corp\.?|LLC|GmbH|Co\.?|Corporation|Limited|Group|Technologies|Systems)\b",
-                EntityType::Organization,
-            ),
-            (
-                r"\b(?:Beijing|Shanghai|Tokyo|London|Paris|New York|San Francisco|Berlin|Singapore|Sydney|Toronto)\b",
-                EntityType::Location,
-            ),
-            (
-                r"\b(?:China|Japan|USA|UK|Germany|France|Canada|Australia)\b",
-                EntityType::Location,
-            ),
-            (r"\b\d{4}-\d{2}-\d{2}\b", EntityType::Date),
-            (
-                r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}\b",
-                EntityType::Date,
-            ),
-            (
-                r"\b(?:Rust|Python|JavaScript|TypeScript|Go|Java|C\+\+|Kubernetes|Docker|TensorFlow|PyTorch|React|Vue|Angular|LLM|GPT|BERT|Transformer)\b",
-                EntityType::Technology,
-            ),
-            (
-                r"\b(?:RAGFlow|RayRAG|Elasticsearch|OpenSearch|PostgreSQL|MySQL|MongoDB|Redis|Kafka)\b",
-                EntityType::Product,
-            ),
-        ]
-        .into_iter()
-        .map(|(pattern, entity_type)| (regex::Regex::new(pattern).unwrap(), entity_type))
-        .collect();
-
-        Self { patterns }
+        Self { language: "en" }
     }
 
-    /// Extract entities from text.
+    /// Build an extractor for a configured language ("Chinese", "zh", ...).
+    pub fn with_language(raw: &str) -> Self {
+        let (language, _) = crate::graphrag::ner::normalize_language(raw);
+        Self { language }
+    }
+
+    /// Extract entities from text (no relations or token detail).
     pub fn extract(&self, text: &str) -> Vec<NerEntity> {
-        let mut entities = Vec::new();
-        let mut seen = HashSet::new();
-
-        for (re, entity_type) in &self.patterns {
-            for m in re.find_iter(text) {
-                let name = m.as_str().to_string();
-                let key = format!("{:?}:{}", entity_type, name);
-                if seen.contains(&key) {
-                    continue;
-                }
-                seen.insert(key);
-                entities.push(NerEntity {
-                    name,
-                    entity_type: entity_type.clone(),
-                    start: m.start(),
-                    end: m.end(),
-                    confidence: 0.85,
-                });
-            }
-        }
-
-        // Sort by position
-        entities.sort_by_key(|e| e.start);
-        entities
+        crate::graphrag::ner::NerExtractor::with_language(self.language)
+            .extract(text, false, false)
+            .entities
+            .into_iter()
+            .map(|entity| NerEntity {
+                entity_type: crate::graphrag::ner::entity_type_from_label(&entity.label),
+                name: entity.text,
+                start: entity.start_char,
+                end: entity.end_char,
+                confidence: entity.confidence,
+            })
+            .collect()
     }
 
     /// Extract entities grouped by type.

@@ -20,6 +20,16 @@
 #                           (default: 1; set 0 to skip)
 #   RAYRAG_FPK_JSON_BINARY  prebuilt JSON-index binary
 #                           (default: target/release/rayrag-json)
+#   RAYRAG_FPK_FEATURES     cargo feature list (default: postgres-backend,zvec-backend)
+#   RAYRAG_FPK_DOCLING_ML   set to 1 to add the opt-in docling-ml feature;
+#                           the build then needs a prebuilt ONNX
+#                           Runtime downloaded from cdn.pyke.io unless
+#                           ORT_CACHE_DIR / ORT_LIB_LOCATION is pre-seeded.
+#   RAYRAG_FPK_DOCLING_MODELS
+#                           optional pre-fetched models directory to bundle as
+#                           app/runtime/.models (requires docling-ml). Fetch it
+#                           with scripts/fetch-docling-models.sh; this script
+#                           never downloads models and the default FPK bundles none.
 #   RAYRAG_FPK_PG_ARCHIVE   pre-downloaded portable PostgreSQL archive (.txz)
 #   RAYRAG_FPK_PG_URL       portable PostgreSQL archive URL
 #   RAYRAG_FPK_PG_VERSION   portable PostgreSQL version (default: 18.7.0)
@@ -84,6 +94,30 @@ if [ "$FPK_ARCH" = "x86_64" ] && [ -f "$VENDOR_BASELINE" ] && [ -f "$ZVEC_LIB" ]
 fi
 JSON_BINARY="${RAYRAG_FPK_JSON_BINARY:-$ROOT/target/release/rayrag-json}"
 BUILD_JSON="${RAYRAG_FPK_BUILD_JSON:-1}"
+FEATURES="${RAYRAG_FPK_FEATURES:-postgres-backend,zvec-backend}"
+if [ "${RAYRAG_FPK_DOCLING_ML:-0}" = "1" ] && ! echo ",$FEATURES," | grep -q ',docling-ml,'; then
+  FEATURES="$FEATURES,docling-ml"
+fi
+DOCLING_ML_ENABLED=0
+if echo ",$FEATURES," | grep -q ',docling-ml,'; then
+  DOCLING_ML_ENABLED=1
+fi
+DOCLING_MODELS_SRC="${RAYRAG_FPK_DOCLING_MODELS:-}"
+if [ -n "$DOCLING_MODELS_SRC" ]; then
+  case "$DOCLING_MODELS_SRC" in /*) ;; *) DOCLING_MODELS_SRC="$ROOT/$DOCLING_MODELS_SRC" ;; esac
+  if [ "$DOCLING_ML_ENABLED" != 1 ]; then
+    echo "build-fpk: RAYRAG_FPK_DOCLING_MODELS requires docling-ml; set RAYRAG_FPK_DOCLING_ML=1 or add docling-ml to RAYRAG_FPK_FEATURES" >&2
+    exit 1
+  fi
+  if [ ! -d "$DOCLING_MODELS_SRC" ]; then
+    echo "build-fpk: RAYRAG_FPK_DOCLING_MODELS is not a directory: $DOCLING_MODELS_SRC" >&2
+    exit 1
+  fi
+  if [ ! -f "$DOCLING_MODELS_SRC/layout_heron_int8.onnx" ] && [ ! -f "$DOCLING_MODELS_SRC/layout_heron.onnx" ]; then
+    echo "build-fpk: no layout model under $DOCLING_MODELS_SRC (expected layout_heron_int8.onnx or layout_heron.onnx); fetch with scripts/fetch-docling-models.sh --models-dir $DOCLING_MODELS_SRC" >&2
+    exit 1
+  fi
+fi
 PG_VERSION="${RAYRAG_FPK_PG_VERSION:-18.7.0}"
 PG_URL="${RAYRAG_FPK_PG_URL:-https://maven.aliyun.com/repository/public/io/zonky/test/postgres/embedded-postgres-binaries-$PG_FLAVOR/$PG_VERSION/embedded-postgres-binaries-$PG_FLAVOR-$PG_VERSION.jar}"
 PG_ARCHIVE="${RAYRAG_FPK_PG_ARCHIVE:-$CACHE_DIR/$PG_TXZ}"
@@ -129,16 +163,23 @@ fi
 echo "== RayRAG fnOS package $VERSION"
 
 if [ "$SKIP_BUILD" != "--skip-build" ]; then
+  if [ "$DOCLING_ML_ENABLED" = 1 ]; then
+    echo "== docling-ml enabled ($FEATURES): ONNX Runtime must be pre-cached (ORT_CACHE_DIR/ORT_LIB_LOCATION) or downloadable from cdn.pyke.io"
+  fi
   echo "== cargo build --release"
-  cargo build --release --locked --features postgres-backend,zvec-backend
+  cargo build --release --locked --features "$FEATURES"
   if [ "$FPK_ARCH" = "x86_64" ] && [ "$BUILD_JSON" != "0" ]; then
     # Keep the zvec binary out of cargo's output path while the no-zvec build
     # runs, then package both.  This lets the FPK start on Tremont/N5105 CPUs
     # that cannot load the published zvec prebuilt at all.
     ZVEC_BINARY="${BINARY}.zvec"
     cp -f "$BINARY" "$ZVEC_BINARY"
+    JSON_FEATURES="postgres-backend"
+    if [ "$DOCLING_ML_ENABLED" = 1 ]; then
+      JSON_FEATURES="${JSON_FEATURES},docling-ml"
+    fi
     echo "== cargo build --release (JSON fallback, no zvec)"
-    cargo build --release --locked --no-default-features --features postgres-backend
+    cargo build --release --locked --no-default-features --features "$JSON_FEATURES"
     cp -f "$ROOT/target/release/rayrag" "$JSON_BINARY"
     BINARY="$ZVEC_BINARY"
   fi
@@ -199,6 +240,23 @@ cp -a web/static "$STAGE/app/runtime/static"
 cp -a "$ZVEC_LIB" "$STAGE/app/runtime/lib/libzvec_c_api.so"
 if [ "$BASELINE_ZVEC" = "1" ]; then
     : > "$STAGE/app/runtime/lib/.baseline-zvec"
+fi
+if [ -n "$DOCLING_MODELS_SRC" ]; then
+  echo "== bundling Docling models from $DOCLING_MODELS_SRC"
+  mkdir -p "$STAGE/app/runtime/.models"
+  cp -a "$DOCLING_MODELS_SRC/." "$STAGE/app/runtime/.models/"
+  MODEL_MB="$(du -sm "$STAGE/app/runtime/.models" | awk '{print $1}')"
+  echo "   bundled models: ${MODEL_MB} MB at app/runtime/.models (found beside the rayrag executable)"
+  echo "   verify with: scripts/fetch-docling-models.sh --verify-only --models-dir $DOCLING_MODELS_SRC"
+elif [ "$DOCLING_ML_ENABLED" = 1 ]; then
+  echo "== note: docling-ml enabled without bundled models; set DOCLING_RS_MODELS_DIR or place .models/ beside app/runtime/rayrag" >&2
+  echo "   fetch with: scripts/fetch-docling-models.sh --models-dir /path/to/.models" >&2
+fi
+if [ "$DOCLING_ML_ENABLED" = 1 ]; then
+  mkdir -p "$STAGE/app/runtime/tools"
+  cp -a "$ROOT/scripts/fetch-docling-models.sh" "$ROOT/scripts/docling-models.tsv" "$STAGE/app/runtime/tools/"
+  chmod 755 "$STAGE/app/runtime/tools/fetch-docling-models.sh"
+  chmod 644 "$STAGE/app/runtime/tools/docling-models.tsv"
 fi
 cp -a "$PG_DIR" "$STAGE/app/runtime/pgsql"
 find "$STAGE/cmd" -type f -exec chmod 755 {} +

@@ -12,6 +12,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, RwLock};
 
+mod ocr_models;
+mod speech_models;
+mod tool_decorator;
+
+pub use ocr_models::{
+    MinerUOcrModel, MistralOcrOcrModel, OpenDataLoaderOcrModel, PaddleOcrOcrModel, SoMarkOcrModel,
+};
+pub use speech_models::{
+    AsrProtocol, CompatAsrModel, FishAudioTtsModel, GreenPtAsrModel, HttpTtsModel, QwenAsrModel,
+    QwenTtsModel, TencentCloudAsrModel, TtsProtocol, ZhipuAsrModel, ZhipuTtsModel,
+};
+pub use tool_decorator::{
+    FunctionTool, FunctionToolSession, JsonType, ToolArgs, ToolFuture, ToolHandler, ToolParam,
+    build_openai_schema, is_tool, parse_param_docs,
+};
+
 tokio::task_local! {
     static LLM_REQUEST_CONTEXT: Option<LlmRequestContext>;
 }
@@ -469,6 +485,19 @@ fn is_deepseek_chat_provider(provider: Option<&str>, api_base: &str) -> bool {
         .to_ascii_lowercase()
         .contains("deepseek")
         || is_deepseek_endpoint(api_base)
+}
+
+/// Whether a native protocol builder keeps the RAGFlow generation
+/// `max_tokens` as its protocol token limit. Upstream `LiteLLMBase._clean_conf`
+/// drops `max_tokens` for every provider except DeepSeek (which maps a
+/// positive `max_completion_tokens`/`max_tokens` back to legacy `max_tokens`).
+/// The Anthropic Messages, OpenAI Responses, Bedrock Converse and Vertex
+/// builders translate the same generation setting, so they apply the same
+/// provider policy instead of always sending `max_tokens`/`max_output_tokens`/
+/// `maxTokens`/`maxOutputTokens`.
+fn native_keeps_max_tokens(config: &LlmConfig) -> bool {
+    is_deepseek_chat_provider(config.provider.as_deref(), &config.api_base)
+        || config.model.to_ascii_lowercase().contains("deepseek")
 }
 
 /// The application API (server tools, safety) is documented for deepseek-flash;
@@ -1397,10 +1426,14 @@ fn build_vertex_chat_body(
         "generationConfig": {
             "temperature": generation.temperature,
             "topP": generation.top_p,
-            "maxOutputTokens": generation.max_tokens,
             "thinkingConfig": {"thinkingBudget": 0},
         },
     });
+    // Upstream `GoogleChat._clean_conf` maps `max_tokens` to `max_output_tokens`
+    // for Gemini models (Claude models take the separate AnthropicVertex path).
+    if generation.max_tokens > 0 {
+        body["generationConfig"]["maxOutputTokens"] = serde_json::json!(generation.max_tokens);
+    }
     if let Some(system) = system {
         body["systemInstruction"] = serde_json::json!({"parts": [{"text": system}]});
     }
@@ -1829,10 +1862,12 @@ fn build_vertex_tool_body(
         "generationConfig": {
             "temperature": generation.temperature,
             "topP": generation.top_p,
-            "maxOutputTokens": generation.max_tokens,
             "thinkingConfig": {"thinkingBudget": 0},
         },
     });
+    if generation.max_tokens > 0 {
+        body["generationConfig"]["maxOutputTokens"] = serde_json::json!(generation.max_tokens);
+    }
     if let Some(system) = system {
         body["systemInstruction"] = serde_json::json!({"parts": [{"text": system}]});
     }
@@ -2217,7 +2252,6 @@ fn bedrock_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json
 
 fn bedrock_inference_config(generation: GenerationParams) -> serde_json::Value {
     serde_json::json!({
-        "maxTokens": generation.max_tokens,
         "temperature": generation.temperature,
         "topP": generation.top_p,
     })
@@ -3478,10 +3512,17 @@ fn build_anthropic_request_body(
     let (system, messages) = anthropic_messages(messages);
     let mut body = serde_json::json!({
         "model": config.model,
-        "max_tokens": generation.max_tokens,
         "messages": messages,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
+    });
+    // The native Messages protocol requires `max_tokens` on every request.
+    // Upstream LiteLLM drops the caller value for non-DeepSeek providers and
+    // the transport supplies its protocol default; do the same explicitly here.
+    body["max_tokens"] = serde_json::json!(if generation.max_tokens > 0 {
+        generation.max_tokens
+    } else {
+        4096
     });
     apply_claude_sampling_policy(&config.model, &mut body);
     if let Some(system) = system {
@@ -3529,10 +3570,12 @@ fn build_responses_request_body(
     let mut body = serde_json::json!({
         "model": config.model,
         "input": input,
-        "max_output_tokens": generation.max_tokens,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    if native_keeps_max_tokens(config) && generation.max_tokens > 0 {
+        body["max_output_tokens"] = serde_json::json!(generation.max_tokens);
+    }
     apply_responses_sampling_policy(&config.model, &mut body);
     if let Some(instructions) = instructions {
         body["instructions"] = serde_json::Value::String(instructions);
@@ -3804,10 +3847,14 @@ fn build_anthropic_tool_request_body(
     let (system, messages) = anthropic_tool_messages(messages);
     let mut body = serde_json::json!({
         "model": config.model,
-        "max_tokens": generation.max_tokens,
         "messages": messages,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
+    });
+    body["max_tokens"] = serde_json::json!(if generation.max_tokens > 0 {
+        generation.max_tokens
+    } else {
+        4096
     });
     apply_claude_sampling_policy(&config.model, &mut body);
     if let Some(system) = system {
@@ -3948,10 +3995,12 @@ fn build_responses_tool_request_body(
     let mut body = serde_json::json!({
         "model": config.model,
         "input": input,
-        "max_output_tokens": generation.max_tokens,
         "temperature": generation.temperature,
         "top_p": generation.top_p,
     });
+    if native_keeps_max_tokens(config) && generation.max_tokens > 0 {
+        body["max_output_tokens"] = serde_json::json!(generation.max_tokens);
+    }
     apply_responses_sampling_policy(&config.model, &mut body);
     if let Some(instructions) = instructions {
         body["instructions"] = serde_json::Value::String(instructions);
@@ -8739,6 +8788,29 @@ pub trait CvModel: Send + Sync {
     async fn describe(&self, image: &[u8]) -> Result<String>;
     /// Describe an image with a custom prompt.
     async fn describe_with_prompt(&self, image: &[u8], prompt: &str) -> Result<String>;
+    /// Describe several images (e.g. representative video frames) in one
+    /// request, mirroring RAGFlow `cv_model.Base._describe_video_frame`.
+    async fn describe_images(&self, _images: &[Vec<u8>], _prompt: &str) -> Result<String> {
+        anyhow::bail!(
+            "model '{}' does not support multi-image description",
+            self.model_name()
+        )
+    }
+    /// Describe representative video frames; defaults to sending them as a
+    /// multi-image request with the upstream video-frame preamble.
+    async fn describe_video_frames(&self, frames: &[Vec<u8>], prompt: &str) -> Result<String> {
+        if frames.is_empty() {
+            anyhow::bail!("video frame description requires at least one frame");
+        }
+        let prompt = prompt.trim();
+        let prompt = if prompt.is_empty() {
+            crate::vision::DEFAULT_VIDEO_PROMPT
+        } else {
+            prompt
+        };
+        let prompt = format!("{}\n\n{prompt}", crate::vision::VIDEO_FRAMES_PREFIX);
+        self.describe_images(frames, &prompt).await
+    }
 }
 
 /// Speech-to-text model abstraction — RAGFlow `sequence2txt_model.Base`.
@@ -8809,6 +8881,35 @@ impl OpenAiCvModel {
         }])
     }
 
+    async fn describe_images_raw(&self, images: &[Vec<u8>], prompt: &str) -> Result<String> {
+        if images.is_empty() {
+            anyhow::bail!("vision request requires at least one image");
+        }
+        let prompt = if prompt.trim().is_empty() {
+            format!("Describe this image in {}.", self.lang)
+        } else {
+            prompt.to_string()
+        };
+        let mut content = Vec::with_capacity(images.len() + 1);
+        content.push(serde_json::json!({"type": "text", "text": prompt}));
+        for image in images {
+            content.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:image/png;base64,{}", base64_encode(image))}
+            }));
+        }
+        let body = serde_json::json!({
+            "model": self.client.model_name(),
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 512,
+        });
+        let json = self.client.chat_raw(body).await?;
+        Ok(json["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+
     /// Describe an image as a rendered document page — RAGFlow
     /// `cv_model.Base.describe` semantics with the full
     /// `vision_llm_describe_prompt.md` transcription prompt (the
@@ -8874,6 +8975,10 @@ impl CvModel for OpenAiCvModel {
             .as_str()
             .unwrap_or_default()
             .to_string())
+    }
+
+    async fn describe_images(&self, images: &[Vec<u8>], prompt: &str) -> Result<String> {
+        self.describe_images_raw(images, prompt).await
     }
 }
 
@@ -8948,6 +9053,7 @@ impl TtsModel for OpenAiTtsModel {
 pub struct UnsupportedModel {
     kind: &'static str,
     model: String,
+    detail: Option<String>,
 }
 
 impl UnsupportedModel {
@@ -8955,15 +9061,34 @@ impl UnsupportedModel {
         Self {
             kind,
             model: model.to_string(),
+            detail: None,
+        }
+    }
+
+    /// Stub that carries the factory/configuration error so it surfaces when
+    /// the model is actually invoked (the factory itself returns a `Box`).
+    pub fn with_detail(kind: &'static str, model: &str, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            model: model.to_string(),
+            detail: Some(detail.into()),
         }
     }
 
     fn error(&self) -> anyhow::Error {
-        anyhow::anyhow!(
-            "model kind '{}' (model '{}') has no Rust backend yet",
-            self.kind,
-            self.model
-        )
+        match &self.detail {
+            Some(detail) => anyhow::anyhow!(
+                "model kind '{}' (model '{}') is not available: {}",
+                self.kind,
+                self.model,
+                detail
+            ),
+            None => anyhow::anyhow!(
+                "model kind '{}' (model '{}') has no Rust backend yet",
+                self.kind,
+                self.model
+            ),
+        }
     }
 }
 
@@ -9017,6 +9142,41 @@ fn resolve_base_url(provider: &str, api_base: Option<&str>, fallback: &str) -> S
         .map(str::to_string)
         .or_else(|| crate::providers::provider_default_base(provider, provider))
         .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Normalize a provider name/id for factory dispatch (`Fish Audio` /
+/// `fish_audio` / `fish-audio` all match).
+fn provider_key(provider: &str) -> String {
+    provider.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// Explicit override or the provider preset base, when either is configured.
+fn configured_provider_base(provider: &str, api_base: Option<&str>) -> Option<String> {
+    api_base
+        .map(str::to_string)
+        .or_else(|| crate::providers::provider_default_base(provider, provider))
+}
+
+fn is_tongyi_provider(key: &str) -> bool {
+    matches!(
+        key,
+        "tongyi-qianwen" | "tongyi" | "dashscope" | "qwen" | "qianwen"
+    )
+}
+
+fn ocr_provider_supported(provider: &str) -> bool {
+    matches!(
+        provider_key(provider).as_str(),
+        "mineru"
+            | "paddleocr"
+            | "paddle-ocr"
+            | "opendataloader"
+            | "opendata-loader"
+            | "somark"
+            | "so-mark"
+            | "mistral"
+            | "mistral-ocr"
+    )
 }
 
 /// Create a chat model for a provider — RAGFlow `ChatModel[_FACTORY_NAME]`.
@@ -9086,6 +9246,14 @@ pub fn cv_model_for(
     api_base: Option<&str>,
 ) -> Box<dyn CvModel> {
     let base = resolve_base_url(provider, api_base, "https://api.openai.com/v1");
+    if crate::vision::vision_client_supports(&base, api_key, provider) {
+        return Box::new(crate::vision::VisionClient::new(crate::vision::VisionConfig {
+            api_base: base,
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            lang: "Chinese".to_string(),
+        }));
+    }
     let client = LlmClient::new(LlmConfig {
         api_base: base,
         api_key: api_key.to_string(),
@@ -9096,65 +9264,192 @@ pub fn cv_model_for(
 }
 
 /// Create a speech-to-text model for a provider — RAGFlow
-/// `Seq2txtModel[_FACTORY_NAME]` (GPTSeq2txt family).
+/// `Seq2txtModel[_FACTORY_NAME]`: native GreenPT `/listen`, DashScope
+/// Qwen/Fun-ASR-Flash, Zhipu WAV/MP3, Tencent Cloud TC3 and the
+/// OpenAI-compatible `/audio/transcriptions` family.
 pub fn seq2txt_model_for(
     provider: &str,
     api_key: &str,
     model: &str,
     api_base: Option<&str>,
 ) -> Box<dyn Seq2txtModel> {
+    let key = provider_key(provider);
     let base = resolve_base_url(provider, api_base, "https://api.openai.com/v1");
-    let client = LlmClient::new(LlmConfig {
-        api_base: base,
-        api_key: api_key.to_string(),
-        model: model.to_string(),
-        ..LlmConfig::default()
-    });
-    Box::new(OpenAiSeq2txtModel::new(client))
+    let provider_base = configured_provider_base(provider, api_base);
+    let built: Result<Box<dyn Seq2txtModel>> = match key.as_str() {
+        "greenpt" => GreenPtAsrModel::new(provider_base.as_deref(), api_key, model)
+            .map(|model| Box::new(model) as Box<dyn Seq2txtModel>),
+        "tencent-cloud" | "tencentcloud" => {
+            // The Tencent Cloud preset base is the Hunyuan chat endpoint;
+            // ASR must use its own asr.tencentcloudapi.com default unless the
+            // caller passed an explicit api_base.
+            TencentCloudAsrModel::from_key(api_key, model, api_base)
+                .map(|model| Box::new(model) as Box<dyn Seq2txtModel>)
+        }
+        k if is_tongyi_provider(k) => Ok(Box::new(QwenAsrModel::new(
+            provider_base.as_deref(),
+            api_key,
+            model,
+        ))),
+        "zhipu-ai" | "zhipu" | "zhipuai" | "glm" => Ok(Box::new(ZhipuAsrModel::new(
+            provider_base.as_deref(),
+            api_key,
+            model,
+        ))),
+        "ragcon" => return Box::new(UnsupportedModel::new("seq2txt", model)),
+        "azure-openai" => {
+            return Box::new(UnsupportedModel::with_detail(
+                "seq2txt",
+                model,
+                "Azure OpenAI ASR uses the Azure deployment endpoint, which is not implemented yet",
+            ));
+        }
+        _ => {
+            let protocol = match key.as_str() {
+                "gpustack" => AsrProtocol::GpuStack,
+                "xinference" => AsrProtocol::Xinference,
+                "funasr" => AsrProtocol::FunAsr,
+                "new-api" | "newapi" => AsrProtocol::NewApi,
+                _ => AsrProtocol::OpenAi,
+            };
+            Ok(Box::new(CompatAsrModel::new(
+                &base,
+                api_key,
+                model,
+                None,
+                protocol,
+            )))
+        }
+    };
+    match built {
+        Ok(model) => model,
+        Err(error) => Box::new(UnsupportedModel::with_detail(
+            "seq2txt",
+            model,
+            format!("{error:#}"),
+        )),
+    }
 }
 
 /// Create a text-to-speech model for a provider — RAGFlow
-/// `TTSModel[_FACTORY_NAME]` (OpenAITTS family).
+/// `TTSModel[_FACTORY_NAME]`: Fish Audio, Qwen/DashScope, Zhipu and the
+/// OpenAI-compatible `/audio/speech` family (StepFun / SiliconFlow /
+/// GPUStack / Xinference / Ollama variants included).
 pub fn tts_model_for(
     provider: &str,
     api_key: &str,
     model: &str,
     api_base: Option<&str>,
 ) -> Box<dyn TtsModel> {
+    let key = provider_key(provider);
     let base = resolve_base_url(provider, api_base, "https://api.openai.com/v1");
-    let client = LlmClient::new(LlmConfig {
-        api_base: base,
-        api_key: api_key.to_string(),
-        model: model.to_string(),
-        ..LlmConfig::default()
-    });
-    Box::new(OpenAiTtsModel::new(client, "alloy"))
+    let explicit_voice = std::env::var("RAYRAG_TTS_VOICE")
+        .ok()
+        .map(|voice| voice.trim().to_string())
+        .filter(|voice| !voice.is_empty());
+    let voice = if is_tongyi_provider(&key)
+        || matches!(key.as_str(), "siliconflow" | "siliconflow-intl" | "ollama")
+    {
+        explicit_voice.clone().unwrap_or_default()
+    } else {
+        crate::audio::tts_voice_for(&base, model)
+    };
+    let protocol = match key.as_str() {
+        "stepfun" => TtsProtocol::StepFun,
+        "siliconflow" | "siliconflow-intl" => TtsProtocol::SiliconFlow,
+        "gpustack" => TtsProtocol::GpuStack,
+        "xinference" => TtsProtocol::Xinference,
+        "ollama" => TtsProtocol::Ollama,
+        _ => TtsProtocol::OpenAi,
+    };
+    match key.as_str() {
+        "fish-audio" | "fishaudio" => {
+            let fish_base = configured_provider_base(provider, api_base);
+            match FishAudioTtsModel::from_key(api_key, model, fish_base.as_deref()) {
+                Ok(model) => Box::new(model),
+                Err(error) => Box::new(UnsupportedModel::with_detail(
+                    "tts",
+                    model,
+                    format!("{error:#}"),
+                )),
+            }
+        }
+        "zhipu-ai" | "zhipu" | "zhipuai" | "glm" => Box::new(ZhipuTtsModel::new(
+            api_base,
+            api_key,
+            model,
+            explicit_voice.as_deref(),
+        )),
+        "ragcon" | "xunfei-spark" | "xunfei" | "spark" => {
+            Box::new(UnsupportedModel::new("tts", model))
+        }
+        k if is_tongyi_provider(k) => {
+            let qwen_base = configured_provider_base(provider, api_base);
+            Box::new(QwenTtsModel::new(
+                qwen_base.as_deref(),
+                api_key,
+                model,
+                &voice,
+            ))
+        }
+        _ => Box::new(HttpTtsModel::new(&base, api_key, model, &voice, protocol)),
+    }
 }
 
 /// Create an OCR model for a provider — RAGFlow `OcrModel[_FACTORY_NAME]`.
-/// No Rust OCR backend exists yet (upstream uses Python MinerU/Paddle), so
-/// this always returns the explicit-error stub.
+/// MinerU / PaddleOCR / OpenDataLoader / SoMark / Mistral OCR reuse the
+/// production parser clients; a missing configuration or an unknown provider
+/// returns a stub that reports the exact error when invoked.
 pub fn ocr_model_for(
     provider: &str,
     api_key: &str,
     model: &str,
     api_base: Option<&str>,
 ) -> Box<dyn OcrModel> {
-    let _ = (provider, api_key, api_base);
-    Box::new(UnsupportedModel::new("ocr", model))
+    let base = configured_provider_base(provider, api_base);
+    let built: Result<Box<dyn OcrModel>> = match provider_key(provider).as_str() {
+        "mineru" => MinerUOcrModel::from_key(api_key, model, base.as_deref())
+            .map(|model| Box::new(model) as Box<dyn OcrModel>),
+        "paddleocr" | "paddle-ocr" => {
+            PaddleOcrOcrModel::from_key(api_key, model, base.as_deref())
+                .map(|model| Box::new(model) as Box<dyn OcrModel>)
+        }
+        "opendataloader" | "opendata-loader" => {
+            OpenDataLoaderOcrModel::from_key(api_key, model, base.as_deref())
+                .map(|model| Box::new(model) as Box<dyn OcrModel>)
+        }
+        "somark" | "so-mark" => SoMarkOcrModel::from_key(api_key, model, base.as_deref())
+            .map(|model| Box::new(model) as Box<dyn OcrModel>),
+        "mistral" | "mistral-ocr" => {
+            MistralOcrOcrModel::from_key(api_key, model, base.as_deref())
+                .map(|model| Box::new(model) as Box<dyn OcrModel>)
+        }
+        _ => return Box::new(UnsupportedModel::new("ocr", model)),
+    };
+    match built {
+        Ok(model) => model,
+        Err(error) => Box::new(UnsupportedModel::with_detail(
+            "ocr",
+            model,
+            format!("{error:#}"),
+        )),
+    }
 }
 
 /// Whether a factory can construct a working (non-stub) model of `kind` for
-/// `provider`. OCR is the only kind with no Rust backend.
+/// `provider`.
 pub fn model_kind_supported(kind: ModelKind, provider: &str) -> bool {
+    if provider.trim().is_empty() {
+        return false;
+    }
+    let key = provider_key(provider);
     match kind {
-        ModelKind::Ocr => false,
-        ModelKind::Chat
-        | ModelKind::Embedding
-        | ModelKind::Rerank
-        | ModelKind::Cv
-        | ModelKind::Seq2txt
-        | ModelKind::Tts => !provider.is_empty(),
+        ModelKind::Ocr => ocr_provider_supported(provider),
+        ModelKind::Tts => {
+            !matches!(key.as_str(), "ragcon" | "xunfei-spark" | "xunfei" | "spark")
+        }
+        ModelKind::Seq2txt => !matches!(key.as_str(), "ragcon" | "azure-openai"),
+        ModelKind::Chat | ModelKind::Embedding | ModelKind::Rerank | ModelKind::Cv => true,
     }
 }
 

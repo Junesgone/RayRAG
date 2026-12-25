@@ -344,12 +344,12 @@ pub fn entity_type_from_str(s: &str) -> EntityType {
     match s.to_uppercase().as_str() {
         "PERSON" | "人" => EntityType::Person,
         "ORGANIZATION" | "ORG" | "组织" => EntityType::Organization,
-        "LOCATION" | "GEO" | "地点" => EntityType::Location,
+        "LOCATION" | "GEO" | "GPE" | "地点" => EntityType::Location,
         "DATE" | "时间" => EntityType::Date,
         "TECHNOLOGY" | "技术" => EntityType::Technology,
         "PRODUCT" | "产品" => EntityType::Product,
         "EVENT" | "事件" => EntityType::Event,
-        "CONCEPT" | "概念" => EntityType::Concept,
+        "CONCEPT" | "CATEGORY" | "概念" | "分类" => EntityType::Concept,
         _ => EntityType::Unknown,
     }
 }

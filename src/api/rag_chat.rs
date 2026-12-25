@@ -121,6 +121,79 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Model selector for the guide's session-less mode: an explicit
+/// `llm_id`/`chat_model` wins over the tenant's configured default chat model.
+fn sessionless_chat_selector<'a>(
+    requested: Option<&'a str>,
+    tenant_default: Option<&'a str>,
+) -> Option<&'a str> {
+    requested
+        .filter(|value| !value.trim().is_empty())
+        .or(tenant_default)
+}
+
+/// Resolve the client for a session-less guide chat turn the same way the
+/// session-backed path resolves its model: the explicit selector (or tenant
+/// default) is looked up in the tenant model store before the deployment-wide
+/// fallback. The old session-less branch called `state.llm` directly, so
+/// `chat_model`/`llm_id` and the tenant default were silently ignored.
+fn sessionless_chat_client(
+    state: &AppState,
+    auth: &AuthContext,
+    chat_model: Option<&str>,
+) -> anyhow::Result<Option<std::sync::Arc<crate::llm::LlmClient>>> {
+    let tenant_default = state.tenant_models.default_chat_model(&auth.user_id);
+    let selector = sessionless_chat_selector(chat_model, tenant_default.as_deref());
+    let tenant_llm = state
+        .tenant_models
+        .resolve(
+            &state.providers,
+            &auth.user_id,
+            crate::api::tenant_models::ModelCapability::Chat,
+            selector,
+        )?
+        .map(|model| std::sync::Arc::new(model.llm_client()));
+    Ok(tenant_llm.or_else(|| state.llm.clone()))
+}
+
+/// Answer one session-less chat turn (no `chat_id`/`session_id`). Mirrors the
+/// session-backed answer shape so both modes produce the same
+/// `GeneratedChatAnswer` and the same error when no chat model exists.
+async fn sessionless_chat_answer(
+    state: &AppState,
+    auth: &AuthContext,
+    chat_model: Option<&str>,
+    history: &[crate::llm::ChatMessage],
+    question: &str,
+    generation: crate::generation_params::GenerationParamsPatch,
+    on_chunk: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+) -> anyhow::Result<crate::api::features::GeneratedChatAnswer> {
+    let mut messages = vec![crate::llm::ChatMessage::new("user", question.to_string())];
+    if let Some(previous) = history.last() {
+        messages.insert(0, previous.clone());
+    }
+    let Some(client) = sessionless_chat_client(state, auth, chat_model)? else {
+        return Err(anyhow::anyhow!(
+            "No chat model is configured on this deployment"
+        ));
+    };
+    let answer = crate::llm::with_llm_request_context(
+        None,
+        Some(auth.user_id.as_str()),
+        client.chat_completion_with_generation(&messages, generation),
+    )
+    .await?;
+    if let Some(on_chunk) = on_chunk {
+        on_chunk(&answer.content);
+    }
+    Ok(crate::api::features::GeneratedChatAnswer {
+        answer: answer.content,
+        citations: Vec::new(),
+        references: Vec::new(),
+        usage: answer.usage,
+    })
+}
+
 /// Persist one completed guide chat turn. The streaming and non-streaming frames
 /// both expose `message_id`; storing the exchange under that id keeps regenerate
 /// and feedback calls addressed to the id the client was given. A session-less
@@ -354,30 +427,16 @@ pub async fn chat_completions(
             };
             let generated = if session_id.is_empty() {
                 // No session means no dataset: answer with the tenant's default chat model.
-                let mut messages = vec![crate::llm::ChatMessage::new("user", &question)];
-                if let Some(previous) = history.last() {
-                    messages.insert(0, previous.clone());
-                }
-                match state.llm.as_ref() {
-                    Some(client) => crate::llm::with_llm_request_context(
-                        None,
-                        Some(auth.user_id.as_str()),
-                        client.chat_completion_with_generation(&messages, generation),
-                    )
-                    .await
-                    .map(|answer| {
-                        on_chunk(&answer.content);
-                        crate::api::features::GeneratedChatAnswer {
-                            answer: answer.content,
-                            citations: Vec::new(),
-                            references: Vec::new(),
-                            usage: answer.usage,
-                        }
-                    }),
-                    None => Err(anyhow::anyhow!(
-                        "No chat model is configured on this deployment"
-                    )),
-                }
+                sessionless_chat_answer(
+                    &state,
+                    &auth,
+                    chat_model.as_deref(),
+                    &history,
+                    &question,
+                    generation,
+                    Some(on_chunk),
+                )
+                .await
             } else {
                 crate::api::features::generate_chat_answer(
                     &state,
@@ -459,28 +518,16 @@ pub async fn chat_completions(
             .unwrap_or_default()
     };
     let generated = if session_id.is_empty() {
-        let messages = vec![crate::llm::ChatMessage::new("user", &question)];
-        match match state.llm.as_ref() {
-            Some(client) => {
-                crate::llm::with_llm_request_context(
-                    None,
-                    Some(auth.user_id.as_str()),
-                    client.chat_completion_with_generation(&messages, body.generation),
-                )
-                .await
-            }
-            None => Err(anyhow::anyhow!(
-                "No chat model is configured on this deployment"
-            )),
-        } {
-            Ok(answer) => Ok(crate::api::features::GeneratedChatAnswer {
-                answer: answer.content,
-                citations: Vec::new(),
-                references: Vec::new(),
-                usage: answer.usage,
-            }),
-            Err(error) => Err(error),
-        }
+        sessionless_chat_answer(
+            &state,
+            &auth,
+            chat_model.as_deref(),
+            &history,
+            &question,
+            body.generation,
+            None,
+        )
+        .await
     } else {
         crate::api::features::generate_chat_answer(
             &state,

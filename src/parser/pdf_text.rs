@@ -29,6 +29,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 
+/// Cap on painted Image XObject regions retained per page for built-in layout
+/// heuristics. A page cannot retain unbounded figure boxes (a content stream
+/// may paint the same image repeatedly), so the per-page operation budget is
+/// paired with this tighter bound.
+const MAX_IMAGE_BOXES_PER_PAGE: usize = 2048;
+
 /// One extracted text line with its page-local box in PDF points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PositionedLine {
@@ -47,6 +53,22 @@ pub struct PositionedLine {
     /// Height of the page the line sits on, in points. The paragraph merge
     /// needs it to rebuild upstream's cumulative page heights.
     pub page_height: f64,
+    /// Horizontal cells split by wide gaps inside the line. Empty for ordinary
+    /// single-column prose; populated only when a line contains multiple runs
+    /// separated by a table-like gap, so built-in layout heuristics can detect
+    /// aligned table rows without retaining per-glyph boxes for every page.
+    pub cells: Vec<LineCell>,
+}
+
+/// One horizontal cell (columns of a table row) inside a [`PositionedLine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineCell {
+    /// Left edge in PDF points.
+    pub x0: f64,
+    /// Right edge in PDF points.
+    pub x1: f64,
+    /// Cell text.
+    pub text: String,
 }
 
 impl PositionedLine {
@@ -296,6 +318,11 @@ pub(crate) struct PositionedExtraction {
     /// text layer is never read twice; pages without raster content keep an
     /// empty list.
     pub glyph_boxes: std::collections::BTreeMap<u32, Vec<BBox>>,
+    /// Painted Image XObject regions (PDF points, top-left origin) per page,
+    /// used by the built-in layout heuristics to identify figure regions.
+    pub image_boxes: std::collections::BTreeMap<u32, Vec<BBox>>,
+    /// Displayed page-box dimensions (width, height) in PDF points per page.
+    pub page_sizes: std::collections::BTreeMap<u32, (f64, f64)>,
 }
 
 /// Extract every text line and record pages that paint images.
@@ -323,6 +350,8 @@ fn try_extract_positioned_with_cmap_dirs(
     let mut lines = Vec::new();
     let mut image_pages = std::collections::BTreeSet::new();
     let mut glyph_boxes = std::collections::BTreeMap::new();
+    let mut image_boxes = std::collections::BTreeMap::new();
+    let mut page_sizes = std::collections::BTreeMap::new();
     let resource_limit = super::pdf_stream::stream_limit_bytes();
     let mut remaining_text_bytes = resource_limit;
     let mut pages: Vec<(u32, lopdf::ObjectId)> = doc
@@ -384,6 +413,7 @@ fn try_extract_positioned_with_cmap_dirs(
             forms: Vec::new(),
             depth: 0,
             image_draw: false,
+            image_boxes: Vec::new(),
             collect_glyphs,
             remaining_bytes: resource_limit,
             remaining_operations: 1_000_000,
@@ -403,9 +433,29 @@ fn try_extract_positioned_with_cmap_dirs(
         if page_paints_image {
             image_pages.insert(number);
         }
+        let device_image_boxes = std::mem::take(&mut interpreter.image_boxes);
         drop(interpreter);
         drop(state);
         drop(content);
+        page_sizes.insert(number, (geometry.width, geometry.height));
+        let projected_image_boxes: Vec<BBox> = device_image_boxes
+            .into_iter()
+            .filter_map(|[min_x, min_y, max_x, max_y]| {
+                let bbox = BBox::new(
+                    geometry.project_x(min_x),
+                    geometry.project_x(max_x),
+                    geometry.project_top(max_y),
+                    geometry.project_top(min_y),
+                );
+                (bbox.is_finite() && bbox.x1 > bbox.x0 && bbox.bottom > bbox.top)
+                    .then_some(bbox)
+            })
+            .collect();
+        let image_metadata_bytes =
+            projected_image_boxes.len() as u64 * std::mem::size_of::<BBox>() as u64;
+        if !projected_image_boxes.is_empty() {
+            image_boxes.insert(number, projected_image_boxes);
+        }
         let raw_text_bytes = runs.iter().map(|run| run.text.len() as u64).sum::<u64>();
         let (page_lines, page_glyphs) = geometry.lines(number as usize, runs);
         let visible_text_bytes = page_lines
@@ -425,7 +475,21 @@ fn try_extract_positioned_with_cmap_dirs(
             })
             .sum::<u64>()
             .saturating_add(glyph_bytes);
-        let cost = metadata_bytes.saturating_add(visible_text_bytes.saturating_sub(raw_text_bytes));
+        let cell_bytes = page_lines
+            .iter()
+            .map(|line| {
+                line.cells
+                    .iter()
+                    .map(|cell| {
+                        std::mem::size_of::<LineCell>() as u64 + cell.text.len() as u64
+                    })
+                    .sum::<u64>()
+            })
+            .sum::<u64>();
+        let cost = metadata_bytes
+            .saturating_add(cell_bytes)
+            .saturating_add(image_metadata_bytes)
+            .saturating_add(visible_text_bytes.saturating_sub(raw_text_bytes));
         remaining_text_bytes = remaining_text_bytes.checked_sub(cost).ok_or_else(|| anyhow::anyhow!("PDF page {number} position metadata exceeds the RAYRAG_PDF_STREAM_LIMIT_BYTES document budget. Split or export a smaller PDF and upload it again."))?;
         if page_paints_image && !page_glyphs.is_empty() {
             glyph_boxes.insert(number, page_glyphs);
@@ -436,6 +500,8 @@ fn try_extract_positioned_with_cmap_dirs(
         lines,
         image_pages,
         glyph_boxes,
+        image_boxes,
+        page_sizes,
     })
 }
 
@@ -629,16 +695,60 @@ impl PageGeometry {
         });
         let mut text = String::new();
         let mut previous_end: Option<(f64, f64)> = None;
+        let mut cells: Vec<LineCell> = Vec::new();
+        let mut current_cell: Option<(f64, f64, String)> = None;
         for run in &runs {
+            let mut start_new_cell = false;
+            let mut separate_value = false;
             if let Some((end, size)) = previous_end {
                 let gap = run.x0 - end;
                 let trimmed = run.text.trim_start();
-                if gap > (size * 0.25).max(1.0) && !text.ends_with(' ') && !trimmed.is_empty() {
+                separate_value = gap > (size * 0.25).max(1.0) && !trimmed.is_empty();
+                if separate_value && !text.ends_with(' ') {
                     text.push(' ');
                 }
+                // A gap wider than one em (and at least 8 pt) splits columns.
+                start_new_cell = gap > (size * 1.0).max(8.0);
             }
             text.push_str(&run.text);
+            if start_new_cell {
+                if let Some((cell_x0, cell_x1, cell_text)) = current_cell.take() {
+                    let cell_text = cell_text.trim();
+                    if !cell_text.is_empty() {
+                        cells.push(LineCell {
+                            x0: cell_x0,
+                            x1: cell_x1,
+                            text: cell_text.to_owned(),
+                        });
+                    }
+                }
+            }
+            match &mut current_cell {
+                Some((_, cell_x1, cell_text)) => {
+                    *cell_x1 = cell_x1.max(run.x1);
+                    if separate_value && !cell_text.ends_with(' ') {
+                        cell_text.push(' ');
+                    }
+                    cell_text.push_str(&run.text);
+                }
+                None => current_cell = Some((run.x0, run.x1, run.text.clone())),
+            }
             previous_end = Some((run.x1, run.size));
+        }
+        if let Some((cell_x0, cell_x1, cell_text)) = current_cell {
+            let cell_text = cell_text.trim();
+            if !cell_text.is_empty() {
+                cells.push(LineCell {
+                    x0: cell_x0,
+                    x1: cell_x1,
+                    text: cell_text.to_owned(),
+                });
+            }
+        }
+        // Ordinary prose keeps one cell; drop the duplicate text to keep the
+        // per-line metadata cost unchanged.
+        if cells.len() <= 1 {
+            cells.clear();
         }
         let text = text.trim().to_owned();
         if text.is_empty() {
@@ -662,6 +772,7 @@ impl PageGeometry {
             bottom,
             text,
             page_height: self.height,
+            cells,
         };
         let glyphs = runs
             .iter()
@@ -851,6 +962,9 @@ struct ContentInterpreter<'a> {
     depth: usize,
     /// Set when an Image XObject is painted on the page or inside a Form.
     image_draw: bool,
+    /// Device-space bounding boxes of painted Image XObjects (PDF unit square
+    /// transformed by the active CTM, clipped to the active clip path).
+    image_boxes: Vec<[f64; 4]>,
     /// Collect per-glyph device-space rectangles for pages that may paint
     /// raster content (see [`PositionedExtraction::glyph_boxes`]).
     collect_glyphs: bool,
@@ -918,6 +1032,26 @@ impl ContentInterpreter<'_> {
         let subtype = stream.dict.get(b"Subtype")?.as_name()?;
         if subtype == b"Image" {
             self.image_draw = true;
+            let mut bounds: Option<ClipRect> = None;
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let (device_x, device_y) = state.ctm.apply(x, y);
+                add_path_point(&mut bounds, device_x, device_y);
+            }
+            if let Some(mut box_bounds) = bounds {
+                if let Some(clip) = state.clip {
+                    box_bounds = box_bounds.intersect(clip);
+                }
+                if !box_bounds.is_empty()
+                    && self.image_boxes.len() < MAX_IMAGE_BOXES_PER_PAGE
+                {
+                    self.image_boxes.push([
+                        box_bounds.min_x,
+                        box_bounds.min_y,
+                        box_bounds.max_x,
+                        box_bounds.max_y,
+                    ]);
+                }
+            }
             return Ok(());
         }
         if subtype != b"Form" {

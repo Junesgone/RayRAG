@@ -24,6 +24,18 @@
 //!   (event + URL-verification challenge). This is the channel the Boss
 //!   environment actually uses.
 
+pub mod common;
+pub mod dingtalk;
+pub mod discord;
+pub mod gateway;
+pub mod line;
+pub mod qqbot;
+pub mod telegram;
+pub mod wecom;
+pub mod whatsapp;
+
+
+
 use async_trait::async_trait;
 use axum::{
     Json,
@@ -63,6 +75,38 @@ pub struct IncomingMessage {
     /// Raw platform payload (RAGFlow `raw`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
+    /// Mentioned users normalized across platforms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
+    /// Media attachments normalized across platforms (image/audio/video/file).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MediaAttachment>,
+}
+
+/// One user mentioned in an inbound message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mention {
+    /// Platform user id (open_id / user_id / username handle).
+    pub id: String,
+    /// Display name / handle when the platform exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// One media attachment on an inbound message (RAGFlow normalizes text only;
+/// RayRAG additionally keeps file references so handlers can fetch media).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaAttachment {
+    /// `image` | `audio` | `video` | `file` | `document` | ...
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
 }
 
 /// Outbound message — RAGFlow `OutgoingMessage` contract.
@@ -215,9 +259,32 @@ pub trait Channel: Send + Sync {
                 .unwrap_or("")
                 .to_string(),
             raw: Some(payload.clone()),
+            mentions: Vec::new(),
+            media: Vec::new(),
         };
         self.dispatch(incoming).await;
         Ok(None)
+    }
+
+    /// Raw platform webhook handling with headers / query / raw body available
+    /// for signature verification (LINE, WeCom, ...). The default parses JSON and
+    /// delegates to [`Channel::handle_raw`].
+    async fn handle_inbound(
+        &self,
+        request: &common::InboundHttp,
+    ) -> anyhow::Result<common::InboundReply> {
+        let payload: serde_json::Value = request.body_json()?;
+        match self.handle_raw(&payload).await? {
+            Some(reply) => Ok(common::InboundReply::Json(reply)),
+            None => Ok(common::InboundReply::Json(
+                serde_json::json!({ "code": 0, "message": "ok" }),
+            )),
+        }
+    }
+
+    /// Runtime status snapshot for platforms with live state (WhatsApp).
+    fn runtime_snapshot(&self) -> Option<serde_json::Value> {
+        None
     }
 }
 
@@ -233,11 +300,25 @@ pub trait Channel: Send + Sync {
 pub struct ChannelRegistry {
     builders: RwLock<HashMap<String, ChannelBuilder>>,
     running: RwLock<HashMap<String, Arc<dyn Channel>>>,
+    handler: RwLock<Option<MessageHandler>>,
 }
 
 impl ChannelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register the inbound message handler for the whole registry: it is
+    /// applied to channels already running and to every channel started later
+    /// (server bootstrap installs the chat/agent dispatcher here before
+    /// `start_all`/`start_from_records`).
+    pub async fn set_message_handler(&self, handler: MessageHandler) {
+        *self.handler.write().await = Some(handler.clone());
+        let running: Vec<Arc<dyn Channel>> =
+            self.running.read().await.values().cloned().collect();
+        for channel in running {
+            channel.set_message_handler(handler.clone());
+        }
     }
 
     /// Register a channel builder by platform name (RAGFlow `register_channel`).
@@ -314,7 +395,12 @@ impl ChannelRegistry {
                     merged.insert(key.clone(), value.clone());
                 }
                 match builder(&account_id, &serde_json::Value::Object(merged)) {
-                    Ok(channel) => instances.push(channel),
+                    Ok(channel) => {
+                        if let Some(handler) = self.handler.read().await.clone() {
+                            channel.set_message_handler(handler);
+                        }
+                        instances.push(channel);
+                    }
                     Err(error) => {
                         error!("failed to build channel '{name}' account '{account_id}': {error:#}")
                     }
@@ -329,6 +415,84 @@ impl ChannelRegistry {
         self.running.read().await.get(account_id).cloned()
     }
 
+    /// Start one channel directly from a credential object (RAGFlow
+    /// `bootstrap._build_one` + `_start_channel`: `account_id == chat_channel.id`
+    /// and the account config is `config.credential`). Any failure is contained
+    /// and logged so one bad bot never aborts the bootstrap pass.
+    pub async fn start_account(
+        &self,
+        account_id: &str,
+        platform: &str,
+        credential: &serde_json::Value,
+    ) -> bool {
+        let Some(builder) = self.builders.read().await.get(platform).cloned() else {
+            warn!(
+                "no builder registered for channel '{platform}'; skipping account '{account_id}'"
+            );
+            return false;
+        };
+        let channel = match builder(account_id, credential) {
+            Ok(channel) => channel,
+            Err(error) => {
+                error!(
+                    "failed to build chat channel '{platform}' account '{account_id}'; check its credentials: {error:#}"
+                );
+                return false;
+            }
+        };
+        if let Some(existing) = self.running.write().await.remove(account_id) {
+            let _ = existing.stop().await;
+        }
+        if let Some(handler) = self.handler.read().await.clone() {
+            channel.set_message_handler(handler);
+        }
+        match channel.start().await {
+            Ok(()) => {
+                self.running
+                    .write()
+                    .await
+                    .insert(account_id.to_string(), channel);
+                info!("started chat channel {platform}:{account_id}");
+                true
+            }
+            Err(error) => {
+                error!("failed to start chat channel {platform}:{account_id}: {error:#}");
+                false
+            }
+        }
+    }
+
+    /// Start channels persisted in the chat_channel table (RAGFlow bootstrap
+    /// reconciles `chat_channel` rows): `account_id == chat_channel.id` and the
+    /// credential object is `config.credential` (falling back to `config`).
+    pub async fn start_from_records(
+        &self,
+        records: &[crate::api::chat_channel_mgr::ChatChannelRecord],
+    ) -> Vec<(String, String)> {
+        let mut started = Vec::new();
+        for record in records {
+            let credential = record
+                .config
+                .get("credential")
+                .cloned()
+                .unwrap_or_else(|| record.config.clone());
+            if self
+                .start_account(&record.id, &record.channel, &credential)
+                .await
+            {
+                started.push((record.channel.clone(), record.id.clone()));
+            }
+        }
+        started
+    }
+
+    /// Runtime status snapshot for `account_id` when the platform exposes one.
+    pub async fn runtime_snapshot(&self, account_id: &str) -> Option<serde_json::Value> {
+        self.get_running(account_id)
+            .await
+            .and_then(|channel| channel.runtime_snapshot())
+    }
+
     /// Bootstrap start hook: build + start every enabled channel from config.
     /// Errors are contained per channel so one bad bot never aborts the rest
     /// (RAGFlow `_start_channel`). Returns `(platform, account_id)` pairs.
@@ -337,6 +501,9 @@ impl ChannelRegistry {
         for channel in self.build_channels(config).await {
             let platform = channel.channel_id().to_string();
             let account = channel.account_id().to_string();
+            if let Some(handler) = self.handler.read().await.clone() {
+                channel.set_message_handler(handler);
+            }
             match channel.start().await {
                 Ok(()) => {
                     self.running
@@ -414,6 +581,62 @@ pub async fn bootstrap_registry() -> Arc<ChannelRegistry> {
         )
         .await;
     registry
+        .register(
+            "dingtalk",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(dingtalk::DingTalkChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "discord",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(discord::DiscordChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "line",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(line::LineChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "qqbot",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(qqbot::QQBotChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "telegram",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(telegram::TelegramChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "wecom",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(wecom::WeComChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
+        .register(
+            "whatsapp",
+            Arc::new(|account_id, cfg| {
+                Ok(Arc::new(whatsapp::WhatsAppChannel::new(account_id, cfg)?) as Arc<dyn Channel>)
+            }),
+        )
+        .await;
+    registry
 }
 
 /// Read the channel config from the environment, mirroring the RAGFlow
@@ -464,6 +687,146 @@ pub fn channels_config_from_env() -> serde_json::Value {
             cfg.insert("domain".into(), serde_json::json!(domain));
         }
         channels.insert("feishu".into(), serde_json::Value::Object(cfg));
+    }
+
+    // dingtalk: client credentials (+ optional cached session webhook / sign secret).
+    let dingtalk_id = std::env::var("RAYRAG_DINGTALK_CLIENT_ID").ok();
+    let dingtalk_secret = std::env::var("RAYRAG_DINGTALK_CLIENT_SECRET").ok();
+    if let (Some(id), Some(secret)) = (dingtalk_id, dingtalk_secret)
+        && !id.trim().is_empty()
+        && !secret.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("client_id".into(), serde_json::json!(id));
+        cfg.insert("client_secret".into(), serde_json::json!(secret));
+        for (key, env_name) in [
+            ("session_webhook", "RAYRAG_DINGTALK_SESSION_WEBHOOK"),
+            ("sign_secret", "RAYRAG_DINGTALK_SIGN_SECRET"),
+        ] {
+            if let Ok(value) = std::env::var(env_name)
+                && !value.trim().is_empty()
+            {
+                cfg.insert(key.into(), serde_json::json!(value));
+            }
+        }
+        channels.insert("dingtalk".into(), serde_json::Value::Object(cfg));
+    }
+
+    // discord: bot token (+ optional REST base url).
+    if let Ok(token) = std::env::var("RAYRAG_DISCORD_BOT_TOKEN")
+        && !token.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("token".into(), serde_json::json!(token));
+        if let Ok(base) = std::env::var("RAYRAG_DISCORD_BASE_URL")
+            && !base.trim().is_empty()
+        {
+            cfg.insert("base_url".into(), serde_json::json!(base));
+        }
+        channels.insert("discord".into(), serde_json::Value::Object(cfg));
+    }
+
+    // line: channel secret + channel access token.
+    let line_secret = std::env::var("RAYRAG_LINE_CHANNEL_SECRET").ok();
+    let line_token = std::env::var("RAYRAG_LINE_CHANNEL_ACCESS_TOKEN").ok();
+    if let (Some(secret), Some(token)) = (line_secret, line_token)
+        && !secret.trim().is_empty()
+        && !token.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("channel_secret".into(), serde_json::json!(secret));
+        cfg.insert("channel_access_token".into(), serde_json::json!(token));
+        channels.insert("line".into(), serde_json::Value::Object(cfg));
+    }
+
+    // qqbot: app id + client secret.
+    let qqbot_app = std::env::var("RAYRAG_QQBOT_APP_ID").ok();
+    let qqbot_secret = std::env::var("RAYRAG_QQBOT_CLIENT_SECRET").ok();
+    if let (Some(app_id), Some(secret)) = (qqbot_app, qqbot_secret)
+        && !app_id.trim().is_empty()
+        && !secret.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("app_id".into(), serde_json::json!(app_id));
+        cfg.insert("client_secret".into(), serde_json::json!(secret));
+        if let Ok(base) = std::env::var("RAYRAG_QQBOT_BASE_URL")
+            && !base.trim().is_empty()
+        {
+            cfg.insert("base_url".into(), serde_json::json!(base));
+        }
+        channels.insert("qqbot".into(), serde_json::Value::Object(cfg));
+    }
+
+    // telegram: bot token (+ optional base url / polling switch).
+    if let Ok(token) = std::env::var("RAYRAG_TELEGRAM_BOT_TOKEN")
+        && !token.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("token".into(), serde_json::json!(token));
+        if let Ok(base) = std::env::var("RAYRAG_TELEGRAM_BASE_URL")
+            && !base.trim().is_empty()
+        {
+            cfg.insert("base_url".into(), serde_json::json!(base));
+        }
+        channels.insert("telegram".into(), serde_json::Value::Object(cfg));
+    }
+
+    // wecom: webhook mode (corp_id/agent_id/secret/token/aes_key) or AI-bot
+    // websocket mode (bot_id + secret).
+    let wecom_corp = std::env::var("RAYRAG_WECOM_CORP_ID").ok();
+    let wecom_agent = std::env::var("RAYRAG_WECOM_AGENT_ID").ok();
+    let wecom_secret = std::env::var("RAYRAG_WECOM_SECRET").ok();
+    let wecom_token = std::env::var("RAYRAG_WECOM_TOKEN").ok();
+    let wecom_aes = std::env::var("RAYRAG_WECOM_AES_KEY").ok();
+    let wecom_bot = std::env::var("RAYRAG_WECOM_BOT_ID").ok();
+    let wecom_nonempty = |value: &Option<String>| {
+        value.as_deref().is_some_and(|value| !value.trim().is_empty())
+    };
+    if wecom_nonempty(&wecom_corp)
+        && wecom_nonempty(&wecom_agent)
+        && wecom_nonempty(&wecom_secret)
+        && wecom_nonempty(&wecom_token)
+        && wecom_nonempty(&wecom_aes)
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("connection_type".into(), serde_json::json!("webhook"));
+        cfg.insert("corp_id".into(), serde_json::json!(wecom_corp.unwrap_or_default()));
+        cfg.insert("agent_id".into(), serde_json::json!(wecom_agent.unwrap_or_default()));
+        cfg.insert("secret".into(), serde_json::json!(wecom_secret.unwrap_or_default()));
+        cfg.insert("token".into(), serde_json::json!(wecom_token.unwrap_or_default()));
+        cfg.insert("aes_key".into(), serde_json::json!(wecom_aes.unwrap_or_default()));
+        channels.insert("wecom".into(), serde_json::Value::Object(cfg));
+    } else if wecom_nonempty(&wecom_bot) && wecom_nonempty(&wecom_secret) {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("connection_type".into(), serde_json::json!("websocket"));
+        cfg.insert("bot_id".into(), serde_json::json!(wecom_bot.unwrap_or_default()));
+        cfg.insert("secret".into(), serde_json::json!(wecom_secret.unwrap_or_default()));
+        channels.insert("wecom".into(), serde_json::Value::Object(cfg));
+    }
+
+    // whatsapp: external gateway (base url + optional bearer token).
+    let whatsapp_base = std::env::var("RAYRAG_WHATSAPP_GATEWAY_BASE_URL")
+        .or_else(|_| std::env::var("RAYRAG_WHATSAPP_GATEWAY_URL"))
+        .ok();
+    if let Some(base) = whatsapp_base
+        && !base.trim().is_empty()
+    {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("gateway_base_url".into(), serde_json::json!(base));
+        if let Ok(token) = std::env::var("RAYRAG_WHATSAPP_GATEWAY_TOKEN")
+            && !token.trim().is_empty()
+        {
+            cfg.insert("gateway_token".into(), serde_json::json!(token));
+        }
+        channels.insert("whatsapp".into(), serde_json::Value::Object(cfg));
     }
     serde_json::json!({ "channels": channels })
 }
@@ -851,6 +1214,8 @@ impl Channel for FeishuChannel {
                 .to_string(),
             text,
             raw: Some(payload.clone()),
+            mentions: Vec::new(),
+            media: Vec::new(),
         };
         self.dispatch(incoming).await;
         Ok(None)
@@ -876,6 +1241,120 @@ pub fn channel_router() -> axum::Router<Arc<crate::server::AppState>> {
             "/api/v1/channels/feishu/{account_id}/event",
             axum::routing::post(feishu_event),
         )
+        .route(
+            "/api/v1/channels/{platform}/{account_id}/inbound",
+            axum::routing::post(platform_inbound),
+        )
+        .route(
+            "/api/v1/channels/{platform}/{account_id}/callback",
+            axum::routing::get(platform_inbound).post(platform_inbound),
+        )
+        .route(
+            "/api/v1/channels/{platform}/{account_id}/webhook",
+            axum::routing::post(platform_inbound),
+        )
+        .route(
+            "/api/v1/channels/{platform}/{account_id}/events",
+            axum::routing::post(platform_inbound),
+        )
+        .route(
+            "/api/v1/channels/{platform}/{account_id}/event",
+            axum::routing::post(platform_inbound),
+        )
+}
+
+/// Generic inbound endpoint for the platform adapters:
+/// `POST /api/v1/channels/{platform}/{account_id}/{inbound|callback|webhook|events|event}`
+/// (WeCom also uses `GET .../callback` for URL verification). Feeds the raw
+/// headers/query/body into the running channel so it can verify signatures and
+/// normalize its own payload shape.
+async fn platform_inbound(
+    State(state): State<Arc<crate::server::AppState>>,
+    axum::extract::Path((platform, account_id)): axum::extract::Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let Some(channel) = state.channels.get_running(&account_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": 404,
+                "message": format!("no running channel for account '{account_id}'")
+            })),
+        )
+            .into_response();
+    };
+    if channel.channel_id() != platform {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": 404,
+                "message": format!(
+                    "channel '{platform}' has no running account '{account_id}'"
+                )
+            })),
+        )
+            .into_response();
+    }
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "code": 400,
+                    "message": format!("failed to read inbound body: {error}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let query: Vec<(String, String)> = parts
+        .uri
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let inbound = common::InboundHttp {
+        method: parts.method.as_str().to_ascii_uppercase(),
+        headers: parts.headers,
+        query,
+        body,
+    };
+    match channel.handle_inbound(&inbound).await {
+        Ok(common::InboundReply::Json(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(common::InboundReply::Text(text)) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        Ok(common::InboundReply::Empty) => (StatusCode::OK, "").into_response(),
+        Err(error) => {
+            if let Some(status_error) = error.downcast_ref::<common::HttpStatusError>() {
+                (
+                    status_error.status,
+                    Json(serde_json::json!({
+                        "code": status_error.status.as_u16(),
+                        "message": status_error.message
+                    })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "code": 400,
+                        "message": error.to_string()
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
 }
 
 /// `POST /api/v1/channels/webhook/{account_id}/inbound`

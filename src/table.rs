@@ -577,3 +577,60 @@ pub fn chunk_table(
 }
 
 
+
+/// Parse a delimited text table (tab for .txt, comma for .csv) into the
+/// row grid consumed by chunk_table. Mirrors table.py's txt/csv branches:
+/// the first line supplies the column headers.
+pub fn delimited_grid(text: &str, delimiter: char) -> Vec<Vec<Option<String>>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        // Domain parsers wrap tables in `<!--TABLE_START/END-->` markers; they
+        // are not data rows.
+        .filter(|line| !(line.starts_with("<!--") && line.ends_with("-->")))
+        .map(|line| {
+            line.split(delimiter)
+                .map(|cell| Some(cell.trim().to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Extract every markdown pipe table from parsed Office/PDF text into row
+/// grids so table mode still emits one chunk per data row for formats whose
+/// fast path already extracted markdown (xlsx/docx/csv). Separator rows
+/// (| --- |) are skipped.
+pub fn markdown_grids(text: &str) -> Vec<Vec<Vec<Option<String>>>> {
+    let mut grids: Vec<Vec<Vec<Option<String>>>> = Vec::new();
+    let mut current: Vec<Vec<Option<String>>> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let is_table_line = trimmed.starts_with('|') && trimmed.matches('|').count() >= 2;
+        if !is_table_line {
+            if !current.is_empty() {
+                grids.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let cells: Vec<String> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(|cell| cell.trim().to_string())
+            .collect();
+        if cells.iter().all(|cell| {
+            !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':' || c.is_whitespace())
+        }) {
+            continue;
+        }
+        current.push(cells.into_iter().map(Some).collect());
+    }
+    if !current.is_empty() {
+        grids.push(current);
+    }
+    grids
+        .into_iter()
+        .filter(|grid| grid.len() >= 2)
+        .collect()
+}
+
+

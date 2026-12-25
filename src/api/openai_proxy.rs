@@ -337,6 +337,9 @@ fn parse_tools(body: &Value) -> Result<Vec<Value>, String> {
 /// Validate `tool_choice` and apply the two request-shaping rules the proxy owns:
 /// `required`/a named function need at least one tool definition, and `none`
 /// clears the definitions so an upstream provider cannot call a tool anyway.
+/// A named function must also be one of the offered tools: OpenAI answers a
+/// request naming an undeclared tool with a 400, and forwarding it would surface
+/// a provider-specific error instead of the local validation envelope.
 fn parse_tool_choice(
     tools: &mut Vec<Value>,
     value: Option<&Value>,
@@ -380,6 +383,24 @@ fn parse_tool_choice(
         || choice.is_object();
     if requires_tools && tools.is_empty() {
         return Err("tool_choice requires at least one tool in `tools`.".to_string());
+    }
+    if let Value::Object(object) = &choice {
+        let name = object
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let offered = tools.iter().any(|tool| {
+            tool.get("function")
+                .and_then(Value::as_object)
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                == Some(name)
+        });
+        if !offered {
+            return Err(format!("Tool choice '{name}' not found in 'tools' parameter."));
+        }
     }
     if matches!(&choice, Value::String(choice) if choice == "none") {
         tools.clear();

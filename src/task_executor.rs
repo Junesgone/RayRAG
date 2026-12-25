@@ -30,6 +30,8 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::search::{SearchEngine, TAG_FLD, TagContentDoc};
+
 /// RAGFlow-compatible document `run` status values.
 pub mod doc_status {
     /// 0 — document uploaded but not yet processed.
@@ -1086,6 +1088,8 @@ pub struct EnrichReport {
     pub questions: usize,
     /// Chunks that received at least one annotation.
     pub annotated: usize,
+    /// Chunks that received tag features (`TAG_FLD`) from the tag pass.
+    pub tags: usize,
 }
 
 /// `build_chunks` tail phases: `auto_keywords` + `auto_questions` with LLM
@@ -1098,6 +1102,13 @@ pub struct ChunkEnrichment {
     /// LLM hooks; `None` → statistical / template fallbacks.
     pub llm_keywords: Option<ExtractionFn>,
     pub llm_questions: Option<ExtractionFn>,
+    /// LLM tag hook: `(content, topn) -> JSON object of tag→score`. `None`
+    /// disables the content-tagging fallback (tag KB heuristic only).
+    pub llm_tags: Option<ExtractionFn>,
+    /// RAGFlow `parser_config["tag_kb_ids"]` (empty disables tagging).
+    pub tag_kb_ids: Vec<String>,
+    /// RAGFlow `parser_config["topn_tags"]`.
+    pub topn_tags: usize,
     pub cache: LlmCache,
 }
 
@@ -1111,8 +1122,108 @@ impl ChunkEnrichment {
             auto_questions,
             llm_keywords: None,
             llm_questions: None,
+            llm_tags: None,
+            tag_kb_ids: Vec::new(),
+            topn_tags: 3,
             cache: LlmCache::new(Self::DEFAULT_CACHE_TTL),
         }
+    }
+
+    /// Configure the tag feature pass (`tag_kb_ids` + `topn_tags`).
+    pub fn with_tags(mut self, tag_kb_ids: Vec<String>, topn_tags: usize) -> Self {
+        self.tag_kb_ids = tag_kb_ids;
+        self.topn_tags = topn_tags.max(1);
+        self
+    }
+
+    /// `apply_tags` (`rag/svr/task_executor.py`): tag every chunk against the
+    /// tag KBs through `SearchEngine::tag_content` and write `tag_feas`.
+    /// Chunks the paragraph heuristic cannot label fall back to the
+    /// `llm_tags` hook with `get_llm_cache` semantics keyed on content+topn.
+    /// Returns the number of chunks that received tag features.
+    pub fn apply_tags(
+        &self,
+        chunks: &mut [crate::Chunk],
+        task: &ExecTask,
+        progress: &ProgressCallback,
+        tag_engine: &SearchEngine,
+    ) -> usize {
+        if self.tag_kb_ids.is_empty() {
+            return 0;
+        }
+        progress.set_progress(task, 0.0, "Start to tag for every chunk ...");
+        let started = std::time::Instant::now();
+        let all_tags = tag_engine.all_tags_in_portion(&self.tag_kb_ids, 1000.0);
+        let params = format!("{{\"topn\":{}}}", self.topn_tags);
+        let mut tagged = 0usize;
+        for chunk in chunks.iter_mut() {
+            if chunk.content.trim().is_empty() {
+                continue;
+            }
+            let mut doc = TagContentDoc::from_chunk(chunk);
+            if tag_engine.tag_content(
+                &self.tag_kb_ids,
+                &mut doc,
+                &all_tags,
+                self.topn_tags,
+                30,
+                1000.0,
+            ) && !doc.tag_feas.is_empty()
+            {
+                doc.write_to_chunk(chunk);
+                tagged += 1;
+                continue;
+            }
+            let now = now_ms();
+            let raw = match self
+                .cache
+                .get("local", &chunk.content, "tag", &params, now)
+            {
+                Some(cached) => Some(cached),
+                None => self.llm_tags.as_ref().map(|extract| {
+                    let value = extract(&chunk.content, self.topn_tags);
+                    self.cache
+                        .set("local", &chunk.content, "tag", &params, value.clone(), now);
+                    value
+                }),
+            };
+            let Some(raw) = raw else {
+                continue;
+            };
+            let tags = crate::search::parse_tag_features(&raw);
+            if tags.is_empty() {
+                continue;
+            }
+            chunk.metadata.insert(
+                TAG_FLD.to_string(),
+                serde_json::to_string(&tags).unwrap_or_else(|_| "{}".into()),
+            );
+            tagged += 1;
+        }
+        progress.set_progress(
+            task,
+            0.0,
+            &format!(
+                "Tagging {} chunks completed in {:.2}s",
+                chunks.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        );
+        tagged
+    }
+
+    /// `build_chunks` tail plus `apply_tags`: keyword/question enrichment
+    /// followed by the tag feature pass when `tag_kb_ids` are configured.
+    pub fn enrich_with_tags(
+        &self,
+        chunks: &mut [crate::Chunk],
+        task: &ExecTask,
+        progress: &ProgressCallback,
+        tag_engine: &SearchEngine,
+    ) -> EnrichReport {
+        let mut report = self.enrich(chunks, task, progress);
+        report.tags = self.apply_tags(chunks, task, progress, tag_engine);
+        report
     }
 
     /// Deterministic offline question fallback: topic-anchored questions from

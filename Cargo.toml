@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.142"
+version = "0.130.143"
 edition = "2024"
 rust-version = "1.101"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"
@@ -23,8 +23,13 @@ postgres-backend = ["dep:postgres"]
 # text layer with no native runtime and no model files. Enabling this feature
 # makes the build download a prebuilt ONNX Runtime (via ort 2.0's
 # `download-binaries`) and needs the Docling model files at runtime
-# (`.models/` or DOCLING_RS_MODELS_DIR); without them RayRAG falls back to the
-# PDF text layer with a warning.
+# (`.models/` or DOCLING_RS_MODELS_DIR; layout + TableFormer + OCR are about
+# 311 MB int8 / 468 MB fp32, optional CodeFormula about +778 MB int8). Fetch
+# and verify them with `scripts/fetch-docling-models.sh` (pinned SHA-256
+# manifest, content cache, cn/global mirrors; see scripts/docling-models.md).
+# Without them RayRAG logs a warning and falls back to the PDF text layer.
+# Kept opt-in so the default build/FPK/Docker stay offline-buildable and
+# model-free; enabling it by default would require cdn.pyke.io at build time.
 docling-ml = ["docling/pdf"]
 
 [dependencies]
@@ -43,7 +48,8 @@ zvec-rust = { git = "https://github.com/zvec-ai/zvec-rust", tag = "v0.9.0", opti
 # Embedded Rust port of Docling (docling.rs). The pure-Rust converter handles
 # DOCX/XLSX/PPTX/HTML/Markdown/email and the PDF text layer without Python or
 # PyTorch; the ML layout/OCR pipeline stays an optional build feature so the
-# default binary remains self-contained and offline-friendly.
+# default binary remains self-contained and offline-friendly. The optional
+# `docling-ml` feature is documented in scripts/docling-models.md.
 docling = { version = "=2.117.3", default-features = false, features = ["pdf-text"] }
 # Exact hierarchical Leiden community detection for Microsoft GraphRAG.
 leiden-rs = { version = "=0.8.1", default-features = false }

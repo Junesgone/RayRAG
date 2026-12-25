@@ -662,6 +662,67 @@ const EMBEDDED_ML_DEGRADABLE_STAGES: &[(&str, &str)] = &[
     ("ocr.textline_ori", "DOCLING_OCR_TEXTLINE_ORI_ONNX"),
 ];
 
+/// Resolve a `.models/...` asset with the same order as `docling-core`'s asset
+/// resolver: working directory, `DOCLING_RS_MODELS_DIR`, then the executable
+/// directory and its parent. `None` when no candidate exists.
+#[cfg(feature = "docling-ml")]
+fn resolve_model_asset_in(
+    rel: &str,
+    cwd: &std::path::Path,
+    models_dir: Option<&std::path::Path>,
+    exe_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if cwd.join(rel).exists() {
+        return Some(std::path::PathBuf::from(rel));
+    }
+    if let Some(stripped) = rel.strip_prefix(".models/")
+        && let Some(dir) = models_dir
+    {
+        let candidate = dir.join(stripped);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Some(dir) = exe_dir {
+        for base in [Some(dir), dir.parent()].into_iter().flatten() {
+            let candidate = base.join(rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the OCR text detector (`DOCLING_OCR_DET_ONNX` or
+/// `.models/ocr_det.onnx`). `docling::model_inventory()` does not list the
+/// detector stage, so the RayRAG preflight checks it explicitly to report a
+/// missing detector alongside the inventory-backed stages.
+#[cfg(feature = "docling-ml")]
+fn ocr_det_model_path() -> String {
+    if let Some(path) = std::env::var("DOCLING_OCR_DET_ONNX")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return path;
+    }
+    const REL: &str = ".models/ocr_det.onnx";
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let models_dir = std::env::var(DOCLING_MODELS_DIR_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.canonicalize().ok());
+    let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
+    resolve_model_asset_in(REL, &cwd, models_dir.as_deref(), exe_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| REL.to_string())
+}
+
 /// Runtime state of the embedded ML model files (`docling-ml` builds).
 #[cfg(feature = "docling-ml")]
 #[derive(Debug, Clone)]
@@ -671,6 +732,9 @@ struct EmbeddedMlModelState {
     layout_found: bool,
     layout_path: String,
     missing_stages: Vec<(&'static str, &'static str)>,
+    /// `DOCLING_OCR_DET_ONNX` or `.models/ocr_det.onnx` when the detector is
+    /// missing (the engine's `model_inventory()` does not list this stage).
+    ocr_det_missing: Option<String>,
 }
 
 #[cfg(feature = "docling-ml")]
@@ -689,22 +753,30 @@ impl EmbeddedMlModelState {
             })
             .copied()
             .collect();
+        let ocr_det = ocr_det_model_path();
+        let ocr_det_missing =
+            (!std::path::Path::new(&ocr_det).exists()).then_some(ocr_det);
         Self {
             layout_found: layout.is_some_and(|entry| entry.found),
             layout_path: layout
                 .map(|entry| entry.path.clone())
                 .unwrap_or_else(|| ".models/layout_heron.onnx".to_string()),
             missing_stages,
+            ocr_det_missing,
         }
     }
 
     /// Missing stages with their per-model env override, for the warning.
     fn degraded_hint(&self) -> String {
-        self.missing_stages
+        let mut hints: Vec<String> = self
+            .missing_stages
             .iter()
             .map(|(stage, env_key)| format!("{stage} ({env_key})"))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect();
+        if self.ocr_det_missing.is_some() {
+            hints.push("ocr.det (DOCLING_OCR_DET_ONNX)".to_string());
+        }
+        hints.join(", ")
     }
 }
 
@@ -720,14 +792,16 @@ fn warn_embedded_ml_models_once(state: &EmbeddedMlModelState) {
             tracing::warn!(
                 layout_model = %state.layout_path,
                 models = %embedded_model_dir_hint(),
-                "Docling ML layout model not found; falling back to the text-layer-only PDF path. Digital PDFs still parse; scanned PDFs need the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, with per-model overrides such as DOCLING_LAYOUT_ONNX"
+                "Docling ML layout model not found; falling back to the text-layer-only PDF path. Digital PDFs still parse; scanned PDFs need the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR (fetch with scripts/fetch-docling-models.sh, verify with its --verify-only flag), with per-model overrides such as DOCLING_LAYOUT_ONNX"
             );
         }
-    } else if !state.missing_stages.is_empty() && DEGRADED_WARNED.set(()).is_ok() {
+    } else if (!state.missing_stages.is_empty() || state.ocr_det_missing.is_some())
+        && DEGRADED_WARNED.set(()).is_ok()
+    {
         tracing::warn!(
             missing = %state.degraded_hint(),
             models = %embedded_model_dir_hint(),
-            "Docling ML models are only partially installed; table regions without TableFormer fall back to geometry and OCR stages without their models are skipped"
+            "Docling ML models are only partially installed; table regions without TableFormer fall back to geometry and OCR stages without their models are skipped. Inspect the set with scripts/fetch-docling-models.sh --models-dir <dir> --verify-only"
         );
     }
 }
@@ -783,10 +857,10 @@ fn code_formula_models_present() -> bool {
 /// typed marker sections, matching upstream `_transfer_to_tables`.
 #[cfg(feature = "docling-ml")]
 const EMBEDDED_SCANNED_GUIDANCE: &str =
-    "install the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based document";
+    "install the Docling ONNX models with scripts/fetch-docling-models.sh (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based document";
 #[cfg(not(feature = "docling-ml"))]
 const EMBEDDED_SCANNED_GUIDANCE: &str =
-    "build RayRAG with `--features docling-ml` and install the Docling ONNX models (layout, TableFormer, OCR) under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based PDF/DOCX";
+    "build RayRAG with `--features docling-ml`, fetch the Docling ONNX models with scripts/fetch-docling-models.sh under .models/ or DOCLING_RS_MODELS_DIR, or upload a text-based PDF/DOCX";
 
 pub fn convert_embedded_with_method(
     name: &str,

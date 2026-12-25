@@ -238,6 +238,28 @@ static ROW_COUNT_TARGET_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bdataset\b|\btable\b|\bspreadsheet\b|\bexcel\b").unwrap());
 static WHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bwhere\b ").unwrap());
 
+/// `DialogService.use_sql` execution tail: normalize the LLM SQL, inject the
+/// validated `kb_id` filter for backends that need it (Infinity encodes the KB
+/// in the table name, so the filter is skipped there), then run it through
+/// `crate::search::sql_retrieval` (`settings.retriever.sql_retrieval`).
+pub fn use_sql_retrieval(
+    store: &dyn crate::doc_store::DocStore,
+    sql: &str,
+    kb_ids: &[String],
+    fetch_size: usize,
+    format: &str,
+) -> Result<(String, Vec<serde_json::Value>), crate::api::common::ApiError> {
+    let normalized = normalize_sql(sql);
+    let sql = if store.db_type() == "infinity" {
+        normalized
+    } else {
+        add_kb_filter(&normalized, kb_ids)?
+    };
+    let rows = crate::search::sql_retrieval(store, &sql, fetch_size, format)
+        .map_err(|error| crate::api::common::ApiError::internal(format!("SQL error: {error}")))?;
+    Ok((sql, rows))
+}
+
 
 
 

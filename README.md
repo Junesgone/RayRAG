@@ -10,11 +10,13 @@
   and local JSON state is mirrored into **PostgreSQL 18.7** as a recovery copy.
 - **Optional Microsoft GraphRAG v3.3.0**: Light/Global/Local/DRIFT modes per knowledge base,
   exact hierarchical Leiden communities, persisted community-report/entity/relationship
-  embeddings, and grounded graph answers.
+  embeddings, grounded graph answers, and a built-in local NER/dependency-relation pass
+  (English/Chinese, no model downloads) merged with LLM extraction.
 - **Works on networks in mainland China**: container images, package mirrors and web search all
   use endpoints reachable from there.
-- Ships with **71 model providers** (DeepSeek, Qwen, Zhipu, Moonshot, SiliconFlow, VolcEngine,
-  Baichuan, …) plus local Ollama / vLLM / LM Studio / llama.cpp.
+- Ships with a **73-provider model catalog** — DeepSeek, Qwen, Zhipu, Moonshot, SiliconFlow,
+  VolcEngine, Baichuan, … as well as local Ollama / vLLM / LM Studio / llama.cpp — with **71
+  ready-to-add cards** on the `Model providers` page.
 - No Docker? Run a single binary instead (pure Linux mode) — or install the packaged
   **native fnOS app (FPK)** on a 飞牛 NAS with one click.
 
@@ -256,9 +258,10 @@ RayRAG exposes an OpenAI-compatible API that existing tools can call directly:
 2. Point the client at `http://<your-host-ip>:9380/v1` and send the key as the Bearer token.
 3. Endpoints:
    - `POST /v1/chat/completions` — streaming SSE (`stream: true`, `stream_options.include_usage`),
-     `tools`/`tool_choice`, assistant `tool_calls` and `role=tool` messages, string or
+     `tools`/`tool_choice` (a named `tool_choice` must exist in `tools`), assistant `tool_calls` and `role=tool` messages, string or
      content-part arrays. `model` accepts a selector from `/v1/models`
-     (`model@provider@instance`); the virtual id `rayrag-v1` or the literal `model` uses the
+     (`model@instance@provider`; the shorter `model@provider` form uses the `default` instance);
+     the virtual id `rayrag-v1` or the literal `model` uses the
      tenant default chat model. In a pure-environment deployment without tenant chat models,
      any label falls back to the `LLM_*` environment model.
    - `POST /v1/embeddings` — string or array `input`, `encoding_format` `float` (default) or
@@ -327,7 +330,7 @@ Entirely in Docker volumes: `rayrag-state` (files and business data), `rayrag-zv
 (vector index), `rayrag-postgres-data` (database). Nothing is sent to a third party.
 
 **Q8 — can it handle images and scanned PDFs?**
-New knowledge bases use the embedded Rust Docling converter as the default layout parser. The
+New knowledge bases use the embedded Rust Docling converter (docling.rs 2.117.3) as the default layout parser. The
 default build needs no Python, ONNX Runtime or model download for text-layer PDFs and
 Office/HTML/Markdown/email documents; scanned/image-only PDFs return a clear error. Building with
 the optional `docling-ml` Cargo feature enables Docling's full layout/TableFormer/OCR pipeline;
@@ -411,16 +414,16 @@ docker compose down -v
 
 ### Release versioning
 
-RayRAG publishes small `0.x.y` releases. Every round ships a new version number and a matching
-GitHub release, so upgrade notes always identify the exact code you are running. `1.0.0` is
-reserved until the maintainer explicitly approves it; do not expect an automatic jump to `1.0.0`.
-Upgrading within the `0.x` line keeps the existing data volume and configuration.
+RayRAG publishes small `0.x.y` releases, each with a matching GitHub release, so upgrade notes
+always identify the exact code you are running. `1.0.0` is reserved until the maintainer
+explicitly approves it; do not expect an automatic jump to `1.0.0`. Upgrading within the `0.x`
+line keeps the existing data volume and configuration.
 
 ---
 
 ## 6. No Docker: pure Linux install
 
-You need three things: **Rust 1.100+**, a **PostgreSQL 18.7** and the **zvec shared library**.
+You need three things: **Rust 1.101+**, a **PostgreSQL 18.7** and the **zvec shared library**.
 Add Ghostscript (`gs`) for scanned-PDF page rendering and figure crops.
 
 ```bash
@@ -449,8 +452,8 @@ in `.env` and run `./target/release/rayrag serve` with **no arguments**. Precede
 Running it also needs `libzvec_c_api.so` to be findable. Building with `ZVEC_LIB_DIR` bakes that
 directory into the binary's runpath (`readelf -d target/release/rayrag | grep RUNPATH` shows it), so
 no `LD_LIBRARY_PATH` is needed afterwards; if you build without it, or move the library, you will see
-`error while loading shared libraries: libzvec_c_api.so` — re-export `ZVEC_LIB_DIR` (this machine has
-0.9.0 under `$HOME/.local/lib/zvec/`) and rebuild, or run with `LD_LIBRARY_PATH=/path/to/zvec/lib`.
+`error while loading shared libraries: libzvec_c_api.so` — re-export `ZVEC_LIB_DIR` pointing at the
+0.9.0 library directory and rebuild, or run with `LD_LIBRARY_PATH=/path/to/zvec/lib`.
 
 `postgres-backend` and `zvec-backend` are the crate's default features, so the command above already
 builds the shipped configuration and the binaries use **zvec** unless asked otherwise: point it at a
@@ -458,7 +461,7 @@ data directory with `RAYRAG_ZVEC_DIR=/var/lib/rayrag/zvec` (default `./zvec-data
 `ZVEC_LIB_DIR` is baked into the binary's runpath, so no `LD_LIBRARY_PATH` is needed to run it. For an
 environment without the native library, `cargo build --release --locked --no-default-features --features postgres-backend` keeps the portable JSON index (`RAYRAG_VECTOR_BACKEND=json`).
 
-> Full environment reference, systemd units and private-deployment notes:
+> Full environment reference, deployment and private-deployment notes:
 > [`docs/advanced.md`](docs/advanced.md).
 
 ---
@@ -508,8 +511,9 @@ index (useful when troubleshooting zvec compatibility).
 | `Files` | one place for every uploaded file |
 | `Skills` | skill index configuration and search |
 | `Memories` | long-term memory (write and recall) |
-| `Model providers` | 71 vendors and local runtimes, default-model settings |
+| `Model providers` | 73-provider model catalog, 71 ready-to-add cards (hosted, local runtimes, OCR services), default-model settings |
 | `Data sources` | sync from 40 sources (S3, Notion, Yuque, Feishu, GitLab, WebDAV, …) |
+| `Chat channels` | manage bot credentials for the bundled chat adapters (Telegram, Discord, Feishu, DingTalk, WeCom, QQ, LINE, WhatsApp, generic webhook) and bind bots to Agent canvases for replies |
 | `System` / `Admin` | health, users and teams, permissions, monitoring |
 | `API` | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models` — drop-in for LangChain, OpenWebUI, Dify |
 
@@ -523,8 +527,11 @@ PostgreSQL + zvec, which makes deployment much lighter.
 
 ### Document formats and parsing settings
 
-- **Default layout parser:** new knowledge bases use the embedded Rust Docling converter (`layout_recognize=Docling`). The default build handles DOCX, XLSX, PPTX, HTML, Markdown, email and text-layer PDFs without Python, PyTorch, ONNX Runtime or model downloads; scanned/image-only PDFs return a clear error instead of empty text. The optional `docling-ml` Cargo feature (`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`) enables Docling's full layout/TableFormer/OCR pipeline; it downloads ONNX Runtime at build time (`cdn.pyke.io`) and needs Docling ONNX models at runtime (roughly 270–430 MB for layout/TableFormer/OCR, not shipped with the repo, default image or FPK), resolved from `.models/` in the working directory, `DOCLING_RS_MODELS_DIR`, or the executable directory. If the layout model is missing, it logs a warning and falls back to the text-layer-only PDF path; missing TableFormer/OCR stages only degrade those stages. `DOCLING_LAYOUT_ONNX`, `DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`, `DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` and `DOCLING_CODE_FORMULA_DIR` override individual files/directories. A stock install that needs full ML parsing can point `DOCLING_SERVER_URL` at a docling-serve instance; for Docker, add `docling-ml` to `RAYRAG_FEATURES` (build needs `cdn.pyke.io`) and mount the models at `/app/.models` or point `DOCLING_RS_MODELS_DIR` at the mounted directory.
+- **Default layout parser:** new knowledge bases use the embedded Rust Docling converter (docling.rs 2.117.3, `layout_recognize=Docling`). The default build handles DOCX, XLSX, PPTX, HTML, Markdown, email and text-layer PDFs without Python, PyTorch, ONNX Runtime or model downloads; scanned/image-only PDFs return a clear error instead of empty text. The optional `docling-ml` Cargo feature (`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`) enables Docling's full layout/TableFormer/OCR pipeline; it downloads ONNX Runtime at build time (`cdn.pyke.io`) and needs Docling ONNX models at runtime (about 311 MB for the int8 layout + fp16 TableFormer/OCR set, or about 468 MB in full precision, not shipped with the repo, default image or FPK), resolved from `.models/` in the working directory, `DOCLING_RS_MODELS_DIR`, or the executable directory; run 内部辅助脚本 to download and SHA-256-verify the pinned set (stage selection, `--mirror cn`, cache, `--dry-run`, `--verify-only`, `--offline`; optional CodeFormulaV2 adds about 778 MB int8 or about 1.3 GB fp32; options and offline/Docker/FPK workflows are documented in `scripts/docling-models.md`). If the layout model is missing, it logs a warning and falls back to the text-layer-only PDF path; missing TableFormer/OCR stages only degrade those stages. `DOCLING_LAYOUT_ONNX`, `DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`, `DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` and `DOCLING_CODE_FORMULA_DIR` override individual files/directories. A stock install that needs full ML parsing can point `DOCLING_SERVER_URL` at a docling-serve instance; for Docker, build with `--build-arg RAYRAG_DOCLING_ML=1` (or add `docling-ml` to `RAYRAG_FEATURES`; the build needs `cdn.pyke.io` unless an ONNX Runtime cache is pre-seeded) and mount the models at `/app/.models` or point `DOCLING_RS_MODELS_DIR` at the mounted directory; for FPK, set `RAYRAG_FPK_DOCLING_ML=1` (optionally `RAYRAG_FPK_DOCLING_MODELS=/path/to/.models` to bundle a verified model tree).
+- **Parser methods (chunk methods):** dataset settings offer General (naive), Book, Email, Laws, Manual, One, Paper, Picture, Presentation, Q&A, Table, Tag and Resume (the API also accepts `knowledge_graph` and `audio`). Structured methods organise the extracted text into headings, Q&A pairs, table rows, tag pairs or resume fields; Resume uses deterministic bilingual regex extraction and produces field-group chunks (basic info, education, skills, work history), and the pipeline also offers an optional LLM extraction path (with regex fallback and warning logs; not yet auto-wired into the production ingestion flow). Unknown methods fall back to the General (naive) chunker.
 - **PDF text layer and local OCR:** the built-in PDF parser extracts the text layer, outlines, nested Form text and CMap/CID-mapped fonts. Pages that contain only images, or a mix of text and images (hybrid pages), are rendered locally with Ghostscript (216 DPI) and sent to the configured OCR client (`RAYRAG_OCR_PROVIDER`, for example PaddleOCR, DeepSeek OCR or an OCR proxy); text-layer glyphs are clipped from the rendered image before OCR and the OCR text is merged with the text layer. Without an OCR client the page reports its page number and setup steps; alternatively select a PDF layout backend (`PaddleOCR`, `MinerU`, `Mistral OCR`, `SoMark`, `OpenDataLoader`, `MonkeyOCRv2`, `Docling` or `OXR`) in the dataset parser settings and configure its endpoint and credentials.
+- **Built-in PDF layout (no layout model needed):** when no layout-capable backend is selected, the positioned text layer derives tables from aligned multi-cell rows and figures from captioned or large image regions, emitting typed table/figure sections with position tags; PDFs without detectable structure keep the positioned-text output. Local page rendering is batched (8 pages per batch) with a default 1000-page limit per render and a 512 MiB cumulative PNG budget per document (`RAYRAG_PDF_RENDER_BUDGET_BYTES`), and runs on the blocking pool, so memory stays bounded on large scans.
+- **Tag sets:** a knowledge base using the `Tag` method is a tag set of description–tag pairs (XLSX/CSV/TXT). Other knowledge bases reference it with `parser_config.tag_kb_ids`; parsing writes `tag_feas`, and chat/search labels the query with the same tag set to boost matching chunks (`topn_tags`, chat default 3). Set `RAYRAG_CHAT_TAG_KB_IDS` / `RAYRAG_CHAT_TOPN_TAGS` for chat defaults, and manage tags from the knowledge base's Tags view or `GET/DELETE/PUT /api/v1/datasets/{id}/tags`.
 - **Ghostscript:** local PDF page rendering (scanned-page OCR, figure/table crops) needs Ghostscript (`gs`). The Docker image ships it; a bare Linux or FPK install needs it on `PATH` (for example `apt-get install ghostscript`) or `RAYRAG_GS_BIN` pointing at the `gs` executable. `RAYRAG_GS_CMAP_DIR` overrides the CMap resource directory (defaults to the Ghostscript installation's `Resource/CMap`).
 - **Images:** JPG/JPEG/PNG/WebP/GIF/BMP/TIFF need a working OCR client or a tenant default image-to-text model with image-input support, API base URL and credentials. BMP/TIFF are converted to PNG for vision requests with bounded decoding; valid small images are not skipped by file size. Missing clients, failed requests and empty output produce actionable errors instead of metadata-only chunks. The standalone `picture` parser also extracts image text and returns setup guidance when recognition is unavailable.
 - **SVG:** parsing extracts text elements only. For path-only or outlined text images, export PNG/JPEG and configure OCR or an image-to-text model; marker-only SVG output is rejected.
@@ -548,6 +555,19 @@ WebDAV over HTTPS from a local-network host (private IP, single-label hostname o
 `.local`/`.lan`/`.home`/`.internal` suffix) accepts a NAS self-signed certificate; public
 hostnames keep normal certificate verification. Set `RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1`
 to allow a self-signed certificate for any other host.
+
+### Chat channels
+
+The settings sidebar's **Chat channels** page (`/user-setting/chat-channel`) stores bot
+credentials for the bundled adapters: Telegram, Discord, Feishu, DingTalk, WeCom, QQ, LINE,
+WhatsApp and a generic webhook. Enabled bots start with the service (from the page or
+`RAYRAG_CHANNELS_CONFIG` / per-platform environment variables), and platform callbacks are
+accepted under `/api/v1/channels/...` (the adapters perform the platform checks they support).
+Each bot can be bound to an **Agent** canvas (`agent_id`, or `chat_id` naming an agent);
+inbound messages run that agent and the answer is sent back over the same chat. Bots without an
+explicit target use the built-in `default` agent when an LLM is configured and otherwise reply
+with a clear "not connected" message; see [`docs/advanced.md`](docs/advanced.md) for routing,
+the WhatsApp gateway and configuration details.
 
 ## 9. More documentation
 

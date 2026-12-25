@@ -1286,7 +1286,12 @@ pub fn build_keyword_query(question: &str) -> KeywordQuery {
         if keywords.len() < 32 {
             keywords.push(tt.clone());
         }
-        let mut twts = tw.weights(std::slice::from_ref(&tt), false);
+        // Upstream `FulltextQueryer.question` calls `self.tw.weights([tt])`
+        // with the default `preprocess=True`: pretokenize (CJK unigrams +
+        // bigrams, stop-word removal) and merge runs into phrase tokens. A
+        // raw CJK question has no whitespace, so preprocess=false would keep
+        // it as one un-matchable term.
+        let mut twts = tw.weights(std::slice::from_ref(&tt), true);
         twts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let mut tms: Vec<String> = Vec::new();
         for (tk, w) in twts {
@@ -1352,6 +1357,639 @@ pub fn build_keyword_query(question: &str) -> KeywordQuery {
             .join(" OR ")
     };
     KeywordQuery { query, keywords }
+}
+
+// ── FulltextQueryer + MatchTextExpr (rag/nlp/query.py) ────────────
+//
+// Ports the remaining half of `rag/nlp/query.py`: the weighted query-field
+// set, the `paragraph()` tag-content match expression and the text/paragraph
+// matcher that evaluates a `MatchTextExpr` against a chunk's text fields.
+
+/// `FulltextQueryer.query_fields` — the weighted fields `question()` and
+/// `paragraph()` match against (`field^boost`).
+pub const FULLTEXT_QUERY_FIELDS: &[&str] = &[
+    "title_tks^10",
+    "title_sm_tks^5",
+    "important_kwd^30",
+    "important_tks^20",
+    "question_tks^20",
+    "content_ltks^2",
+    "content_sm_ltks",
+];
+
+/// `MatchTextExpr.extra_options` — `{"minimum_should_match": …,
+/// "original_query": …}`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MatchTextOptions {
+    pub minimum_should_match: Option<f64>,
+    pub original_query: Option<String>,
+}
+
+/// `common/doc_store/doc_store_base.py::MatchTextExpr` — a weighted text
+/// match expression over `fields`, with a candidate `topn` (Infinity uses
+/// it; the in-memory matcher ignores it) and query options.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchTextExpr {
+    pub fields: Vec<String>,
+    pub matching_text: String,
+    pub topn: usize,
+    pub extra_options: MatchTextOptions,
+}
+
+impl MatchTextExpr {
+    /// Project onto the doc-store expression shape (field boosts stripped;
+    /// the doc store evaluates the raw query string).
+    pub fn to_doc_store_expr(&self) -> crate::doc_store::MatchExpr {
+        crate::doc_store::MatchExpr::Text {
+            fields: self
+                .fields
+                .iter()
+                .map(|field| field.split('^').next().unwrap_or(field).to_string())
+                .collect(),
+            matching_text: self.matching_text.clone(),
+            topn: self.topn,
+        }
+    }
+}
+
+/// `rag/nlp/query.py::FulltextQueryer` — builds `MatchTextExpr`s and matches
+/// them against chunk text fields.
+pub struct FulltextQueryer {
+    tw: TermWeightComputer,
+    syn: SynonymDict,
+    query_fields: Vec<String>,
+}
+
+impl Default for FulltextQueryer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FulltextQueryer {
+    pub fn new() -> Self {
+        Self {
+            tw: TermWeightComputer::new(),
+            syn: SynonymDict::new(),
+            query_fields: FULLTEXT_QUERY_FIELDS
+                .iter()
+                .map(|field| (*field).to_string())
+                .collect(),
+        }
+    }
+
+    pub fn query_fields(&self) -> &[String] {
+        &self.query_fields
+    }
+
+    /// `FulltextQueryer.question(txt, tbl="qa", min_match=0.6)` — wraps the
+    /// keyword query builder in a `MatchTextExpr` over `query_fields`.
+    pub fn question(&self, txt: &str, min_match: f64) -> (Option<MatchTextExpr>, Vec<String>) {
+        let keyword_query = build_keyword_query(txt);
+        if keyword_query.query.trim().is_empty() {
+            return (None, keyword_query.keywords);
+        }
+        let expr = MatchTextExpr {
+            fields: self.query_fields.clone(),
+            matching_text: keyword_query.query,
+            topn: 100,
+            extra_options: MatchTextOptions {
+                minimum_should_match: Some(min_match),
+                original_query: Some(txt.to_string()),
+            },
+        };
+        (Some(expr), keyword_query.keywords)
+    }
+
+    /// `FulltextQueryer.paragraph(content_tks, keywords=[], keywords_topn=30)`
+    /// — the tag-content match expression: the given keywords are taken as
+    /// quoted clauses plus the top weighted content tokens (with synonym
+    /// OR-expansions and `^weight` boosts); `minimum_should_match` is
+    /// `min(3, round(len(keywords) / 10))`.
+    pub fn paragraph(
+        &self,
+        content_tks: &str,
+        keywords: &[String],
+        keywords_topn: usize,
+    ) -> MatchTextExpr {
+        let content_tokens: Vec<String> = content_tks
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut tks_w = self.tw.weights(&content_tokens, false);
+        tks_w.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let origin_keywords = keywords.to_vec();
+        let mut rendered: Vec<String> = keywords
+            .iter()
+            .map(|keyword| format!("\"{}\"", keyword.trim()))
+            .collect();
+        for (tk, weight) in tks_w.into_iter().take(keywords_topn) {
+            let tk_syns: Vec<String> = self
+                .syn
+                .lookup(&tk, 8)
+                .into_iter()
+                .map(|syn| sub_special_char(&syn))
+                .filter(|syn| !syn.is_empty())
+                .map(|syn| rag_fine_grained_tokenize(&syn))
+                .map(|syn| {
+                    if syn.contains(' ') {
+                        format!("\"{syn}\"")
+                    } else {
+                        syn
+                    }
+                })
+                .collect();
+            let mut tk = sub_special_char(&tk);
+            if tk.contains(' ') {
+                tk = format!("\"{tk}\"");
+            }
+            if !tk_syns.is_empty() {
+                tk = format!("({tk} OR ({} )^0.2)", tk_syns.join(" "));
+            }
+            if !tk.trim().is_empty() {
+                rendered.push(format!("{tk}^{weight}"));
+            }
+        }
+        let keyword_count = rendered.len();
+        // Python `round()` is round-half-to-even (upstream formula).
+        let minimum_should_match =
+            3.0_f64.min((keyword_count as f64 / 10.0).round_ties_even());
+        MatchTextExpr {
+            fields: self.query_fields.clone(),
+            matching_text: rendered.join(" "),
+            topn: 100,
+            extra_options: MatchTextOptions {
+                minimum_should_match: Some(minimum_should_match),
+                original_query: Some(origin_keywords.join(" ")),
+            },
+        }
+    }
+
+    /// Score one document's text fields against a `MatchTextExpr`.
+    pub fn match_score(&self, expr: &MatchTextExpr, fields: &HashMap<String, String>) -> f64 {
+        match_text_score(expr, fields)
+    }
+}
+
+/// Free-function form of `FulltextQueryer.paragraph`.
+pub fn paragraph(content_tks: &str, keywords: &[String], keywords_topn: usize) -> MatchTextExpr {
+    FulltextQueryer::new().paragraph(content_tks, keywords, keywords_topn)
+}
+
+/// Score a document (metadata field map) against a weighted `MatchTextExpr`
+/// query string. Returns `0.0` when the document does not satisfy the
+/// expression's `minimum_should_match` or matches no clause.
+pub fn match_text_score(expr: &MatchTextExpr, fields: &HashMap<String, String>) -> f64 {
+    let fields = FieldIndexes::build(&expr.fields, fields);
+    if fields.is_empty() || expr.matching_text.trim().is_empty() {
+        return 0.0;
+    }
+    let tokens = lex_query(&expr.matching_text);
+    if tokens.is_empty() {
+        return 0.0;
+    }
+    let mut parser = QueryParser { tokens, pos: 0 };
+    let root = parser.parse_or();
+    let clauses: Vec<&QueryNode> = match &root {
+        QueryNode::Group { or: true, children } => children.iter().collect(),
+        other => vec![other],
+    };
+    if clauses.is_empty() {
+        return 0.0;
+    }
+    let mut matched = 0usize;
+    let mut score = 0.0_f64;
+    for clause in &clauses {
+        let (hit, clause_score) = eval_query_node(clause, &fields);
+        if hit {
+            matched += 1;
+            score += clause_score;
+        }
+    }
+    let required = minimum_should_match_required(
+        expr.extra_options.minimum_should_match,
+        clauses.len(),
+    );
+    if matched < required || score <= 0.0 {
+        0.0
+    } else {
+        score
+    }
+}
+
+/// Whether the document matches the expression (positive score).
+pub fn match_text_matches(expr: &MatchTextExpr, fields: &HashMap<String, String>) -> bool {
+    match_text_score(expr, fields) > 0.0
+}
+
+fn minimum_should_match_required(msm: Option<f64>, clause_count: usize) -> usize {
+    if clause_count == 0 {
+        return 0;
+    }
+    match msm {
+        None => 1,
+        Some(value) if !value.is_finite() || value <= 0.0 => 0,
+        Some(value) if value < 1.0 => {
+            (((value * clause_count as f64).floor() as usize).max(1)).min(clause_count)
+        }
+        Some(value) => (value as usize).min(clause_count),
+    }
+}
+
+// ── MatchTextExpr query DSL parser (Lucene-like subset) ───────────
+
+#[derive(Debug, Clone, PartialEq)]
+enum QueryToken {
+    LParen,
+    RParen,
+    Or,
+    And,
+    Boost(f64),
+    Slop(u32),
+    Phrase(String),
+    Term(String),
+}
+
+#[derive(Debug, Clone)]
+enum QueryNode {
+    Term(String),
+    Phrase { tokens: Vec<String>, slop: u32 },
+    Boost { node: Box<QueryNode>, weight: f64 },
+    Group { or: bool, children: Vec<QueryNode> },
+}
+
+fn lex_query(query: &str) -> Vec<QueryToken> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                out.push(QueryToken::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(QueryToken::RParen);
+                i += 1;
+            }
+            '^' => {
+                i += 1;
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || chars[i] == '.'
+                        || chars[i] == '-'
+                        || chars[i] == '+')
+                {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                out.push(QueryToken::Boost(raw.parse().unwrap_or(1.0)));
+            }
+            '~' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                out.push(QueryToken::Slop(raw.parse().unwrap_or(0)));
+            }
+            '"' => {
+                i += 1;
+                let mut text = String::new();
+                while i < chars.len() {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        text.push(chars[i + 1]);
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    } else {
+                        text.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                out.push(QueryToken::Phrase(text));
+            }
+            _ => {
+                let mut text = String::new();
+                while i < chars.len() {
+                    let current = chars[i];
+                    if current.is_whitespace()
+                        || current == '('
+                        || current == ')'
+                        || current == '"'
+                        || current == '^'
+                        || current == '~'
+                    {
+                        break;
+                    }
+                    if current == '\\' && i + 1 < chars.len() {
+                        text.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    text.push(current);
+                    i += 1;
+                }
+                if !text.is_empty() {
+                    if text.eq_ignore_ascii_case("or") {
+                        out.push(QueryToken::Or);
+                    } else if text.eq_ignore_ascii_case("and") {
+                        out.push(QueryToken::And);
+                    } else {
+                        out.push(QueryToken::Term(text));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+struct QueryParser {
+    tokens: Vec<QueryToken>,
+    pos: usize,
+}
+
+impl QueryParser {
+    fn peek(&self) -> Option<&QueryToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> QueryNode {
+        let mut children = vec![self.parse_and()];
+        loop {
+            match self.peek() {
+                None | Some(QueryToken::RParen) => break,
+                Some(QueryToken::Or) | Some(QueryToken::And) => {
+                    // `parse_and` consumes AND chains; a stray connector is skipped.
+                    self.pos += 1;
+                }
+                Some(_) => children.push(self.parse_and()),
+            }
+        }
+        if children.len() == 1 {
+            children.pop().unwrap()
+        } else {
+            QueryNode::Group {
+                or: true,
+                children,
+            }
+        }
+    }
+
+    fn parse_and(&mut self) -> QueryNode {
+        let mut children = vec![self.parse_atom()];
+        while matches!(self.peek(), Some(QueryToken::And)) {
+            self.pos += 1;
+            children.push(self.parse_atom());
+        }
+        if children.len() == 1 {
+            children.pop().unwrap()
+        } else {
+            QueryNode::Group {
+                or: false,
+                children,
+            }
+        }
+    }
+
+    fn parse_atom(&mut self) -> QueryNode {
+        let mut node = match self.tokens.get(self.pos).cloned() {
+            Some(QueryToken::LParen) => {
+                self.pos += 1;
+                let inner = self.parse_or();
+                if matches!(self.peek(), Some(QueryToken::RParen)) {
+                    self.pos += 1;
+                }
+                inner
+            }
+            Some(QueryToken::Phrase(text)) => {
+                self.pos += 1;
+                QueryNode::Phrase {
+                    tokens: phrase_tokens(&text),
+                    slop: 0,
+                }
+            }
+            Some(QueryToken::Term(text)) => {
+                self.pos += 1;
+                QueryNode::Term(text)
+            }
+            Some(QueryToken::RParen) | None => QueryNode::Term(String::new()),
+            Some(other) => {
+                // Stray boost/slop/connector: skip it to guarantee progress.
+                self.pos += 1;
+                let _ = other;
+                QueryNode::Term(String::new())
+            }
+        };
+        if let Some(QueryToken::Slop(value)) = self.peek().cloned()
+            && let QueryNode::Phrase { slop, .. } = &mut node
+        {
+            *slop = value;
+            self.pos += 1;
+        }
+        if let Some(QueryToken::Boost(weight)) = self.peek().cloned() {
+            self.pos += 1;
+            node = QueryNode::Boost {
+                node: Box::new(node),
+                weight,
+            };
+        }
+        node
+    }
+}
+
+fn phrase_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| !c.is_alphanumeric() && !is_cjk(c))
+                .to_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+struct FieldIndex {
+    boost: f64,
+    tokens: Vec<String>,
+    lower: String,
+}
+
+struct FieldIndexes {
+    fields: Vec<FieldIndex>,
+}
+
+impl FieldIndexes {
+    fn build(specs: &[String], fields: &HashMap<String, String>) -> Self {
+        let mut indexed = Vec::new();
+        for spec in specs {
+            let (name, boost) = match spec.split_once('^') {
+                Some((name, boost)) => (name, boost.parse::<f64>().unwrap_or(1.0)),
+                None => (spec.as_str(), 1.0),
+            };
+            let Some(value) = fields.get(name) else {
+                continue;
+            };
+            let text = value.replace(',', " ");
+            let lower = text.to_lowercase();
+            let tokens: Vec<String> = lower
+                .split_whitespace()
+                .map(|token| {
+                    token
+                        .trim_matches(|c: char| !c.is_alphanumeric() && !is_cjk(c))
+                        .to_string()
+                })
+                .filter(|token| !token.is_empty())
+                .collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            indexed.push(FieldIndex {
+                boost,
+                tokens,
+                lower,
+            });
+        }
+        Self { fields: indexed }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+}
+
+fn token_matches(field_token: &str, term: &str) -> bool {
+    if field_token == term {
+        return true;
+    }
+    term.chars().count() >= 2
+        && (field_token.contains(term)
+            || (term.chars().any(is_cjk) && field_token.contains(term)))
+}
+
+fn term_occurrences(field: &FieldIndex, term: &str) -> usize {
+    let term = term.trim().to_lowercase();
+    if term.is_empty() {
+        return 0;
+    }
+    let parts: Vec<&str> = term.split_whitespace().collect();
+    if parts.len() > 1 {
+        return usize::from(
+            parts
+                .iter()
+                .all(|part| field.tokens.iter().any(|token| token_matches(token, part))),
+        );
+    }
+    let exact = field
+        .tokens
+        .iter()
+        .filter(|token| token.as_str() == term)
+        .count();
+    if exact > 0 {
+        return exact;
+    }
+    if term.chars().count() >= 2 && field.lower.contains(&term) {
+        return 1;
+    }
+    0
+}
+
+fn phrase_matches(field: &FieldIndex, tokens: &[String], slop: u32) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.len() == 1 {
+        return term_occurrences(field, &tokens[0]) > 0;
+    }
+    let positions: Vec<Vec<usize>> = tokens
+        .iter()
+        .map(|token| {
+            field
+                .tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, field_token)| token_matches(field_token, token))
+                .map(|(position, _)| position)
+                .collect()
+        })
+        .collect();
+    if positions.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let max_span = (tokens.len() as i64 - 1 + slop as i64).max(0) as usize;
+    for &start in &positions[0] {
+        let mut previous = start;
+        let mut ok = true;
+        for candidate_list in &positions[1..] {
+            match candidate_list.iter().find(|&&position| position > previous) {
+                Some(&next) => previous = next,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && previous.saturating_sub(start) <= max_span {
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_query_node(node: &QueryNode, fields: &FieldIndexes) -> (bool, f64) {
+    match node {
+        QueryNode::Term(term) => {
+            if term.is_empty() {
+                return (false, 0.0);
+            }
+            let mut hit = false;
+            let mut score = 0.0;
+            for field in &fields.fields {
+                let occurrences = term_occurrences(field, term);
+                if occurrences > 0 {
+                    hit = true;
+                    score += field.boost * occurrences as f64;
+                }
+            }
+            (hit, score)
+        }
+        QueryNode::Phrase { tokens, slop } => {
+            let mut hit = false;
+            let mut score = 0.0;
+            for field in &fields.fields {
+                if phrase_matches(field, tokens, *slop) {
+                    hit = true;
+                    score += field.boost;
+                }
+            }
+            (hit, score)
+        }
+        QueryNode::Boost { node, weight } => {
+            let (hit, score) = eval_query_node(node, fields);
+            (hit, score * *weight)
+        }
+        QueryNode::Group { or, children } => {
+            let mut any = false;
+            let mut all = true;
+            let mut score = 0.0;
+            for child in children {
+                let (hit, child_score) = eval_query_node(child, fields);
+                any |= hit;
+                all &= hit;
+                score += child_score;
+            }
+            if *or { (any, score) } else { (all, score) }
+        }
+    }
 }
 
 

@@ -20,6 +20,9 @@ use leiden_rs::{GraphDataBuilder, Leiden, LeidenConfig};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+/// Local rule-based NER / POS / dependency relation extraction pipeline.
+pub mod ner;
+
 /// Microsoft GraphRAG release this module tracks. RAGFlow vendors the same
 /// algorithm; keep the constant visible in graph metadata and API responses.
 pub const MICROSOFT_GRAPHRAG_VERSION: &str = "3.3.0";
@@ -1899,11 +1902,24 @@ impl GraphExtractor {
         }
 
         let (nodes, edges) = parse_extraction_records(&results, entity_types, chunk_key);
-        Ok(GraphExtractionResult {
+        let mut result = GraphExtractionResult {
             nodes,
             edges,
             token_count,
-        })
+        };
+        // Merge the local rule/dependency NER pass into the LLM extraction,
+        // keeping LLM records authoritative and dropping duplicates.
+        let (added_nodes, added_edges) =
+            ner::merge_local_ner(&mut result, content, chunk_key, entity_types, language);
+        if added_nodes > 0 || added_edges > 0 {
+            tracing::debug!(
+                chunk_key,
+                added_nodes,
+                added_edges,
+                "GraphRAG: merged local NER entities/relations into LLM extraction"
+            );
+        }
+        Ok(result)
     }
 }
 

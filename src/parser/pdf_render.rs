@@ -50,6 +50,16 @@ pub const MAX_PAGES_PER_CALL: usize = 1000;
 pub const MAX_PIXELS_PER_PAGE: u64 = 50_000_000;
 /// Maximum PNG bytes read back for one rendered page.
 pub const MAX_PNG_BYTES: u64 = 64 << 20;
+/// Pages rendered per streaming batch so page rasters are processed and
+/// released promptly instead of keeping every full-page PNG resident.
+pub const RENDER_BATCH_PAGES: usize = 8;
+/// Upper bound for a single [`PdfRenderSession::render_batch`] call.
+pub const MAX_RENDER_BATCH_PAGES: usize = 16;
+/// Environment override for the cumulative encoded-PNG byte budget of one
+/// document render session.
+pub const RENDER_BUDGET_BYTES_ENV: &str = "RAYRAG_PDF_RENDER_BUDGET_BYTES";
+/// Default cumulative encoded-PNG byte budget (512 MiB) per document render.
+pub const DEFAULT_RENDER_BUDGET_BYTES: u64 = 512 << 20;
 
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 16_384;
@@ -66,6 +76,74 @@ pub struct RenderedPage {
     pub width: u32,
     /// Decoded pixel height.
     pub height: u32,
+}
+
+/// Cumulative page and byte budget for one document's page rendering.
+///
+/// The renderer holds at most one streaming batch of rasters at a time; this
+/// budget additionally caps how many pages and how many encoded PNG bytes a
+/// whole document may render across batches. Exhaustion is an error with
+/// remediation guidance so callers can fall back explicitly instead of
+/// silently retaining unbounded page images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderBudget {
+    pub max_pages: usize,
+    pub max_bytes: u64,
+    pub pages_rendered: usize,
+    pub bytes_rendered: u64,
+}
+
+impl RenderBudget {
+    pub fn new(max_pages: usize, max_bytes: u64) -> Self {
+        Self {
+            max_pages,
+            max_bytes,
+            pages_rendered: 0,
+            bytes_rendered: 0,
+        }
+    }
+
+    /// Read the byte budget from `RAYRAG_PDF_RENDER_BUDGET_BYTES` when set to
+    /// a positive integer; otherwise use [`DEFAULT_RENDER_BUDGET_BYTES`].
+    pub fn from_env(max_pages: usize) -> Self {
+        let max_bytes = std::env::var(RENDER_BUDGET_BYTES_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_RENDER_BUDGET_BYTES);
+        Self::new(max_pages, max_bytes)
+    }
+
+    pub fn remaining_pages(&self) -> usize {
+        self.max_pages.saturating_sub(self.pages_rendered)
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.bytes_rendered)
+    }
+
+    /// Account for rendered pages, refusing to exceed either budget.
+    pub fn charge(&mut self, pages: usize, bytes: u64) -> Result<()> {
+        let next_pages = self.pages_rendered.saturating_add(pages);
+        let next_bytes = self.bytes_rendered.saturating_add(bytes);
+        if next_pages > self.max_pages || next_bytes > self.max_bytes {
+            bail!(
+                "PDF rendering exceeded the document render budget ({} page(s), {} MiB of PNG data); this render would reach {} page(s), {} MiB (already rendered {} page(s), {} MiB). Raise {} (currently {} MiB) or lower the render DPI, split the PDF, then reparse. PDF 渲染超出累计预算，请提高 {} 或降低渲染 DPI 后重新解析。",
+                self.max_pages,
+                self.max_bytes >> 20,
+                next_pages,
+                next_bytes >> 20,
+                self.pages_rendered,
+                self.bytes_rendered >> 20,
+                RENDER_BUDGET_BYTES_ENV,
+                self.max_bytes >> 20,
+                RENDER_BUDGET_BYTES_ENV,
+            );
+        }
+        self.pages_rendered = next_pages;
+        self.bytes_rendered = next_bytes;
+        Ok(())
+    }
 }
 
 impl RenderedPage {
@@ -357,24 +435,17 @@ impl PdfRenderer {
     ///
     /// Contiguous page runs are rendered in one Ghostscript invocation and
     /// written into a private temporary directory; per-page pixel and byte
-    /// limits are enforced before the images are handed to callers.
+    /// limits and the cumulative document budget are enforced before the
+    /// images are handed to callers. Callers that OCR many pages should use a
+    /// [`PdfRenderSession`] instead so only one batch of rasters is resident.
     pub fn render_pages(
         &self,
         pdf: &[u8],
         page_indices: &[usize],
         dpi: u32,
     ) -> Result<Vec<RenderedPage>> {
-        if pdf.is_empty() {
-            bail!("Cannot render an empty PDF payload");
-        }
-        if dpi == 0 || dpi > MAX_RENDER_DPI {
-            bail!(
-                "PDF render DPI {dpi} is outside the supported range 1..={MAX_RENDER_DPI}"
-            );
-        }
-        let mut requested = page_indices.to_vec();
-        requested.sort_unstable();
-        requested.dedup();
+        validate_render_request(pdf, dpi)?;
+        let requested = normalized_page_indices(page_indices);
         if requested.is_empty() {
             return Ok(Vec::new());
         }
@@ -391,6 +462,19 @@ impl PdfRenderer {
         let source = dir.path().join("source.pdf");
         std::fs::write(&source, pdf)
             .with_context(|| format!("write temporary PDF for rendering ({})", source.display()))?;
+        let mut budget = RenderBudget::from_env(self.max_pages);
+        self.render_pages_in_dir(&source, dir.path(), &requested, dpi, &mut budget, 0)
+    }
+
+    fn render_pages_in_dir(
+        &self,
+        source: &Path,
+        dir: &Path,
+        requested: &[usize],
+        dpi: u32,
+        budget: &mut RenderBudget,
+        sequence: usize,
+    ) -> Result<Vec<RenderedPage>> {
         let mut rendered = Vec::with_capacity(requested.len());
         let mut start = 0;
         while start < requested.len() {
@@ -399,9 +483,13 @@ impl PdfRenderer {
                 end += 1;
             }
             let run = &requested[start..end];
-            let outputs = self.render_run(&source, dir.path(), run, dpi)?;
+            let outputs = self.render_run(source, dir, run, dpi, sequence, start)?;
             for (offset, page_index) in run.iter().enumerate() {
                 let png = read_limited_file(&outputs[offset], self.max_png_bytes)?;
+                // The output PNG is fully read; release the temporary file as
+                // soon as possible so a long render session does not retain
+                // every page on disk either.
+                let _ = std::fs::remove_file(&outputs[offset]);
                 let (width, height) = png_dimensions(&png).with_context(|| {
                     format!("read rendered image for PDF page {}", page_index + 1)
                 })?;
@@ -416,6 +504,7 @@ impl PdfRenderer {
                         self.max_pixels_per_page / 1_000_000
                     );
                 }
+                budget.charge(1, png.len() as u64)?;
                 rendered.push(RenderedPage {
                     page_index: *page_index,
                     png,
@@ -435,12 +524,14 @@ impl PdfRenderer {
         dir: &Path,
         run: &[usize],
         dpi: u32,
+        sequence: usize,
+        run_start: usize,
     ) -> Result<Vec<PathBuf>> {
         let first = run[0] + 1;
         let last = run[run.len() - 1] + 1;
-        let prefix = format!("run-{first}-{last}-");
+        let prefix = format!("run-{sequence}-{run_start}-{first}-{last}-");
         let output_pattern = dir.join(format!("{prefix}%04d.png"));
-        let stderr_path = dir.join(format!("stderr-{first}-{last}.log"));
+        let stderr_path = dir.join(format!("stderr-{sequence}-{run_start}-{first}-{last}.log"));
         let stderr_file = std::fs::File::create(&stderr_path)
             .with_context(|| format!("create Ghostscript stderr log ({})", stderr_path.display()))?;
         let mut command = Command::new(self.binary());
@@ -509,6 +600,124 @@ impl PdfRenderer {
             );
         }
         Ok(outputs)
+    }
+}
+
+fn validate_render_request(pdf: &[u8], dpi: u32) -> Result<()> {
+    if pdf.is_empty() {
+        bail!("Cannot render an empty PDF payload");
+    }
+    if dpi == 0 || dpi > MAX_RENDER_DPI {
+        bail!(
+            "PDF render DPI {dpi} is outside the supported range 1..={MAX_RENDER_DPI}"
+        );
+    }
+    Ok(())
+}
+
+fn normalized_page_indices(page_indices: &[usize]) -> Vec<usize> {
+    let mut requested = page_indices.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    requested
+}
+
+/// A streaming page-rendering session for one PDF document.
+///
+/// The source PDF is written to a private temporary directory once so batches
+/// do not rewrite it; [`Self::render_batch`] renders a bounded batch (at most
+/// [`MAX_RENDER_BATCH_PAGES`] pages, callers normally pass
+/// [`RENDER_BATCH_PAGES`]) and returns owned page rasters. Callers process and
+/// drop each batch before rendering the next one, so only one batch of
+/// full-page PNGs is resident at a time. The cumulative [`RenderBudget`] caps
+/// pages and PNG bytes across every batch of the document.
+///
+/// All methods here are blocking (they spawn Ghostscript and wait for it with
+/// bounded polling); async callers must run them under `spawn_blocking`.
+pub struct PdfRenderSession {
+    renderer: PdfRenderer,
+    dir: tempfile::TempDir,
+    source: PathBuf,
+    dpi: u32,
+    budget: RenderBudget,
+    batch_sequence: usize,
+}
+
+impl PdfRenderSession {
+    /// Prepare a render session, writing the source PDF once. Validates the
+    /// payload, DPI and Ghostscript availability up front.
+    pub fn new(renderer: &PdfRenderer, pdf: &[u8], dpi: u32) -> Result<Self> {
+        validate_render_request(pdf, dpi)?;
+        renderer.check()?;
+        let dir = tempfile::tempdir()
+            .context("create temporary directory for PDF page rendering")?;
+        let source = dir.path().join("source.pdf");
+        std::fs::write(&source, pdf)
+            .with_context(|| format!("write temporary PDF for rendering ({})", source.display()))?;
+        Ok(Self {
+            renderer: renderer.clone(),
+            dir,
+            source,
+            dpi,
+            budget: RenderBudget::from_env(renderer.max_pages),
+            batch_sequence: 0,
+        })
+    }
+
+    /// Override the cumulative budget (defaults to the renderer's page limit
+    /// and `RAYRAG_PDF_RENDER_BUDGET_BYTES`).
+    pub fn with_budget(mut self, budget: RenderBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Budget accounting so far (pages and bytes rendered for this document).
+    pub fn budget(&self) -> RenderBudget {
+        self.budget
+    }
+
+    /// Render one bounded batch of 0-based pages at the session DPI.
+    ///
+    /// Contiguous page runs in the batch share one Ghostscript invocation. The
+    /// returned rasters are owned by the caller; dropping them releases PNG
+    /// memory before the next batch is rendered.
+    pub fn render_batch(&mut self, page_indices: &[usize]) -> Result<Vec<RenderedPage>> {
+        let requested = normalized_page_indices(page_indices);
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        if requested.len() > MAX_RENDER_BATCH_PAGES {
+            bail!(
+                "Refusing to render {} PDF pages in one streaming batch (limit {}); split the page range into smaller batches so page rasters are released between batches",
+                requested.len(),
+                MAX_RENDER_BATCH_PAGES
+            );
+        }
+        if requested.len() > self.budget.remaining_pages() {
+            self.budget.charge(requested.len(), 0)?;
+        }
+        self.batch_sequence += 1;
+        let sequence = self.batch_sequence;
+        self.renderer.render_pages_in_dir(
+            &self.source,
+            self.dir.path(),
+            &requested,
+            self.dpi,
+            &mut self.budget,
+            sequence,
+        )
+    }
+
+    /// Render one 0-based page in its own batch.
+    pub fn render_page(&mut self, page_index: usize) -> Result<RenderedPage> {
+        let mut pages = self.render_batch(&[page_index])?;
+        pages.pop().ok_or_else(|| {
+            anyhow!(
+                "Ghostscript did not produce an image for PDF page {} at {} DPI",
+                page_index + 1,
+                self.dpi
+            )
+        })
     }
 }
 

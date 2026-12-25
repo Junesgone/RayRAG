@@ -108,6 +108,37 @@ pub struct Pipeline {
     stt: Option<crate::audio::AsrClient>,
     vision: Option<crate::vision::VisionClient>,
     vision_config_error: Option<String>,
+    /// Optional chat model for LLM-backed resume extraction (`resume` mode).
+    /// When absent or failing, the deterministic regex path is used.
+    llm: Option<crate::llm::LlmClient>,
+}
+
+/// Domain parser wrapper comments (e.g. `<!--PAPER_START-->`) are pipeline
+/// bookkeeping and must never appear in user-visible chunk content.
+fn strip_domain_markers(content: &str) -> String {
+    let mut text = content.to_string();
+    for marker in [
+        "<!--EMAIL_START-->",
+        "<!--EMAIL_END-->",
+        "<!--EMAIL_ATTACHMENTS-->",
+        "<!--PAPER_START-->",
+        "<!--PAPER_END-->",
+        "<!--LAWS_START-->",
+        "<!--LAWS_END-->",
+        "<!--BOOK_START-->",
+        "<!--BOOK_END-->",
+        "<!--TAG_START-->",
+        "<!--TAG_END-->",
+        "<!--QA_START-->",
+        "<!--QA_END-->",
+        "<!--PRESENTATION_START-->",
+        "<!--PRESENTATION_END-->",
+    ] {
+        if text.contains(marker) {
+            text = text.replace(marker, "");
+        }
+    }
+    text
 }
 
 impl Pipeline {
@@ -132,6 +163,7 @@ impl Pipeline {
             stt: None,
             vision: None,
             vision_config_error: None,
+            llm: None,
         }
     }
 
@@ -305,6 +337,31 @@ impl Pipeline {
         self
     }
 
+    /// Attach a chat model for the `resume` domain parser's LLM extraction
+    /// subtasks. Failures are logged and fall back to regex extraction.
+    pub fn with_llm_client(mut self, llm: crate::llm::LlmClient) -> Self {
+        self.llm = Some(llm);
+        self
+    }
+
+    /// True when the selected domain chunker consumes raw text for this file
+    /// extension (book/laws/qa/tag chunkers call the rich module directly), so
+    /// the pipeline must not organize the content a second time.
+    fn domain_parser_handles_raw_text(method: &str, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        match method {
+            "book" => lower.ends_with(".txt"),
+            "laws" => [".txt", ".md", ".markdown", ".mdx"]
+                .iter()
+                .any(|ext| lower.ends_with(ext)),
+            "qa" => [".txt", ".csv", ".md", ".markdown", ".mdx"]
+                .iter()
+                .any(|ext| lower.ends_with(ext)),
+            "tag" => lower.ends_with(".txt") || lower.ends_with(".csv"),
+            _ => false,
+        }
+    }
+
     /// Resolve all optional HTTP-backed document providers from environment.
     pub fn with_document_parsers_from_env(self) -> Result<Self> {
         self.with_ocr_from_env()?
@@ -372,20 +429,88 @@ impl Pipeline {
             );
         }
         // Domain parsers organize extracted text, never compressed PDF/Office bytes.
-        let method = self.config.chunk_method.to_ascii_lowercase();
-        if matches!(
+        let method = self.config.chunk_method.trim().to_ascii_lowercase();
+        // book/laws/qa/tag chunkers parse the uploaded text formats themselves;
+        // pass the raw decoded file so MIME parsers (e.g. CSV -> markdown
+        // table) do not change the delimiters those rich modules expect.
+        if Self::domain_parser_handles_raw_text(&method, name) {
+            match crate::parser::txt::decode_text(&data) {
+                Ok(text) => doc.content = text,
+                Err(error) => tracing::warn!(
+                    document = %name,
+                    %error,
+                    "Cannot decode raw text for the domain chunker; keeping extracted text"
+                ),
+            }
+        }
+        let domain_method = matches!(
             method.as_str(),
-            "paper" | "book" | "laws" | "table" | "qa" | "tag" | "presentation"
-        ) && !crate::ocr::supports_ocr(mime)
+            "paper"
+                | "book"
+                | "laws"
+                | "table"
+                | "qa"
+                | "tag"
+                | "presentation"
+                | "resume"
+                | "email"
+        );
+        // `.eml` was already decoded by EmailParser in parse_document.
+        let email_already_parsed = method == "email" && mime == "message/rfc822";
+        if domain_method
+            && !email_already_parsed
+            && !crate::ocr::supports_ocr(mime)
             && !mime.starts_with("audio/")
-            && let Some(domain_parser) = crate::app_parsers::parser_for_method(&method)
         {
-            let organized = domain_parser
-                .parse(name, doc.content.as_bytes())
-                .map_err(|error| {
-                    anyhow::anyhow!("Domain parser {method} failed for {name}: {error}")
-                })?;
-            doc.content = organized.content;
+            if Self::domain_parser_handles_raw_text(&method, name) {
+                // The selected domain chunker parses raw text with the rich
+                // module itself; running the regex organizer first would hand
+                // it its own formatted output (double parse + marker leakage).
+                tracing::debug!(
+                    document = %name,
+                    method = %method,
+                    "Domain chunker parses raw text; skipping pre-chunk parser"
+                );
+            } else if let Some(domain_parser) = crate::app_parsers::parser_for_method(&method) {
+                let organized = domain_parser
+                    .parse(name, doc.content.as_bytes())
+                    .map_err(|error| {
+                        anyhow::anyhow!("Domain parser {method} failed for {name}: {error}")
+                    })?;
+                tracing::debug!(document = %name, method = %method, "Applied domain parser");
+                doc.content = organized.content;
+            }
+        }
+        // Resume LLM extraction (rag/app/resume.py parse_with_llm): run the
+        // four parallel subtasks through the configured chat model and attach
+        // the structured JSON for the resume chunker. Explicit warn log on
+        // failure keeps the deterministic regex fallback observable.
+        if method == "resume" {
+            if let Some(llm) = &self.llm {
+                let lang = crate::resume::detect_language(&doc.content);
+                match crate::resume::parse_resume_with_llm(llm, &doc.content, lang).await {
+                    Some(resume) => match serde_json::to_string(&resume) {
+                        Ok(json) => {
+                            tracing::info!(document = %name, "Resume LLM extraction succeeded");
+                            doc.metadata.insert("__resume__".to_string(), json);
+                        }
+                        Err(error) => tracing::warn!(
+                            document = %name,
+                            %error,
+                            "Resume LLM result serialization failed; falling back to regex extraction"
+                        ),
+                    },
+                    None => tracing::warn!(
+                        document = %name,
+                        "Resume LLM extraction failed for all subtasks; falling back to deterministic regex extraction"
+                    ),
+                }
+            } else {
+                tracing::debug!(
+                    document = %name,
+                    "resume mode without a configured LLM client; using deterministic regex extraction"
+                );
+            }
         }
         tracing::info!("Parsed: {} ({} bytes)", doc.name, doc.size);
         let (parser_preview, parser_truncated) =
@@ -1126,15 +1251,13 @@ impl Pipeline {
     /// persistence). The naive chunker clones document metadata onto every
     /// chunk, so strip the transient key from all but the first.
     fn normalize_first_chunk_metadata(chunks: &mut [Chunk]) {
-        let transient_keys = ["__outline__"];
-        let mut first = true;
-        for chunk in chunks.iter_mut() {
-            if first {
-                first = false;
-                continue;
-            }
-            for key in transient_keys {
-                chunk.metadata.remove(key);
+        // `__outline__` travels on chunks[0] only (extract_outline pops it);
+        // `__resume__` is transient LLM extraction input and never persists,
+        // not even on the first chunk.
+        for (index, chunk) in chunks.iter_mut().enumerate() {
+            chunk.metadata.remove("__resume__");
+            if index > 0 {
+                chunk.metadata.remove("__outline__");
             }
         }
     }
@@ -1382,9 +1505,12 @@ impl Pipeline {
                     .content
                     .replace("<!--IMAGE_START-->", "")
                     .replace("<!--IMAGE_END-->", "");
-            } else {
+            } else if chunk.content_type.is_empty() {
                 chunk.content_type = "text".into();
             }
+            // Domain parser wrapper comments are pipeline bookkeeping, never
+            // user-visible chunk content.
+            chunk.content = strip_domain_markers(&chunk.content);
         }
 
         // Pass 2: add surrounding context for table/image chunks

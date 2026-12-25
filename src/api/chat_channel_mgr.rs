@@ -74,6 +74,13 @@ impl ChatChannelStore {
             .collect()
     }
 
+    /// Every tenant's rows (bootstrap reconciles the whole `chat_channel`
+    /// table like RAGFlow `ChatChannelService.list_active`, without a tenant
+    /// filter).
+    pub fn list_all(&self) -> Vec<ChatChannelRecord> {
+        self.rows.read().unwrap().clone()
+    }
+
     pub fn get(&self, tenant_id: &str, id: &str) -> Option<ChatChannelRecord> {
         self.rows
             .read()
@@ -233,30 +240,34 @@ pub async fn get_chat_channel(
 
 /// GET `/api/v1/chat-channels/{id}/runtime` — live runtime metadata for a
 /// running chat channel (upstream `get_chat_channel_runtime`): WhatsApp-only,
-/// `waiting` status with no QR until a runtime session exists (RayRAG does not
-/// host the WhatsApp websocket session, so the snapshot is the fixed
-/// not-started shape).
+/// `waiting` status with no QR until a runtime session exists. When a WhatsApp
+/// channel is running, the live gateway snapshot from the channel registry is
+/// returned instead.
 pub async fn get_chat_channel_runtime(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> Response {
     match state.chat_channels.get(&auth.user_id, &id) {
-        Some(row) if row.channel == "whatsapp" => Json(serde_json::json!({
-            "code": 0,
-            "data": {
-                "account_id": row.id,
-                "session_key": row.id,
-                "status": "waiting",
-                "connected_at": null,
-                "qr_updated_at": null,
-                "qr_data_url": null,
-                "last_error": null,
-                "session_id": null,
-                "last_snapshot_at": null
-            }
-        }))
-        .into_response(),
+        Some(row) if row.channel == "whatsapp" => {
+            // Live gateway snapshot when the WhatsApp channel is running;
+            // otherwise the fixed not-started shape upstream returns before a
+            // runtime session exists.
+            let data = state.channels.runtime_snapshot(&row.id).await.unwrap_or_else(|| {
+                serde_json::json!({
+                    "account_id": row.id,
+                    "session_key": row.id,
+                    "status": "waiting",
+                    "connected_at": null,
+                    "qr_updated_at": null,
+                    "qr_data_url": null,
+                    "last_error": null,
+                    "session_id": null,
+                    "last_snapshot_at": null
+                })
+            });
+            Json(serde_json::json!({ "code": 0, "data": data })).into_response()
+        }
         Some(_) => channel_error("Runtime snapshot is only available for WhatsApp."),
         None => channel_error(&format!("Can't find this chat channel! ({id})")),
     }

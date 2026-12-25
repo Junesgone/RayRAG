@@ -90,6 +90,12 @@ pub struct ChatPipelineConfig {
     pub system_prompt: Option<String>,
     /// Language hint for `full_question` (None = auto-detect CJK).
     pub language: Option<String>,
+    /// Tag KB ids (`parser_config.tag_kb_ids`): when non-empty, retrieval
+    /// labels each query with `tag_query` and feeds the labels as
+    /// `rank_feature` (RAGFlow `label_question`).
+    pub tag_kb_ids: Vec<String>,
+    /// `parser_config.topn_tags` — labels kept per query.
+    pub topn_tags: usize,
 }
 
 impl Default for ChatPipelineConfig {
@@ -105,6 +111,8 @@ impl Default for ChatPipelineConfig {
             vector_weight: 0.5,
             system_prompt: None,
             language: None,
+            tag_kb_ids: Vec::new(),
+            topn_tags: 3,
         }
     }
 }
@@ -138,13 +146,25 @@ impl ChatPipelineConfig {
         {
             cfg.language = Some(v);
         }
+        if let Ok(v) = std::env::var("RAYRAG_CHAT_TAG_KB_IDS") {
+            cfg.tag_kb_ids = v
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(v) = env_usize("RAYRAG_CHAT_TOPN_TAGS") {
+            cfg.topn_tags = v;
+        }
         cfg
     }
 
     /// Merge KB-level flag maps (e.g. `kb.config` entries). Recognised keys:
     /// `chat_full_question`, `chat_multi_queries`, `chat_multi_queries_top_k`,
     /// `chat_citation_plus`, `chat_reflect`, `chat_reflect_regenerate`,
-    /// `chat_top_k`, `chat_vector_weight`, `chat_system_prompt`, `chat_language`.
+    /// `chat_top_k`, `chat_vector_weight`, `chat_system_prompt`, `chat_language`,
+    /// `chat_tag_kb_ids`, `chat_topn_tags`.
     /// Values `1` / `true` / `on` / `yes` turn a flag on.
     pub fn apply_kb_flags(&mut self, flags: &HashMap<String, String>) {
         self.full_question |= kb_flag(flags, "chat_full_question");
@@ -170,6 +190,17 @@ impl ChatPipelineConfig {
             && !v.is_empty()
         {
             self.language = Some(v.clone());
+        }
+        if let Some(v) = flags.get("chat_tag_kb_ids") {
+            self.tag_kb_ids = v
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(v) = kb_usize(flags, "chat_topn_tags") {
+            self.topn_tags = v;
         }
     }
 }
@@ -319,15 +350,15 @@ impl<'a> ChatPipeline<'a> {
     }
 
     fn retrieve(&self, query: &str, top_k: usize, kb_ids: &[String]) -> Vec<HybridSearchResult> {
-        self.engine.hybrid_search_kbs(HybridSearchQuery {
+        retrieve_with_tags(
+            self.engine,
             query,
-            query_embedding: None,
             top_k,
             kb_ids,
-            vector_weight: self.config.vector_weight,
-            doc_ids: None,
-            rank_feature: None,
-        })
+            self.config.vector_weight,
+            &self.config.tag_kb_ids,
+            self.config.topn_tags,
+        )
     }
 
     /// `full_question` rewrite — mirrors `generator.py::full_question`.
@@ -405,6 +436,46 @@ impl<'a> ChatPipeline<'a> {
 }
 
 // ── Prompt assembly (pure, unit-testable) ─────────────────────────
+
+/// Hybrid retrieval with optional tag-QA labelling: mirrors RAGFlow's
+/// `label_question(question, kbs)` feeding `rank_feature` into
+/// `retrieval()`. When `tag_kb_ids` is empty the search is identical to the
+/// plain hybrid query (existing behavior preserved).
+pub fn retrieve_with_tags(
+    engine: &SearchEngine,
+    query: &str,
+    top_k: usize,
+    kb_ids: &[String],
+    vector_weight: f32,
+    tag_kb_ids: &[String],
+    topn_tags: usize,
+) -> Vec<HybridSearchResult> {
+    let rank_feature: Option<HashMap<String, f32>> = if tag_kb_ids.is_empty() {
+        None
+    } else {
+        let all_tags = engine.all_tags_in_portion(tag_kb_ids, 1000.0);
+        let labels = engine.tag_query(query, &[], tag_kb_ids, &all_tags, topn_tags, 1000.0);
+        if labels.is_empty() {
+            None
+        } else {
+            Some(
+                labels
+                    .into_iter()
+                    .map(|(tag, score)| (tag, score as f32))
+                    .collect(),
+            )
+        }
+    };
+    engine.hybrid_search_kbs(HybridSearchQuery {
+        query,
+        query_embedding: None,
+        top_k,
+        kb_ids,
+        vector_weight,
+        doc_ids: None,
+        rank_feature: rank_feature.as_ref(),
+    })
+}
 
 /// `form_conversation` — mirror of `generator.py::full_question`:
 /// `USER: ...\nASSISTANT: ...` lines from user/assistant messages.

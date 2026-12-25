@@ -5,7 +5,7 @@
 //!
 //! CLI: `rayrag search --query "hello" --index index.json`
 
-use crate::nlp::Bm25Scorer;
+use crate::nlp::{Bm25Scorer, FulltextQueryer, MatchTextExpr};
 use crate::{Chunk, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -635,12 +635,13 @@ fn rank_feature_score(chunk: &IndexedChunk, query_features: Option<&HashMap<Stri
 
     let tag_features = chunk
         .metadata
-        .get("tag_feas")
-        .and_then(|raw| serde_json::from_str::<HashMap<String, f32>>(raw).ok())
+        .get(TAG_FLD)
+        .map(|raw| parse_tag_features(raw))
         .unwrap_or_default();
     let mut dot = 0.0;
     let mut document_norm_squared = 0.0;
-    for (tag, score) in tag_features {
+    for (tag, raw_score) in tag_features {
+        let score = raw_score as f32;
         if !score.is_finite() {
             continue;
         }
@@ -910,7 +911,7 @@ pub fn ragflow_rank_feature_scores(
         let tag_fea = c
             .chunk
             .metadata
-            .get("tag_fea")
+            .get(TAG_FLD)
             .map(|s| parse_tag_features(s))
             .unwrap_or_default();
         if tag_fea.is_empty() {
@@ -939,7 +940,8 @@ pub fn ragflow_rank_feature_scores(
 }
 
 /// Parse a tag-feature string like `{"tag": 1.5, ...}` (JSON or Python dict).
-fn parse_tag_features(s: &str) -> HashMap<String, f64> {
+/// Parse a tag-feature string like `{"tag": 1.5, ...}` (JSON or Python dict).
+pub fn parse_tag_features(s: &str) -> HashMap<String, f64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return HashMap::new();
@@ -957,6 +959,353 @@ fn parse_tag_features(s: &str) -> HashMap<String, f64> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// ── Tag feature / tag QA / SQL retrieval (rag/nlp/search.py Dealer) ──
+
+/// Chunk-level tag field (`tag_kwd`) metadata key.
+pub const TAG_KWD: &str = "tag_kwd";
+/// Chunk-level tag feature field (`TAG_FLD` in `common/constants.py`).
+pub const TAG_FLD: &str = "tag_feas";
+
+/// Parse one chunk's `tag_kwd` value. RayRAG keeps the doc-store
+/// representation in chunk metadata: a JSON array string, an Infinity
+/// `a###b` array encoding, or a comma-joined string.
+pub fn parse_chunk_tags(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(tags) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return tags;
+    }
+    let delimiter = if trimmed.contains("###") { "###" } else { "," };
+    trimmed
+        .split(delimiter)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The `tag_kwd` values on one chunk.
+pub fn chunk_tags(metadata: &HashMap<String, String>) -> Vec<String> {
+    metadata
+        .get(TAG_KWD)
+        .map(|raw| parse_chunk_tags(raw))
+        .unwrap_or_default()
+}
+
+/// Document-side input/output of `Dealer.tag_content`: the text fields the
+/// paragraph match runs over plus the `tag_feas` map it writes back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TagContentDoc {
+    pub title_tks: String,
+    pub content_ltks: String,
+    pub important_kwd: Vec<String>,
+    pub tag_feas: HashMap<String, f64>,
+}
+
+impl TagContentDoc {
+    /// Build from a chunk/document metadata map (`title_tks`, `content_ltks`,
+    /// `important_kwd`).
+    pub fn from_metadata(metadata: &HashMap<String, String>) -> Self {
+        let important_kwd = metadata
+            .get("important_kwd")
+            .map(|raw| {
+                raw.split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|term| !term.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            title_tks: metadata.get("title_tks").cloned().unwrap_or_default(),
+            content_ltks: metadata.get("content_ltks").cloned().unwrap_or_default(),
+            important_kwd,
+            tag_feas: HashMap::new(),
+        }
+    }
+
+    /// Build from a chunk, tokenizing `content` when `content_ltks` is absent.
+    pub fn from_chunk(chunk: &crate::Chunk) -> Self {
+        let mut doc = Self::from_metadata(&chunk.metadata);
+        if doc.content_ltks.trim().is_empty() {
+            doc.content_ltks = crate::nlp::rag_tokenize(&chunk.content);
+        }
+        doc
+    }
+
+    /// Persist the computed tag features into metadata (`tag_feas` JSON).
+    pub fn write_to_metadata(&self, metadata: &mut HashMap<String, String>) {
+        if self.tag_feas.is_empty() {
+            metadata.remove(TAG_FLD);
+        } else {
+            metadata.insert(
+                TAG_FLD.into(),
+                serde_json::to_string(&self.tag_feas).unwrap_or_else(|_| "{}".into()),
+            );
+        }
+    }
+
+    pub fn write_to_chunk(&self, chunk: &mut crate::Chunk) {
+        self.write_to_metadata(&mut chunk.metadata);
+    }
+}
+
+fn tag_prior(all_tags: &HashMap<String, f64>, tag: &str) -> f64 {
+    all_tags.get(tag).copied().unwrap_or(0.0001).max(1e-6)
+}
+
+/// `round(0.1 * (c + 1) / (cnt + S) / max(1e-6, all_tags.get(a, 0.0001)))`.
+/// Python's `round()` uses round-half-to-even; `round_ties_even` matches it
+/// (including the integral result scale).
+fn tag_score(count: usize, total: usize, prior: f64, s: f64) -> f64 {
+    (0.1 * (count as f64 + 1.0) / (total as f64 + s) / prior).round_ties_even()
+}
+
+/// Count tag occurrences per chunk, each unique tag counted once per chunk
+/// (ES/Infinity terms aggregation semantics).
+fn aggregate_chunk_tags<'a>(
+    chunks: impl IntoIterator<Item = &'a IndexedChunk>,
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for chunk in chunks {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for tag in chunk_tags(&chunk.metadata) {
+            if seen.insert(tag.clone()) {
+                *counts.entry(tag).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+impl SearchEngine {
+    /// Candidates matching a `MatchTextExpr` over `kb_ids`, ordered by score.
+    pub fn match_text_candidates(
+        &self,
+        expr: &MatchTextExpr,
+        kb_ids: &[String],
+    ) -> Vec<(String, f64)> {
+        let mut hits: Vec<(String, f64)> = self
+            .chunks
+            .iter()
+            .filter(|chunk| {
+                kb_ids.is_empty()
+                    || chunk
+                        .metadata
+                        .get("kb_id")
+                        .is_some_and(|kb_id| kb_ids.iter().any(|id| id == kb_id))
+            })
+            .filter_map(|chunk| {
+                let score = crate::nlp::match_text_score(expr, &chunk.metadata);
+                (score > 0.0).then(|| (chunk.id.clone(), score))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hits
+    }
+
+    /// `Dealer.all_tags_in_portion(tenant_id, kb_ids, S=1000)`: every chunk
+    /// tag's smoothed portion across the tag KBs,
+    /// `(count + 1) / (total + S)`.
+    pub fn all_tags_in_portion(&self, kb_ids: &[String], s: f64) -> HashMap<String, f64> {
+        let counts = aggregate_chunk_tags(self.chunks.iter().filter(|chunk| {
+            kb_ids.is_empty()
+                || chunk
+                    .metadata
+                    .get("kb_id")
+                    .is_some_and(|kb_id| kb_ids.iter().any(|id| id == kb_id))
+        }));
+        let total: usize = counts.values().sum();
+        counts
+            .into_iter()
+            .map(|(tag, count)| {
+                (
+                    tag,
+                    (count as f64 + 1.0) / (total as f64 + s),
+                )
+            })
+            .collect()
+    }
+
+    /// `Dealer.all_tags(tenant_id, kb_ids)`: unsmoothed tag counts across the
+    /// KBs, sorted by count desc then tag name.
+    pub fn all_tags(&self, kb_ids: &[String]) -> Vec<(String, usize)> {
+        let counts = aggregate_chunk_tags(self.chunks.iter().filter(|chunk| {
+            kb_ids.is_empty()
+                || chunk
+                    .metadata
+                    .get("kb_id")
+                    .is_some_and(|kb_id| kb_ids.iter().any(|id| id == kb_id))
+        }));
+        let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        tags
+    }
+
+    /// `Dealer.tag_content(tenant_id, kb_ids, doc, all_tags, topn_tags=3,
+    /// keywords_topn=30, S=1000)`: match `doc`'s title/content/important
+    /// keywords against the tag KB chunks with `paragraph()`, aggregate their
+    /// `tag_kwd`, score each tag relative to `all_tags`, keep the top
+    /// `topn_tags` positive scores and write them to `doc.tag_feas` (`.` → `_`).
+    /// Returns whether any tagged chunk matched.
+    pub fn tag_content(
+        &self,
+        kb_ids: &[String],
+        doc: &mut TagContentDoc,
+        all_tags: &HashMap<String, f64>,
+        topn_tags: usize,
+        keywords_topn: usize,
+        s: f64,
+    ) -> bool {
+        let qryr = FulltextQueryer::new();
+        let content_tks = format!("{} {}", doc.title_tks, doc.content_ltks);
+        let expr = qryr.paragraph(&content_tks, &doc.important_kwd, keywords_topn);
+        let hit_ids: std::collections::HashSet<String> = self
+            .match_text_candidates(&expr, kb_ids)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let counts = aggregate_chunk_tags(
+            self.chunks.iter().filter(|chunk| hit_ids.contains(&chunk.id)),
+        );
+        if counts.is_empty() {
+            return false;
+        }
+        let total: usize = counts.values().sum();
+        let mut scored: Vec<(String, f64)> = counts
+            .into_iter()
+            .map(|(tag, count)| {
+                let prior = tag_prior(all_tags, &tag);
+                (tag, tag_score(count, total, prior, s))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(topn_tags);
+        doc.tag_feas = scored
+            .into_iter()
+            .filter(|(_, score)| *score > 0.0)
+            .map(|(tag, score)| (tag.replace('.', "_"), score))
+            .collect();
+        true
+    }
+
+    /// `Dealer.tag_query(question, tenant_ids, kb_ids, all_tags, topn_tags=3,
+    /// S=1000)`: label a question with the tag KBs' tags. Every top tag keeps
+    /// a score of at least 1 (`max(1, c)`), ready to feed retrieval as
+    /// `rank_feature`.
+    pub fn tag_query(
+        &self,
+        question: &str,
+        tenant_ids: &[String],
+        kb_ids: &[String],
+        all_tags: &HashMap<String, f64>,
+        topn_tags: usize,
+        s: f64,
+    ) -> HashMap<String, f64> {
+        let _ = tenant_ids;
+        let (Some(expr), _) = FulltextQueryer::new().question(question, 0.0) else {
+            return HashMap::new();
+        };
+        let hit_ids: std::collections::HashSet<String> = self
+            .match_text_candidates(&expr, kb_ids)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let counts = aggregate_chunk_tags(
+            self.chunks.iter().filter(|chunk| hit_ids.contains(&chunk.id)),
+        );
+        if counts.is_empty() {
+            return HashMap::new();
+        }
+        let total: usize = counts.values().sum();
+        let mut scored: Vec<(String, f64)> = counts
+            .into_iter()
+            .map(|(tag, count)| {
+                let prior = tag_prior(all_tags, &tag);
+                (tag, tag_score(count, total, prior, s))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(topn_tags);
+        scored
+            .into_iter()
+            .map(|(tag, score)| (tag.replace('.', "_"), score.max(1.0)))
+            .collect()
+    }
+}
+
+/// `rag/app/tag.py::label_question(question, kbs)` — derive the retrieval
+/// `rank_feature` map from the datasets' `tag_kb_ids` / `topn_tags` parser
+/// config, using cached `all_tags` when supplied and computing the portion map
+/// otherwise.
+pub fn label_question(
+    engine: &SearchEngine,
+    question: &str,
+    kbs: &[crate::kb::KnowledgeBase],
+    all_tags: Option<&HashMap<String, f64>>,
+    s: f64,
+) -> HashMap<String, f64> {
+    let mut tag_kb_ids: Vec<String> = Vec::new();
+    let mut topn_tags = 3usize;
+    for kb in kbs {
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&kb.parser_config) else {
+            continue;
+        };
+        if let Some(ids) = config.get("tag_kb_ids").and_then(|value| value.as_array()) {
+            for id in ids {
+                if let Some(id) = id.as_str()
+                    && !id.is_empty()
+                    && !tag_kb_ids.iter().any(|existing| existing == id)
+                {
+                    tag_kb_ids.push(id.to_string());
+                }
+            }
+        }
+        if let Some(topn) = config.get("topn_tags").and_then(|value| value.as_u64()) {
+            topn_tags = topn as usize;
+        }
+    }
+    if tag_kb_ids.is_empty() {
+        return HashMap::new();
+    }
+    let tag_tenant_ids: Vec<String> = kbs
+        .iter()
+        .filter(|kb| tag_kb_ids.iter().any(|id| id == &kb.id))
+        .map(|kb| kb.owner_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let computed;
+    let all_tags = match all_tags {
+        Some(map) => map,
+        None => {
+            computed = engine.all_tags_in_portion(&tag_kb_ids, s);
+            &computed
+        }
+    };
+    engine.tag_query(question, &tag_tenant_ids, &tag_kb_ids, all_tags, topn_tags, s)
+}
+
+/// `Dealer.sql_retrieval(sql, fetch_size=128, format="json")` — execute a
+/// structured SQL query through the document store and return at most
+/// `fetch_size` JSON rows. `format` is accepted for signature parity; the
+/// Rust doc-store contract always returns JSON objects.
+pub fn sql_retrieval(
+    store: &dyn crate::doc_store::DocStore,
+    sql: &str,
+    fetch_size: usize,
+    format: &str,
+) -> crate::Result<Vec<serde_json::Value>> {
+    let _ = format;
+    let fetch_size = fetch_size.max(1);
+    let mut rows = store.sql(sql, fetch_size)?;
+    rows.truncate(fetch_size);
+    Ok(rows)
 }
 
 

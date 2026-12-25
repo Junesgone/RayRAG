@@ -16,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, RwLock},
@@ -6509,6 +6510,360 @@ async fn retrieval(
 
 // ── Chat ───────────────────────────────────────────────────────
 
+// ── Chat channel inbound dispatcher ─────────────────────────────
+//
+// Inbound platform messages are normalized by `src/channels/*` and handed to
+// the registry's `MessageHandler`. The production handler installed in `run()`
+// routes each message to the agent canvas bound to its channel account
+// (RAGFlow `channels/targets.py` agent target) through the regular agent
+// completion pipeline, then sends the answer back over the same channel.
+// Accounts without an explicit target fall back to the built-in `default`
+// agent when an LLM is configured; otherwise the sender gets an explicit
+// "not connected" reply instead of the message being silently dropped.
+
+const CHANNEL_NOT_CONFIGURED_REPLY: &str =
+    "This bot is not connected to an agent target yet.";
+const CHANNEL_FAILURE_REPLY: &str =
+    "Sorry, this bot could not process your message right now.";
+
+#[derive(Debug, Clone, Default)]
+struct ChannelMessageRoute {
+    tenant_id: Option<String>,
+    agent_id: Option<String>,
+}
+
+/// Read the agent target from a channel config. `config.agent_id` (or
+/// `credential.agent_id` for platforms where that key is not a WeCom corp
+/// agent id) binds a bot to an accessible agent canvas. `record.chat_id` is
+/// accepted as a fallback target when it names an existing agent.
+fn channel_config_agent_id(config: &Value, platform: &str) -> Option<String> {
+    for key in ["agent_id", "agentId", "agent"] {
+        if let Some(value) = config.get(key).and_then(|value| value.as_str()) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    if platform != "wecom"
+        && let Some(value) = config
+            .get("credential")
+            .and_then(|credential| credential.get("agent_id"))
+            .and_then(|value| value.as_str())
+    {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Env-config routes (`RAYRAG_CHANNELS_CONFIG` / `channels.<name>.accounts`).
+/// Stored `chat_channel` rows are read live from `state.chat_channels`.
+fn channel_message_routes(config: &Value) -> HashMap<String, ChannelMessageRoute> {
+    let mut routes = HashMap::new();
+    let Some(channels) = config.get("channels").and_then(|value| value.as_object()) else {
+        return routes;
+    };
+    for (platform, raw) in channels {
+        let Some(raw_obj) = raw.as_object() else {
+            continue;
+        };
+        let shared_agent = raw_obj
+            .get("agent_id")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        match raw_obj.get("accounts").and_then(|value| value.as_object()) {
+            Some(accounts) if !accounts.is_empty() => {
+                for (account_id, account_cfg) in accounts {
+                    let agent_id = channel_config_agent_id(account_cfg, platform)
+                        .or_else(|| shared_agent.clone());
+                    routes.insert(
+                        account_id.clone(),
+                        ChannelMessageRoute {
+                            tenant_id: None,
+                            agent_id,
+                        },
+                    );
+                }
+            }
+            _ => {
+                let agent_id =
+                    channel_config_agent_id(raw, platform).or_else(|| shared_agent.clone());
+                routes.insert(
+                    "default".to_string(),
+                    ChannelMessageRoute {
+                        tenant_id: None,
+                        agent_id,
+                    },
+                );
+            }
+        }
+    }
+    routes
+}
+
+fn resolve_channel_agent(
+    state: &AppState,
+    tenant_id: &str,
+    candidates: &[String],
+) -> Option<crate::api::features::Agent> {
+    let agents = state.agents.list();
+    for candidate in candidates {
+        if !agents.iter().any(|agent| agent.id == *candidate) {
+            tracing::warn!(
+                agent_id = %candidate,
+                "chat channel agent target does not exist"
+            );
+            continue;
+        }
+        match crate::api::features::validate_agent_target(
+            &state.agents,
+            candidate,
+            tenant_id,
+            &|owner, user| state.tenants.is_member(owner, user),
+        ) {
+            None => {
+                if let Some(agent) = agents.iter().find(|agent| agent.id == *candidate) {
+                    return Some(agent.clone());
+                }
+            }
+            Some(reason) => {
+                tracing::warn!(
+                    agent_id = %candidate,
+                    reason,
+                    "chat channel agent target rejected"
+                );
+            }
+        }
+    }
+    None
+}
+
+async fn send_channel_reply(
+    registry: &Arc<crate::channels::ChannelRegistry>,
+    message: &crate::channels::IncomingMessage,
+    text: &str,
+) {
+    let Some(channel) = registry.get_running(&message.account_id).await else {
+        tracing::error!(
+            channel = %message.channel,
+            account_id = %message.account_id,
+            "cannot reply: chat channel is no longer running"
+        );
+        return;
+    };
+    let outgoing = crate::channels::OutgoingMessage {
+        chat_id: message.chat_id.clone(),
+        text: text.to_string(),
+        reply_to_message_id: (!message.message_id.is_empty())
+            .then(|| message.message_id.clone()),
+    };
+    if let Err(error) = channel.send_text(&outgoing).await {
+        tracing::error!(
+            channel = %message.channel,
+            account_id = %message.account_id,
+            chat_id = %message.chat_id,
+            "failed to send chat channel reply: {error:#}"
+        );
+    }
+}
+
+async fn handle_channel_message(
+    state: &Arc<AppState>,
+    registry: &Arc<crate::channels::ChannelRegistry>,
+    env_routes: &HashMap<String, ChannelMessageRoute>,
+    sessions: &std::sync::Mutex<HashMap<String, String>>,
+    message: crate::channels::IncomingMessage,
+) {
+    tracing::info!(
+        channel = %message.channel,
+        account_id = %message.account_id,
+        chat_id = %message.chat_id,
+        message_id = %message.message_id,
+        "chat channel inbound message"
+    );
+    let record = state
+        .chat_channels
+        .list_all()
+        .into_iter()
+        .find(|row| row.id == message.account_id);
+    let env_route = env_routes.get(&message.account_id);
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(record) = &record {
+        if let Some(agent_id) = channel_config_agent_id(&record.config, &record.channel)
+            && !candidates.contains(&agent_id)
+        {
+            candidates.push(agent_id);
+        }
+        if let Some(chat_id) = record
+            .chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !candidates.iter().any(|existing| existing == chat_id)
+        {
+            candidates.push(chat_id.to_string());
+        }
+    }
+    if let Some(agent_id) = env_route.and_then(|route| route.agent_id.as_ref())
+        && !candidates.contains(agent_id)
+    {
+        candidates.push(agent_id.clone());
+    }
+    let mut tenant_id = record
+        .as_ref()
+        .map(|row| row.tenant_id.clone())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env_route
+                .and_then(|route| route.tenant_id.clone())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    if tenant_id.is_empty() {
+        tenant_id = state
+            .users
+            .list_users()
+            .first()
+            .map(|user| user.id.clone())
+            .unwrap_or_default();
+    }
+    if tenant_id.is_empty() {
+        tracing::error!(
+            channel = %message.channel,
+            account_id = %message.account_id,
+            "dropping chat channel message: no tenant/owner is available for routing"
+        );
+        send_channel_reply(registry, &message, CHANNEL_FAILURE_REPLY).await;
+        return;
+    }
+    let mut agent = resolve_channel_agent(state, &tenant_id, &candidates);
+    if agent.is_none() && candidates.is_empty() {
+        let llm_ready = state.llm.is_some()
+            || state.tenant_models.default_chat_model(&tenant_id).is_some();
+        if llm_ready {
+            agent = state
+                .agents
+                .list()
+                .into_iter()
+                .find(|agent| agent.id == "default" && agent.built_in);
+        }
+    }
+    let Some(agent) = agent else {
+        tracing::warn!(
+            channel = %message.channel,
+            account_id = %message.account_id,
+            candidates = ?candidates,
+            "chat channel message has no agent target; configure agent_id (or chat_id) on the channel"
+        );
+        send_channel_reply(registry, &message, CHANNEL_NOT_CONFIGURED_REPLY).await;
+        return;
+    };
+    let session_key = format!(
+        "{}:{}:{}",
+        message.account_id, message.chat_id, message.sender_id
+    );
+    let conversation_id = sessions
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&session_key).cloned());
+    let request = crate::api::features::AgentChatRequest {
+        conversation_id,
+        question: message.text.clone(),
+        kb_ids: None,
+        inputs: serde_json::Map::new(),
+        resume_token: None,
+        resume_data: None,
+        stream: false,
+        tenant_id: Some(tenant_id.clone()),
+        generation: Default::default(),
+    };
+    let auth = AuthContext {
+        user_id: tenant_id.clone(),
+        is_admin: false,
+        token: String::new(),
+    };
+    let response = crate::api::features::agent_complete(
+        axum::extract::State(state.clone()),
+        axum::Extension(auth),
+        axum::extract::Path(agent.id.clone()),
+        axum::Json(request),
+    )
+    .await;
+    let status = response.status();
+    let payload: Value = match axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        Err(error) => {
+            tracing::error!(
+                channel = %message.channel,
+                account_id = %message.account_id,
+                agent_id = %agent.id,
+                "failed to read agent completion response: {error:#}"
+            );
+            send_channel_reply(registry, &message, CHANNEL_FAILURE_REPLY).await;
+            return;
+        }
+    };
+    let code = payload.get("code").and_then(|value| value.as_i64());
+    let answer = payload
+        .get("data")
+        .and_then(|data| data.get("answer"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if status.is_success() && code == Some(0) {
+        if let Some(conversation_id) = payload
+            .get("data")
+            .and_then(|data| data.get("conversation_id"))
+            .and_then(|value| value.as_str())
+            && let Ok(mut guard) = sessions.lock()
+        {
+            guard.insert(session_key, conversation_id.to_string());
+        }
+        let reply = if answer.trim().is_empty() {
+            "The agent returned an empty answer."
+        } else {
+            answer
+        };
+        send_channel_reply(registry, &message, reply).await;
+    } else {
+        let detail = payload
+            .get("message")
+            .and_then(|value| value.as_str())
+            .unwrap_or("agent completion failed");
+        tracing::error!(
+            channel = %message.channel,
+            account_id = %message.account_id,
+            agent_id = %agent.id,
+            status = %status,
+            %detail,
+            "chat channel agent completion failed"
+        );
+        send_channel_reply(registry, &message, CHANNEL_FAILURE_REPLY).await;
+    }
+}
+
+fn channel_message_handler(
+    state: Arc<AppState>,
+    registry: Arc<crate::channels::ChannelRegistry>,
+    env_routes: Arc<HashMap<String, ChannelMessageRoute>>,
+) -> crate::channels::MessageHandler {
+    let sessions: Arc<std::sync::Mutex<HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    Arc::new(move |message: crate::channels::IncomingMessage| -> futures_util::future::BoxFuture<'static, ()> {
+        let state = state.clone();
+        let registry = registry.clone();
+        let env_routes = env_routes.clone();
+        let sessions = sessions.clone();
+        Box::pin(async move {
+            handle_channel_message(&state, &registry, &env_routes, &sessions, message).await;
+        })
+    })
+}
+
 async fn chat_completion(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
@@ -6748,11 +7103,19 @@ fn public_api_path(path: &str) -> bool {
         // Upstream health probe is unauthenticated outside /api.
         "/v1/system/healthz",
     ];
-    const CHANNEL_PATTERNS: [&str; 2] = [
+    const CHANNEL_PATTERNS: [&str; 7] = [
         // Chat channel inbound endpoints: platform webhook callbacks must not
         // need the RayRAG API token (RAGFlow channels are unauthenticated).
-        "/api/v1/channels/{account_id}/webhook/inbound",
-        "/api/v1/channels/{account_id}/feishu/event",
+        // Paths must mirror `channels::channel_router()` exactly.
+        "/api/v1/channels/webhook/{account_id}/inbound",
+        "/api/v1/channels/feishu/{account_id}/event",
+        // Platform adapter inbound endpoints (dingtalk/discord/line/qqbot/
+        // telegram/wecom/whatsapp), routed to the running channel by account id.
+        "/api/v1/channels/{platform}/{account_id}/inbound",
+        "/api/v1/channels/{platform}/{account_id}/callback",
+        "/api/v1/channels/{platform}/{account_id}/webhook",
+        "/api/v1/channels/{platform}/{account_id}/events",
+        "/api/v1/channels/{platform}/{account_id}/event",
     ];
     PATTERNS
         .iter()
@@ -9377,15 +9740,43 @@ pub async fn run(
         .task_executor
         .spawn(executor_handler, std::time::Duration::from_millis(2_000));
     let no_users_yet = state.users.list_users().is_empty();
+    let channel_records = state.chat_channels.list_all();
+    // Register the production inbound dispatcher before any channel starts so
+    // platform messages reach the agent completion pipeline instead of being
+    // dropped with "no message handler is registered".
+    let channel_config = crate::channels::channels_config_from_env();
+    let channel_env_routes = Arc::new(channel_message_routes(&channel_config));
+    channels
+        .set_message_handler(channel_message_handler(
+            state.clone(),
+            channels.clone(),
+            channel_env_routes,
+        ))
+        .await;
     let router = build_router(state);
 
     // Chat channel start hook (RAGFlow `bootstrap.run_channels`): build + start
     // every enabled channel from the environment config; errors are isolated
     // per channel so one bad bot never aborts the API server.
-    let channel_config = crate::channels::channels_config_from_env();
     let started = channels.start_all(&channel_config).await;
     for (platform, account) in &started {
         tracing::info!(platform, account, "chat channel started");
+    }
+    // Upstream bootstrap reconciles the `chat_channel` table: start every
+    // persisted bot too (account_id == chat_channel.id, credential =
+    // config.credential). Errors are isolated per channel.
+    let started_from_store = channels.start_from_records(&channel_records).await;
+    for (platform, account) in &started_from_store {
+        tracing::info!(platform, account, "chat channel started from store");
+    }
+    // WhatsApp needs the external gateway process whenever any WhatsApp bot is
+    // active (RAGFlow `sync_whatsapp_gateway`).
+    let whatsapp_active = started
+        .iter()
+        .chain(started_from_store.iter())
+        .any(|(platform, _)| platform == "whatsapp");
+    if let Err(error) = crate::channels::gateway::sync_whatsapp_gateway(whatsapp_active).await {
+        tracing::warn!(%error, "failed to sync WhatsApp gateway");
     }
 
     // Memory tokenized-field repair hook (upstream
@@ -9416,6 +9807,9 @@ pub async fn run(
     let shutdown = async move {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::error!(%error, "failed to listen for shutdown signal");
+        }
+        if let Err(error) = crate::channels::gateway::sync_whatsapp_gateway(false).await {
+            tracing::warn!(%error, "failed to stop WhatsApp gateway");
         }
         channels.stop_all().await;
     };

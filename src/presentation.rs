@@ -99,3 +99,57 @@ fn fine_grained_tokenize(tokens: &[String]) -> Vec<String> {
 }
 
 
+
+fn slide_marker_page(line: &str) -> Option<i64> {
+    let page = line.strip_prefix("<!-- Slide ")?;
+    page.strip_suffix("-->")?.trim().parse::<i64>().ok()
+}
+
+/// Split extracted presentation text into per-slide texts plus each slide's
+/// 1-based page number. The PPT parser emits `<!-- Slide N -->` markers and
+/// PDF/plain extraction may use form feeds; RayRAG's wrapper markers
+/// (`<!--PRESENTATION_START/END-->`) are dropped so they never leak into
+/// chunk content.
+pub fn split_slides_numbered(content: &str) -> Vec<(i64, String)> {
+    fn flush(slides: &mut Vec<(i64, String)>, current: &mut String, page: i64) {
+        let text = current.trim();
+        if !text.is_empty() {
+            slides.push((page, text.to_string()));
+        }
+        current.clear();
+    }
+    let mut slides: Vec<(i64, String)> = Vec::new();
+    let mut current = String::new();
+    let mut current_page: i64 = 1;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "<!--PRESENTATION_START-->" || trimmed == "<!--PRESENTATION_END-->" {
+            continue;
+        }
+        if let Some(page) = slide_marker_page(trimmed) {
+            flush(&mut slides, &mut current, current_page);
+            current_page = page;
+            continue;
+        }
+        for (index, part) in raw_line.split('\u{000c}').enumerate() {
+            if index > 0 {
+                flush(&mut slides, &mut current, current_page);
+                current_page += 1;
+            }
+            current.push_str(part);
+            current.push('\n');
+        }
+    }
+    flush(&mut slides, &mut current, current_page);
+    slides
+}
+
+/// Split extracted presentation text into per-slide texts.
+pub fn split_slides(content: &str) -> Vec<String> {
+    split_slides_numbered(content)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+

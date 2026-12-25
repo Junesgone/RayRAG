@@ -1,6 +1,6 @@
 //! Persistent GraphRAG document checkpoints and derived KB graphs.
 
-use crate::graphrag_enhanced::{EntityGraph, NerExtractor};
+use crate::graphrag_enhanced::EntityGraph;
 use crate::search::IndexedChunk;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -69,13 +69,39 @@ impl GraphStore {
         entity_types: &[String],
         chunks: &[IndexedChunk],
     ) -> GraphCheckpoint {
-        let extractor = NerExtractor::new();
         let mut graph = EntityGraph::new();
-        for chunk in chunks {
-            let entities = extractor.extract(&chunk.content);
-            graph.add_entities(&entities);
-            for pair in entities.windows(2) {
-                graph.add_relation(&pair[0].name, &pair[1].name, 1.0);
+        for (index, chunk) in chunks.iter().enumerate() {
+            // The rule/light build path runs the local POS/NER/dependency
+            // pipeline (spaCy is unavailable in the Rust runtime) and folds its
+            // typed entities + relations into the document graph.
+            let language = crate::graphrag::ner::detect_language(&chunk.content);
+            let extractor = crate::graphrag::ner::NerExtractor::with_language(language);
+            let extraction = extractor.extract(&chunk.content, true, false);
+            let chunk_key = if chunk.id.is_empty() {
+                format!("{doc_id}#{index}")
+            } else {
+                chunk.id.clone()
+            };
+            let (nodes, edges) = crate::graphrag::ner::extraction_to_records(
+                &chunk.content,
+                &extraction,
+                &chunk_key,
+                entity_types,
+            );
+            for node in &nodes {
+                graph.add_node(
+                    &node.entity_name,
+                    crate::graphrag_index::entity_type_from_str(&node.entity_type),
+                    &node.description,
+                    &node.source_id,
+                );
+            }
+            for edge in &edges {
+                if let Some(weight) = graph.edge_weight(&edge.src_id, &edge.tgt_id) {
+                    graph.set_edge_weight(&edge.src_id, &edge.tgt_id, weight + edge.weight);
+                } else {
+                    graph.add_relation(&edge.src_id, &edge.tgt_id, edge.weight as f32);
+                }
             }
         }
         GraphCheckpoint {

@@ -535,4 +535,56 @@ impl VisionClient {
     }
 }
 
+/// Whether a provider/base should be constructed through [`VisionClient`]
+/// instead of the generic OpenAI-compatible `OpenAiCvModel`.  These protocols
+/// need provider-specific endpoints and auth (Anthropic Messages, OpenAI
+/// Responses, Bedrock Converse, Azure deployment routing).
+pub fn vision_client_supports(api_base: &str, api_key: &str, provider: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    provider == "anthropic"
+        || provider == "bedrock"
+        || provider == "azure-openai"
+        || crate::llm::is_anthropic_endpoint(api_base)
+        || crate::llm::is_responses_endpoint(api_base)
+        || crate::llm::is_bedrock_chat_endpoint(api_base, api_key)
+}
+
+#[async_trait::async_trait]
+impl crate::llm::CvModel for VisionClient {
+    fn model_name(&self) -> &str {
+        &self.config.model
+    }
+
+    async fn describe(&self, image: &[u8]) -> Result<String> {
+        let data = Self::normalize_image(image, "image/png");
+        Ok(VisionClient::describe(self, &data).await?.content)
+    }
+
+    async fn describe_with_prompt(&self, image: &[u8], prompt: &str) -> Result<String> {
+        let data = Self::normalize_image(image, "image/png");
+        Ok(VisionClient::describe_with_prompt(self, &data, prompt).await?.content)
+    }
+
+    async fn describe_images(&self, images: &[Vec<u8>], prompt: &str) -> Result<String> {
+        let images: Vec<String> = images
+            .iter()
+            .map(|image| Self::normalize_image(image, "image/png"))
+            .collect();
+        Ok(VisionClient::describe_images(self, &images, prompt).await?.content)
+    }
+
+    async fn describe_video_frames(&self, frames: &[Vec<u8>], prompt: &str) -> Result<String> {
+        // The inherent `describe_images` applies the video-frame preamble once;
+        // avoid the trait default prefixing it a second time.
+        let images: Vec<String> = frames
+            .iter()
+            .map(|frame| Self::normalize_image(frame, "image/png"))
+            .collect();
+        if images.is_empty() {
+            anyhow::bail!("video frame description requires at least one frame");
+        }
+        Ok(VisionClient::describe_images(self, &images, prompt).await?.content)
+    }
+}
+
 

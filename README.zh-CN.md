@@ -9,9 +9,10 @@
   向量库用 [zvec](https://github.com/zvec-ai/zvec-rust)，状态以本地 JSON 为运行真源并镜像到 **PostgreSQL 18.7**。
 - 全程**国内网络可用**：镜像、依赖源、联网搜索都用国内可达的地址。
 - **可选 Microsoft GraphRAG v3.3.0**：每个知识库可选 Light/Global/Local/DRIFT，
-  精确 hierarchical Leiden 社区、持久化社区报告/实体/关系向量，并提供有依据的图谱问答。
-- 支持 **71 家模型厂商**（DeepSeek、通义千问、智谱、月之暗面、硅基流动、豆包、百川……）
-  以及本机跑的 Ollama / vLLM / LM Studio / llama.cpp。
+  精确 hierarchical Leiden 社区、持久化社区报告/实体/关系向量，并提供有依据的图谱问答；
+  内置本地 NER/依存关系抽取（中英文，无需下载模型）并与 LLM 抽取结果合并去重。
+- 内置 **73 家模型提供商目录**（DeepSeek、通义千问、智谱、月之暗面、硅基流动、豆包、百川……）
+  以及本机跑的 Ollama / vLLM / LM Studio / llama.cpp；`Model providers` 页面提供 **71 张可直接添加的卡片**。
 - 不想用 Docker 也行：直接跑一个二进制文件（纯 Linux 模式），或在飞牛 fnOS 上安装打包的**原生 FPK 应用**。
 
 ---
@@ -117,6 +118,13 @@ docker compose up -d --build
 
 界面上几乎所有按钮都做了**中文/英文双语**，右上角头像 → `Language` 可切换。
 
+**首次登录已经帮你配好重要设置。** 打开引导页（`/setup`）会检测本机 CPU 与内存，建议同时解析的文档数，并列出真正要紧的设置——模型端点、存储、资源上限、搜索引擎与注册开关。保存后会写回项目的 `.env`，并说明哪些立即生效、哪些需要重启。这些设置也都可以直接用环境变量完成，与 RAGFlow 完全一致。
+
+两点让你用得放心：
+
+- **能填的已经填好。** RayRAG 有默认值的项会显示并标注 `default`，你读一遍点保存即可；没有安全默认值的项（模型端点、API Key、数据库）保持为空，不会替你猜一个地址。
+- **页面和 `.env` 保持同步。** 在另一个窗口编辑 `.env`，页面会在几秒内感知；如果此时你有未保存的修改，会先询问再刷新，不会悄悄丢掉你输入的内容。
+
 ---
 
 ## 3. 接入大模型（让问答变聪明）
@@ -136,11 +144,22 @@ docker compose up -d --build
 5. 回到页面顶部 **Set default models**，把 `Chat model` / `Embedding model` 选成刚添加的模型
    （`Rerank model`、`Vision model`、`OCR`、`TTS`/`ASR` 按需选）
 
-### 3.2 国内常见厂商对照表
+### 3.2 不知道模型支持什么？让 RayRAG 帮你查
+
+自定义模型（网关、自建服务、RayRAG 没见过的厂商）需要填一些你可能手头没有的信息：支不支持工具调用、上下文窗口多大、每百万 token 多少钱。RayRAG 可以帮你查。
+
+1. 在模型对话框里打开 **`List models` → `Add custom model`**。
+2. 输入模型名（例如 `deepseek-flash`），点 **`Look up model info`**。
+3. RayRAG 会查询公开模型目录 [models.agent-one.dev](https://models.agent-one.dev/list) 并展示查到的信息：提供商、上下文窗口、能力标签（工具调用 / 推理 / 视觉 / 结构化输出），以及公开的每百万 token 输入/输出价格。
+4. 对话框会补全你留空的字段——模型类型、最大 token、工具调用支持。你手动填写的值会保留，直到点击 **`Use these values`**。
+
+添加整个提供商时也能用：在 **`+ Add Provider`** 里填入 **API Base** 后点 **`Look up provider`**，RayRAG 会识别该端点、补全提供商 id 与名称，并给出该提供商的模型名供模型框选择。查询结果会缓存一天，因此查询很快，目录不可达时也能用（显示上次保存的副本）。
+
+### 3.3 国内常见厂商对照表
 
 | 厂商 | 在 RayRAG 里选 | Base-Url（一般自动填好） | 备注 |
 |---|---|---|---|
-| 深度求索 DeepSeek | `DeepSeek` | `https://api.deepseek.com/v1` | `deepseek-flash`（V4.1）内置联网搜索、读链接与安全校验；兼容 `deepseek-chat`/`deepseek-reasoner` |
+| 深度求索 DeepSeek | `DeepSeek` | `https://api.deepseek.com/v1` | `deepseek-flash`（V4.1）内置联网搜索、读链接与安全校验；兼容 `deepseek-chat`/`deepseek-reasoner`。原生 Anthropic Messages API 用 `https://api.deepseek.com/anthropic`（模型 `deepseek-flash` 或 `deepseek-v4-pro`）；OpenAI Responses API 用完整端点 `https://api.deepseek.com/responses` |
 | 阿里通义千问 | `Tongyi-Qianwen` | DashScope 兼容地址 | chat + embedding 都有 |
 | 硅基流动 | `SILICONFLOW` | `https://api.siliconflow.cn/v1` | 一家搞定 chat/embedding/rerank |
 | 智谱 AI | `ZHIPU-AI` | `https://open.bigmodel.cn/api/paas/v4` | 有免费额度 |
@@ -151,7 +170,7 @@ docker compose up -d --build
 | 腾讯混元 | `Tencent Hunyuan` | — | — |
 | 任何"OpenAI 兼容"服务 | `OpenAI-API-Compatible` | 你的服务地址 | 中转站、自建网关都用这个 |
 
-### 3.3 本机显卡跑模型（免费、数据不出门）
+### 3.4 本机显卡跑模型（免费、数据不出门）
 
 | 你用的工具 | 在 RayRAG 里选 | 默认地址 |
 |---|---|---|
@@ -168,7 +187,7 @@ docker compose up -d --build
 本机/局域网 OpenAI-API-Compatible 端点（回环、私网 IP、单标签主机名、`.local`/`.lan`/`.home`/`.internal`）
 **不设连接超时或总请求超时**，本地 GPU 模型再慢也会等它完成；公网提供商使用 10 秒连接超时和 `RAYRAG_MODEL_TIMEOUT` 预算（默认 300 秒）。
 
-### 3.4 用环境变量接（适合批量部署）
+### 3.5 用环境变量接（适合批量部署）
 
 编辑 `.env`，填这几行，然后 `docker compose up -d`：
 
@@ -188,7 +207,7 @@ RERANK_MODEL=bge-reranker-v2-m3
 > 划重点：**本地模型服务如果和 RayRAG 不在同一台机器，"127.0.0.1" 一定不通**，
 > 要写实际 IP。装完可以在 `System` 页面看各链路是否连通。
 
-### 3.5 用 OpenAI 兼容客户端接入
+### 3.6 用 OpenAI 兼容客户端接入
 
 RayRAG 提供 OpenAI 兼容接口，现成的客户端和工具可以直接指向它：
 
@@ -196,8 +215,9 @@ RayRAG 提供 OpenAI 兼容接口，现成的客户端和工具可以直接指�
 2. 客户端 Base URL 填 `http://你的主机IP:9380/v1`，API Key 作为 Bearer Token。
 3. 可用接口：
    - `POST /v1/chat/completions` —— SSE 流式（`stream: true`、`stream_options.include_usage`）、
-     `tools`/`tool_choice`、assistant `tool_calls` 与 `role=tool` 消息、字符串或 content parts
-     数组；`model` 可填 `/v1/models` 返回的 `model@provider@instance` 选择器，虚拟 id
+     `tools`/`tool_choice`（按名称指定 `tool_choice` 时必须出现在 `tools` 中）、assistant `tool_calls` 与 `role=tool` 消息、字符串或 content parts
+     数组；`model` 可填 `/v1/models` 返回的 `model@instance@provider` 选择器（也支持省略实例的
+     `model@provider`），虚拟 id
      `rayrag-v1` 或字面量 `model` 使用租户默认对话模型。纯环境变量部署且未配置租户对话模型时，
      任意名称都会回退到 `LLM_*` 环境模型。
    - `POST /v1/embeddings` —— 字符串或数组 `input`，`encoding_format` 为 `float`（默认）或
@@ -262,11 +282,11 @@ RAYRAG_MIRROR_PROFILE=cn docker compose build rayrag
 `rayrag-postgres-data`（数据库）。不会上传到任何第三方服务器。
 
 **Q8：能处理图片、扫描件 PDF 吗？**
-新建知识库默认使用内置 Rust Docling 转换器作为版面解析器（`layout_recognize=Docling`）。默认
+新建知识库默认使用内置 Rust Docling 转换器（docling.rs 2.117.3）作为版面解析器（`layout_recognize=Docling`）。默认
 构建处理文本层 PDF 以及 Office/HTML/Markdown/邮件文档不需要 Python、ONNX Runtime 或模型下载；
 扫描件/纯图片 PDF 会返回明确错误。启用可选 `docling-ml` Cargo 特性（`--features postgres-backend,zvec-backend,docling-ml`）可打开 Docling 完整版面/TableFormer/OCR 流水线，
 该构建在编译期下载 ONNX Runtime，运行期需要 Docling ONNX 模型（默认镜像和 FPK 包不随附，
-约 270–430 MB，放在 `.models/` 或由 `DOCLING_RS_MODELS_DIR` 指定）；缺少 layout 模型时会
+约 311 MB int8 或 468 MB 全精度，可用 内部辅助脚本 按 SHA-256 清单下载校验，放在 `.models/` 或由 `DOCLING_RS_MODELS_DIR` 指定；可选 CodeFormulaV2 另约 778 MB int8 / 1.3 GB fp32）；缺少 layout 模型时会
 warning 并回退到 text-layer-only PDF 路径。标准安装如需完整 ML 解析，也可将
 `DOCLING_SERVER_URL` 指向 docling-serve 实例。扫描 PDF 和图片还需要配置 OCR / 视觉模型
 （`OCR` 页签或默认 `VLM` 模型）。国内可选 PaddleOCR、MinerU、SoMark、OpenDataLoader、
@@ -345,7 +365,7 @@ RayRAG 以 `0.x.y` 小版本发布；同一 `0.x` 系列内升级会保留现有
 
 ## 6. 不用 Docker：纯 Linux 安装
 
-需要三样：**Rust 1.100+**、一个 **PostgreSQL 18.7**、**zvec 动态库**。
+需要三样：**Rust 1.101+**、一个 **PostgreSQL 18.7**、**zvec 动态库**。
 扫描 PDF 页面渲染与图片裁剪还需要 Ghostscript（`gs`）。
 
 ```bash
@@ -372,7 +392,7 @@ export RAYRAG_POSTGRES_URL='postgresql://数据库角色:数据库密码@127.0.0
 `cargo build --release --locked --no-default-features --features postgres-backend` 退回可移植的 JSON 索引
 （并把 `RAYRAG_VECTOR_BACKEND=json`）。
 
-> 详细参数、systemd 写法与私有化部署注意事项见 [`docs/advanced.md`](docs/advanced.md)。
+> 完整环境变量参考、部署与私有化注意事项见 [`docs/advanced.md`](docs/advanced.md)。
 
 ---
 
@@ -416,8 +436,9 @@ aarch64 安装包使用 `RAYRAG_FPK_ARCH=aarch64` 构建；便携版 PostgreSQL 
 | `Files` | 统一管理所有已上传文件 |
 | `Skills` | 技能检索配置、技能索引 |
 | `Memories` | 长期记忆（对话记忆写入与召回） |
-| `Model providers` | 71 家厂商 / 本机模型的接入与默认模型设置 |
+| `Model providers` | 73 家提供商目录、71 张可添加卡片（含本机运行时与 OCR 服务）的接入与默认模型设置 |
 | `Data sources` | 从 S3、Notion、语雀、飞书、GitLab、WebDAV 等 40 种来源同步文档 |
+| `Chat channels` | 管理内置聊天适配器（Telegram、Discord、飞书、钉钉、企业微信、QQ、LINE、WhatsApp 与通用 Webhook）的机器人凭据，并绑定 Agent 画布自动回复 |
 | `System` / `Admin` | 运行状态、用户与团队、权限、监控 |
 | `API` | OpenAI 兼容接口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/rerank`、`/v1/models`，可直接接 LangChain、OpenWebUI、Dify |
 
@@ -431,8 +452,11 @@ PostgreSQL + zvec，部署更轻。
 
 ### 文档格式与解析配置
 
-- **默认版面解析器：** 新建知识库默认使用内置 Rust Docling 转换器（`layout_recognize=Docling`）。默认构建处理 DOCX、XLSX、PPTX、HTML、Markdown、邮件与带文本层 PDF，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误而不是空正文。启用可选 Cargo 特性 `docling-ml`（`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`）可打开 Docling 完整版面/TableFormer/OCR 流水线；该构建在编译期下载 ONNX Runtime（`cdn.pyke.io`），运行期需要 Docling ONNX 模型（layout/TableFormer/OCR 约 270–430 MB，仓库、默认镜像与 FPK 包均不随附），按工作目录 `.models/` → `DOCLING_RS_MODELS_DIR` → 可执行文件目录解析；缺少 layout 模型时会 warning 并回退到 text-layer-only PDF 路径，缺少 TableFormer/OCR 阶段仅降级对应阶段。可用 `DOCLING_LAYOUT_ONNX`、`DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`、`DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` 与 `DOCLING_CODE_FORMULA_DIR` 单独覆盖模型文件/目录。标准安装如需完整 ML 解析，可将 `DOCLING_SERVER_URL` 指向 docling-serve 实例；Docker 可将 `docling-ml` 加入 `RAYRAG_FEATURES`（构建需访问 `cdn.pyke.io`），并把模型挂载到 `/app/.models` 或让 `DOCLING_RS_MODELS_DIR` 指向挂载目录。
+- **默认版面解析器：** 新建知识库默认使用内置 Rust Docling 转换器（docling.rs 2.117.3，`layout_recognize=Docling`）。默认构建处理 DOCX、XLSX、PPTX、HTML、Markdown、邮件与带文本层 PDF，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误而不是空正文。启用可选 Cargo 特性 `docling-ml`（`cargo build --release --locked --features postgres-backend,zvec-backend,docling-ml`）可打开 Docling 完整版面/TableFormer/OCR 流水线；该构建在编译期下载 ONNX Runtime（`cdn.pyke.io`），运行期需要 Docling ONNX 模型（int8 layout + fp16 TableFormer/OCR 约 311 MB，全精度约 468 MB；仓库、默认镜像与 FPK 包均不随附），模型按工作目录 `.models/` → `DOCLING_RS_MODELS_DIR` → 可执行文件目录解析；可运行 内部辅助脚本 按固定 SHA-256 清单下载并校验（支持按 stage 选择、`--mirror cn`、缓存、`--dry-run`、`--verify-only`、`--offline`；可选 CodeFormulaV2 约 778 MB int8 或约 1.3 GB fp32；参数与离线/Docker/FPK 用法见 `scripts/docling-models.md`）；缺少 layout 模型时会 warning 并回退到 text-layer-only PDF 路径，缺少 TableFormer/OCR 阶段仅降级对应阶段。可用 `DOCLING_LAYOUT_ONNX`、`DOCLING_TABLEFORMER_ENCODER/DECODER/BBOX`、`DOCLING_OCR_DET_ONNX/REC_ONNX/DICT/TEXTLINE_ORI_ONNX` 与 `DOCLING_CODE_FORMULA_DIR` 单独覆盖模型文件/目录。标准安装如需完整 ML 解析，可将 `DOCLING_SERVER_URL` 指向 docling-serve 实例；Docker 可用 `--build-arg RAYRAG_DOCLING_ML=1` 构建（也可把 `docling-ml` 加入 `RAYRAG_FEATURES`；构建需访问 `cdn.pyke.io`，除非预置 ONNX Runtime 缓存），并把模型挂载到 `/app/.models` 或让 `DOCLING_RS_MODELS_DIR` 指向挂载目录；FPK 设置 `RAYRAG_FPK_DOCLING_ML=1`（可选 `RAYRAG_FPK_DOCLING_MODELS=/path/to/.models` 打包已校验的模型目录）。
+- **解析方法（chunk method）：** 知识库解析配置提供 General（naive）、Book、Email、Laws、Manual、One、Paper、Picture、Presentation、Q&A、Table、Tag、Resume（API 还接受 `knowledge_graph` 与 `audio`）。结构化方法会把已提取文本整理为章节、问答对、表格行、标签对或简历字段；Resume 使用确定性的中英文正则提取，并按基本信息、教育、技能、工作经历等字段组切块，管线另提供可选 LLM 抽取路径（失败回退正则并记录 warning；当前生产解析流程尚未自动注入模型）；未知方法回退 General（naive）切块器。
 - **PDF 文本层与本地 OCR：** 内置 PDF 解析器提取文本层、大纲、嵌套 Form 文本与 CMap/CID 字体映射。仅含图像或图文混排（混合页）的页面由 Ghostscript 在本地渲染（216 DPI）后交给已配置的 OCR 客户端（`RAYRAG_OCR_PROVIDER`，如 PaddleOCR、DeepSeek OCR 或 OCR 代理）；OCR 前会从渲染图中裁掉文本层字形，再与文本层合并。未配置 OCR 客户端时页面会报告页码和配置步骤；也可以在知识库解析配置中选择 PDF 版面后端（`PaddleOCR`、`MinerU`、`Mistral OCR`、`SoMark`、`OpenDataLoader`、`MonkeyOCRv2`、`Docling` 或 `OXR`）并配置地址与凭据。
+- **内置 PDF 版面（无需版面模型）：** 未选择外部版面后端时，内置 PDF 路径会按坐标从文本层推断表格（对齐的多单元格行）与图片（带 `Figure N`/`Fig. N`/`图 N` 题注或足够大的图像区域），输出带位置标签的类型化 section；检测不到结构时保留原有的定位文本输出。本地页面渲染分批进行（每批 8 页），单次渲染默认上限 1000 页，单份文档累计 PNG 预算默认 512 MiB（`RAYRAG_PDF_RENDER_BUDGET_BYTES` 可调），并在阻塞线程池执行，避免大扫描件占满内存。
+- **标签集：** 使用 `Tag` 解析方法的知识库是“描述–标签”对组成的标签集（XLSX/CSV/TXT）。其它知识库通过 `parser_config.tag_kb_ids` 引用它；解析会为 chunk 写入 `tag_feas`，聊天/检索用同一标签集给查询打标签并提升匹配 chunk 的排序（`topn_tags`，聊天默认 3）。可用 `RAYRAG_CHAT_TAG_KB_IDS` / `RAYRAG_CHAT_TOPN_TAGS` 设置聊天默认值，在知识库 Tags 视图或 `GET/DELETE/PUT /api/v1/datasets/{id}/tags` 管理标签。
 - **Ghostscript：** 本地 PDF 页面渲染（扫描页 OCR、图片/表格裁剪）需要 Ghostscript（`gs`）。Docker 镜像已内置；纯 Linux 或 FPK 安装需将其放入 `PATH`（例如 `apt-get install ghostscript`），或用 `RAYRAG_GS_BIN` 指向 `gs` 可执行文件。`RAYRAG_GS_CMAP_DIR` 覆盖 CMap 资源目录（默认自动探测 Ghostscript 安装目录的 `Resource/CMap`）。
 - **图片：** JPG/JPEG/PNG/WebP/GIF/BMP/TIFF 需要可用的 OCR 客户端，或租户默认“图像转文本”模型支持图片输入且已配置 API 地址与凭据。BMP/TIFF 在限制解码的前提下转为 PNG 发送；有效小图不会按文件大小跳过。缺少配置、请求失败或返回空内容会提示明确错误，不再把图片元数据占位符当正文。独立 `picture` 解析入口同样提取图片文字，缺少识别配置时返回配置指引。
 - **SVG：** 仅提取文字元素；仅含路径或已转曲文字的图片请导出 PNG/JPEG 后配置 OCR 或图像转文本模型；仅有图片标记而没有正文的 SVG 不会解析成功。
@@ -452,6 +476,14 @@ PostgreSQL + zvec，部署更轻。
 WebDAV 通过 HTTPS 连接本地局域网主机（私网 IP、单标签主机名或 `.local`/`.lan`/`.home`/`.internal`
 后缀）时，会自动接受 NAS 常见的自签名证书；公网主机仍进行完整证书校验。设置
 `RAYRAG_WEBDAV_ALLOW_INSECURE_TLS=1` 可对其他主机也允许自签名证书。
+
+### 聊天渠道
+
+设置侧边栏的 **聊天渠道** 页面（`/user-setting/chat-channel`）用于保存内置适配器的机器人凭据：
+Telegram、Discord、飞书、钉钉、企业微信、QQ、LINE、WhatsApp 与通用 Webhook。启用的机器人会随
+服务启动（来自页面记录，或 `RAYRAG_CHANNELS_CONFIG` / 各平台环境变量），平台回调在
+`/api/v1/channels/...` 下接收（适配器按平台支持的能力做校验/解密）。每个机器人可绑定一个
+**Agent** 画布（`agent_id`，或用 `chat_id` 指向已存在的 Agent）；入站消息会执行该 Agent 并把答案发回同一个会话。未显式绑定且已配置模型时回退内置 `default` Agent，否则回复明确的“尚未连接”提示；路由方式、WhatsApp 外部网关与配置细节见 [`docs/advanced.md`](docs/advanced.md)。
 
 ## 9. 更多文档
 
