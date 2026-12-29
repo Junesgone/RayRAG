@@ -29,6 +29,10 @@ use std::{
 
 const LANGFUSE_PROBE_CONNECT_SECONDS: u64 = 5;
 const LANGFUSE_PROBE_TOTAL_SECONDS: u64 = 10;
+/// Placeholder returned in place of secret material. Any submitted value equal
+/// to the mask (or empty) means "keep the stored credential".
+const LANGFUSE_MASK: &str = "********";
+const LANGFUSE_REDACTED_PLACEHOLDER: &str = "<redacted>";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LangfuseEntry {
@@ -44,11 +48,139 @@ pub struct LangfuseEntry {
 
 #[derive(Debug, Deserialize)]
 pub struct LangfuseUpdateRequest {
+    #[serde(default)]
     pub secret_key: String,
+    #[serde(default)]
     pub public_key: String,
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub tenant_id: Option<String>,
+}
+
+/// Public wire view of a stored Langfuse configuration. Secret material is
+/// never serialized: callers get only a masked hint and a configured flag.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PublicLangfuseEntry {
+    pub tenant_id: String,
+    pub host: String,
+    pub secret_key_configured: bool,
+    pub public_key_configured: bool,
+    pub secret_key_masked: String,
+    pub public_key_masked: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+}
+
+fn mask_secret(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
+        return LANGFUSE_MASK.to_string();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{LANGFUSE_MASK}{tail}")
+}
+
+fn public_entry(entry: &LangfuseEntry) -> PublicLangfuseEntry {
+    PublicLangfuseEntry {
+        tenant_id: entry.tenant_id.clone(),
+        host: entry.host.clone(),
+        secret_key_configured: !entry.secret_key.is_empty(),
+        public_key_configured: !entry.public_key.is_empty(),
+        secret_key_masked: mask_secret(&entry.secret_key),
+        public_key_masked: mask_secret(&entry.public_key),
+        project_id: entry.project_id.clone(),
+        project_name: entry.project_name.clone(),
+    }
+}
+
+fn is_mask_placeholder(raw: &str, existing_masked: Option<&str>) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed == LANGFUSE_MASK
+        || trimmed == LANGFUSE_REDACTED_PLACEHOLDER
+        || existing_masked.is_some_and(|masked| trimmed == masked)
+}
+
+/// Resolve submitted credentials against the stored entry. Mask placeholders,
+/// `<redacted>`, empty strings and missing fields keep the existing value;
+/// a brand-new tenant still has to supply both keys and a host.
+fn resolve_update(
+    existing: Option<&LangfuseEntry>,
+    update: &LangfuseUpdateRequest,
+) -> Result<(String, String, String), String> {
+    let resolve_key = |incoming: &str, stored: Option<&str>| -> Result<String, String> {
+        let masked = stored.map(mask_secret);
+        if is_mask_placeholder(incoming, masked.as_deref()) {
+            stored
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "Missing required fields".to_string())
+        } else {
+            Ok(incoming.trim().to_string())
+        }
+    };
+    let secret_key = resolve_key(
+        &update.secret_key,
+        existing.map(|entry| entry.secret_key.as_str()),
+    )?;
+    let public_key = resolve_key(
+        &update.public_key,
+        existing.map(|entry| entry.public_key.as_str()),
+    )?;
+    let host = if update.host.trim().is_empty() {
+        existing
+            .map(|entry| entry.host.clone())
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| "Missing required fields".to_string())?
+    } else {
+        update.host.trim().to_string()
+    };
+    Ok((secret_key, public_key, host))
+}
+
+async fn save_langfuse_entry<F, Fut>(
+    store: &LangfuseStore,
+    tenant_id: &str,
+    update: &LangfuseUpdateRequest,
+    probe: F,
+) -> Result<PublicLangfuseEntry, String>
+where
+    F: FnOnce(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Option<String>, Option<String>)>>,
+{
+    let existing = store.get(tenant_id);
+    let (secret_key, public_key, host) = resolve_update(existing.as_ref(), update)?;
+    let (project_id, project_name) = probe(host.clone(), public_key.clone(), secret_key.clone())
+        .await
+        .map_err(|_| "Invalid Langfuse keys".to_string())?;
+    let entry = store
+        .upsert(
+            tenant_id,
+            &secret_key,
+            &public_key,
+            &host,
+            project_id.as_deref(),
+            project_name.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(public_entry(&entry))
+}
+
+fn restrict_file_permissions(path: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to restrict permissions on '{}':", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Per-tenant Langfuse credentials persisted to an atomic JSON snapshot.
@@ -63,6 +195,9 @@ impl LangfuseStore {
     pub fn new(path: &str) -> anyhow::Result<Self> {
         let path = PathBuf::from(path);
         crate::persistence::restore_if_missing(&path)?;
+        if path.exists() {
+            restrict_file_permissions(&path)?;
+        }
         let entries = match crate::persistence::load_json::<Vec<LangfuseEntry>>(&path)? {
             Some(rows) => rows
                 .into_iter()
@@ -129,6 +264,8 @@ impl LangfuseStore {
         let _guard = self.save_lock.lock().unwrap();
         let rows: Vec<_> = self.entries.read().unwrap().values().cloned().collect();
         crate::persistence::atomic_write(path, &serde_json::to_vec_pretty(&rows)?)
+            .with_context(|| format!("Failed to persist Langfuse config '{}':", path.display()))?;
+        restrict_file_permissions(path)
             .with_context(|| format!("Failed to persist Langfuse config '{}':", path.display()))
     }
 }
@@ -217,14 +354,15 @@ fn langfuse_error(message: &str) -> Response {
         .into_response()
 }
 
-/// GET `/api/v1/langfuse/api-key` — the stored tenant entry, including the
-/// project identity cached during the last successful save.
+/// GET `/api/v1/langfuse/api-key` — the stored tenant entry with only masked
+/// key hints and configured flags, plus the project identity cached during the
+/// last successful save.
 pub async fn get_langfuse_api_key(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
 ) -> Response {
     match state.langfuse.get(&auth.user_id) {
-        Some(entry) => Json(serde_json::json!({ "code": 0, "data": entry })).into_response(),
+        Some(entry) => Json(serde_json::json!({ "code": 0, "data": public_entry(&entry) })).into_response(),
         None => Json(serde_json::json!({
             "code": 0,
             "message": "Have not record any Langfuse keys."
@@ -244,26 +382,12 @@ pub async fn set_langfuse_api_key(
     if tenant_id != auth.user_id && !auth.is_admin {
         return langfuse_error("Tenant administrator access required");
     }
-    let secret_key = update.secret_key.trim();
-    let public_key = update.public_key.trim();
-    let host = update.host.trim();
-    if secret_key.is_empty() || public_key.is_empty() || host.is_empty() {
-        return langfuse_error("Missing required fields");
-    }
-    let (project_id, project_name) = match probe_langfuse(host, public_key, secret_key).await {
-        Ok(project) => project,
-        Err(_) => return langfuse_error("Invalid Langfuse keys"),
+    let probe = |host: String, public_key: String, secret_key: String| async move {
+        probe_langfuse(&host, &public_key, &secret_key).await
     };
-    match state.langfuse.upsert(
-        tenant_id,
-        secret_key,
-        public_key,
-        host,
-        project_id.as_deref(),
-        project_name.as_deref(),
-    ) {
+    match save_langfuse_entry(&state.langfuse, tenant_id, &update, probe).await {
         Ok(entry) => Json(serde_json::json!({ "code": 0, "data": entry })).into_response(),
-        Err(error) => langfuse_error(&error.to_string()),
+        Err(message) => langfuse_error(&message),
     }
 }
 

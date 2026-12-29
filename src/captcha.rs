@@ -264,17 +264,11 @@ pub fn render_png(code: &str) -> anyhow::Result<Vec<u8>> {
 
 /// Generate an answer: four characters from the same alphabet upstream uses.
 pub fn generate() -> String {
-    let mut noise = Noise::new(seed_for(&format!(
-        "{}:{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0)
-    )));
+    use rand::Rng as _;
+    let mut rng = rand::rng();
     (0..CAPTCHA_LENGTH)
         .map(|_| {
-            let index = noise.below(ALPHABET.len() as u32) as usize;
+            let index = rng.random_range(0..ALPHABET.len());
             ALPHABET[index] as char
         })
         .collect()

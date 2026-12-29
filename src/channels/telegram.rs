@@ -8,8 +8,8 @@
 //! -> group, `channel` -> channel).
 
 use super::common::{
-    InboundHttp, InboundReply, credential_bool, credential_str, credential_u64, http_client,
-    retry_attempts, timeout_secs, with_retry,
+    InboundHttp, InboundReply, constant_time_eq, credential_bool, credential_str, credential_u64,
+    http_client, inbound_error, retry_attempts, timeout_secs, with_retry,
 };
 use crate::channels::{
     Channel, HandlerSlot, IncomingMessage, MediaAttachment, Mention, MessageHandler,
@@ -53,6 +53,9 @@ pub struct TelegramChannel {
     polling: bool,
     poll_interval_ms: u64,
     poll_timeout_secs: u64,
+    /// Secret token configured both in Telegram's setWebhook call and here;
+    /// every webhook request must echo it in the header below.
+    webhook_secret: Option<String>,
     started: AtomicBool,
     stop: Arc<AtomicBool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -242,6 +245,8 @@ impl TelegramChannel {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let poll_interval_ms = credential_u64(cfg, &["poll_interval_ms"]).unwrap_or(500).max(1);
         let poll_timeout_secs = credential_u64(cfg, &["poll_timeout_secs"]).unwrap_or(25);
+        let webhook_secret =
+            credential_str(cfg, &["webhook_secret", "webhookSecret", "secret_token"]);
         let timeout = timeout_secs(cfg, 35).max(poll_timeout_secs + 5);
         Ok(Self {
             inner: Arc::new(TelegramInner {
@@ -256,6 +261,7 @@ impl TelegramChannel {
             polling: credential_bool(cfg, &["polling"], true),
             poll_interval_ms,
             poll_timeout_secs,
+            webhook_secret,
             started: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             task: Mutex::new(None),
@@ -464,6 +470,22 @@ impl Channel for TelegramChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
+        let Some(secret) = self.webhook_secret.as_deref() else {
+            return Err(inbound_error(
+                axum::http::StatusCode::FORBIDDEN,
+                "telegram webhook is disabled: configure webhook_secret and register the same secret_token with setWebhook",
+            ));
+        };
+        let supplied = request
+            .header("x-telegram-bot-api-secret-token")
+            .unwrap_or_default();
+        if supplied.is_empty() || !constant_time_eq(supplied.as_bytes(), secret.as_bytes()) {
+            warn!("[telegram:{}] rejected inbound with invalid secret token", self.inner.account_id);
+            return Err(inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "telegram secret token verification failed",
+            ));
+        }
         let payload = request.body_json()?;
         let reply = self.handle_raw(&payload).await?;
         Ok(match reply {

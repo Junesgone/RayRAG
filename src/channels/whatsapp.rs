@@ -9,8 +9,8 @@
 //! shared with the runtime endpoint (`GET /api/v1/chat-channels/{id}/runtime`).
 
 use super::common::{
-    InboundHttp, InboundReply, credential_str, credential_u64, http_client, retry_attempts,
-    timeout_secs, with_retry,
+    InboundHttp, InboundReply, constant_time_eq, credential_str, credential_u64, hmac_sha256_hex,
+    http_client, inbound_error, retry_attempts, timeout_secs, with_retry,
 };
 use crate::channels::{
     Channel, HandlerSlot, IncomingMessage, MediaAttachment, Mention, MessageHandler,
@@ -465,6 +465,9 @@ impl WhatsAppInner {
 
 pub struct WhatsAppChannel {
     inner: Arc<WhatsAppInner>,
+    /// Optional Meta app secret used to verify `X-Hub-Signature-256` on
+    /// gateway event callbacks.
+    app_secret: Option<String>,
     started: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -485,6 +488,7 @@ impl WhatsAppChannel {
             session_key.trim().to_string()
         };
         let timeout = timeout_secs(cfg, 30);
+        let app_secret = credential_str(cfg, &["app_secret", "webhook_secret"]);
         Ok(Self {
             inner: Arc::new(WhatsAppInner {
                 account_id: account_id.to_string(),
@@ -500,6 +504,7 @@ impl WhatsAppChannel {
                 stop: AtomicBool::new(false),
                 state: Mutex::new(WhatsAppState::default()),
             }),
+            app_secret,
             started: AtomicBool::new(false),
             task: Mutex::new(None),
         })
@@ -591,6 +596,22 @@ impl Channel for WhatsAppChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
+        let Some(secret) = self.app_secret.as_deref() else {
+            return Err(inbound_error(
+                axum::http::StatusCode::FORBIDDEN,
+                "whatsapp event webhook is disabled: configure app_secret to verify X-Hub-Signature-256",
+            ));
+        };
+        let header = request.header("x-hub-signature-256").unwrap_or_default();
+        let supplied = header.strip_prefix("sha256=").unwrap_or_default();
+        let expected = hmac_sha256_hex(secret.as_bytes(), &request.body);
+        if supplied.is_empty() || !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+            warn!("[whatsapp:{}] rejected inbound with invalid X-Hub-Signature-256", self.inner.account_id);
+            return Err(inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "whatsapp signature verification failed",
+            ));
+        }
         let payload = request.body_json()?;
         self.inner.handle_payload(&payload).await?;
         Ok(InboundReply::Json(json!({ "code": 0, "message": "ok" })))

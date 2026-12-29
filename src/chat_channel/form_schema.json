@@ -20,6 +20,12 @@
    "name": "config.credential.client_secret",
    "required": true,
    "type": "password"
+  },
+  {
+   "label": "Sign Secret",
+   "name": "config.credential.sign_secret",
+   "required": false,
+   "type": "password"
   }
  ],
  "discord": [
@@ -67,6 +73,18 @@
    ],
    "required": true,
    "type": "select"
+  },
+  {
+   "label": "Verification Token",
+   "name": "config.credential.verification_token",
+   "required": false,
+   "type": "password"
+  },
+  {
+   "label": "Encrypt Key",
+   "name": "config.credential.encrypt_key",
+   "required": false,
+   "type": "password"
   }
  ],
  "googlechat": [
@@ -352,11 +370,17 @@
   }
  ],
  "telegram": [
+ {
+  "label": "Bot Token",
+  "name": "config.credential.token",
+  "placeholder": "From @BotFather",
+  "required": true,
+  "type": "password"
+  },
   {
-   "label": "Bot Token",
-   "name": "config.credential.token",
-   "placeholder": "From @BotFather",
-   "required": true,
+   "label": "Webhook Secret Token",
+   "name": "config.credential.webhook_secret",
+   "required": false,
    "type": "password"
   }
  ],
@@ -471,7 +495,14 @@
    "type": "password"
   }
  ],
- "whatsapp": [],
+ "whatsapp": [
+  {
+   "label": "App Secret",
+   "name": "config.credential.app_secret",
+   "required": false,
+   "type": "password"
+  }
+ ],
  "yuanbao": [
   {
    "label": "App Key",

@@ -273,13 +273,18 @@ pub trait Channel: Send + Sync {
         &self,
         request: &common::InboundHttp,
     ) -> anyhow::Result<common::InboundReply> {
-        let payload: serde_json::Value = request.body_json()?;
-        match self.handle_raw(&payload).await? {
-            Some(reply) => Ok(common::InboundReply::Json(reply)),
-            None => Ok(common::InboundReply::Json(
-                serde_json::json!({ "code": 0, "message": "ok" }),
-            )),
-        }
+        // Fail closed: a platform webhook endpoint must not dispatch unsigned
+        // JSON into the agent pipeline. Adapters that implement a platform
+        // signature check override this method; everything else is reachable
+        // only through an authenticated outbound/gateway/polling path.
+        let _ = request;
+        Err(common::inbound_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "inbound webhooks are disabled for channel '{}' because no request signature verification is implemented; use polling/gateway delivery instead",
+                self.channel_id()
+            ),
+        ))
     }
 
     /// Runtime status snapshot for platforms with live state (WhatsApp).
@@ -955,6 +960,8 @@ pub struct FeishuChannel {
     account_id: String,
     app_id: String,
     app_secret: String,
+    verification_token: Option<String>,
+    encrypt_key: Option<String>,
     base_url: String,
     token_cache: Mutex<Option<(String, std::time::Instant)>>,
     slot: HandlerSlot,
@@ -983,6 +990,9 @@ impl FeishuChannel {
             .get("domain")
             .and_then(|v| v.as_str())
             .unwrap_or("feishu");
+        let verification_token =
+            common::credential_str(cfg, &["verification_token", "verificationToken"]);
+        let encrypt_key = common::credential_str(cfg, &["encrypt_key", "encryptKey"]);
         let base_url = if domain == "lark" {
             "https://open.larksuite.com"
         } else {
@@ -993,6 +1003,8 @@ impl FeishuChannel {
             account_id: account_id.to_string(),
             app_id,
             app_secret,
+            verification_token,
+            encrypt_key,
             base_url,
             token_cache: Mutex::new(None),
             slot: HandlerSlot::default(),
@@ -1160,6 +1172,85 @@ impl Channel for FeishuChannel {
             message,
         )
         .await
+    }
+
+    /// Verify Feishu event callbacks before dispatching. The Encrypt Key
+    /// signature is preferred when configured; otherwise the Verification
+    /// Token from the request body is compared in constant time. With neither
+    /// configured the endpoint fails closed.
+    async fn handle_inbound(
+        &self,
+        request: &common::InboundHttp,
+    ) -> anyhow::Result<common::InboundReply> {
+        let payload: serde_json::Value = request.body_json()?;
+        if payload.get("encrypt").is_some() {
+            return Err(common::inbound_error(
+                StatusCode::BAD_REQUEST,
+                "encrypted Feishu events are not supported; disable Encrypt Key or use Feishu persistent connection",
+            ));
+        }
+        if let Some(encrypt_key) = &self.encrypt_key {
+            let timestamp = request.header("x-lark-request-timestamp").unwrap_or_default();
+            let nonce = request.header("x-lark-request-nonce").unwrap_or_default();
+            let signature = request.header("x-lark-signature").unwrap_or_default();
+            if timestamp.is_empty() || nonce.is_empty() || signature.is_empty() {
+                return Err(common::inbound_error(
+                    StatusCode::UNAUTHORIZED,
+                    "missing X-Lark-Signature verification headers",
+                ));
+            }
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(timestamp.as_bytes());
+            hasher.update(nonce.as_bytes());
+            hasher.update(encrypt_key.as_bytes());
+            hasher.update(&request.body);
+            let expected = hex::encode(hasher.finalize());
+            if !common::constant_time_eq(signature.as_bytes(), expected.as_bytes()) {
+                warn!(
+                    "[feishu:{}] rejected inbound with invalid signature",
+                    self.account_id
+                );
+                return Err(common::inbound_error(
+                    StatusCode::UNAUTHORIZED,
+                    "feishu signature verification failed",
+                ));
+            }
+        } else if let Some(token) = &self.verification_token {
+            let supplied = payload
+                .get("token")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    payload
+                        .get("header")
+                        .and_then(|header| header.get("token"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or_default();
+            if supplied.is_empty()
+                || !common::constant_time_eq(supplied.as_bytes(), token.as_bytes())
+            {
+                warn!(
+                    "[feishu:{}] rejected inbound with invalid verification token",
+                    self.account_id
+                );
+                return Err(common::inbound_error(
+                    StatusCode::UNAUTHORIZED,
+                    "feishu verification token check failed",
+                ));
+            }
+        } else {
+            return Err(common::inbound_error(
+                StatusCode::FORBIDDEN,
+                "feishu webhook is disabled: configure verification_token or encrypt_key",
+            ));
+        }
+        match self.handle_raw(&payload).await? {
+            Some(reply) => Ok(common::InboundReply::Json(reply)),
+            None => Ok(common::InboundReply::Json(
+                serde_json::json!({ "code": 0, "message": "ok" }),
+            )),
+        }
     }
 
     /// Feishu inbound: URL-verification challenge + v2.0 message event

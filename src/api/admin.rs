@@ -6,7 +6,8 @@
 //! environments and log levels. Every handler requires an admin `AuthContext`
 //! (`check_admin_auth` in RAGFlow).
 //!
-//! Activation flags and API keys live in a process-local registry here; durable
+//! Activation flags live in a process-local registry here; issued API keys are
+//! persisted in `ApiTokenStore` so the shared auth middleware validates them; durable
 //! runtime variables are implemented by `api::system_settings`, and user
 //! records themselves are the shared `UserStore` (`src/auth.rs`).
 
@@ -81,7 +82,6 @@ fn format_ms(ms: u64) -> String {
 #[derive(Default)]
 struct AdminRegistry {
     activate_status: Mutex<HashMap<String, bool>>,
-    api_keys: Mutex<HashMap<String, Vec<ApiKeyEntry>>>,
 }
 
 fn admin_registry() -> &'static AdminRegistry {
@@ -496,13 +496,10 @@ fn user_detail_row(state: &Arc<AppState>, user: &crate::auth::User) -> serde_jso
     let registry = admin_registry();
     let status = registry.activate_status.lock().unwrap();
     let active = status.get(&user.email).copied().unwrap_or(true);
-    let key_count = registry
-        .api_keys
-        .lock()
-        .unwrap()
-        .get(&user.email)
-        .map(Vec::len)
-        .unwrap_or(0);
+    let key_count = state
+        .api_tokens
+        .list_for_tenant_source(&user.id, &[crate::api::tokens::SOURCE_ADMIN_API_KEY])
+        .len();
     serde_json::json!({
         "id": user.id,
         "username": user.email,
@@ -621,7 +618,13 @@ pub async fn delete_user(
         return error_response(StatusCode::NOT_FOUND, 404, "User not found");
     };
     match state.users.delete_user(&user.id, &auth.user_id) {
-        Ok(true) => ok_with_message("User deleted successfully", serde_json::json!(true)),
+        Ok(true) => {
+            state.users.logout_user_tokens(&user.id);
+            if let Err(error) = state.api_tokens.delete_for_tenant(&user.id) {
+                tracing::error!(%error, user_id = %user.id, "Failed to revoke API keys for deleted user");
+            }
+            ok_with_message("User deleted successfully", serde_json::json!(true))
+        }
         Ok(false) => error_response(StatusCode::NOT_FOUND, 404, "User not found"),
         Err(error) => error_response(StatusCode::BAD_REQUEST, 400, error.to_string()),
     }
@@ -646,7 +649,13 @@ pub async fn change_password(
         return error_response(StatusCode::NOT_FOUND, 404, "User not found");
     };
     match crate::server::update_account_password(&state, &user.id, None, &body.new_password).await {
-        Ok(true) => ok_with_message("Password updated successfully", serde_json::json!(true)),
+        Ok(true) => {
+            state.users.logout_user_tokens(&user.id);
+            if let Err(error) = state.api_tokens.delete_for_tenant(&user.id) {
+                tracing::error!(%error, user_id = %user.id, "Failed to revoke API keys after admin password reset");
+            }
+            ok_with_message("Password updated successfully", serde_json::json!(true))
+        }
         Ok(false) => error_response(StatusCode::NOT_FOUND, 404, "User not found"),
         Err(error) => error_response(StatusCode::BAD_REQUEST, 400, error.to_string()),
     }
@@ -670,6 +679,19 @@ pub async fn alter_user_activate_status(
     let Some(user) = resolve_user(&state, &username) else {
         return error_response(StatusCode::NOT_FOUND, 404, "User not found");
     };
+    if let Err(error) = state.users.set_disabled(&user.id, !body.activate_status) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            format!("Failed to persist activation status: {error}"),
+        );
+    }
+    if !body.activate_status {
+        state.users.logout_user_tokens(&user.id);
+        if let Err(error) = state.api_tokens.delete_for_tenant(&user.id) {
+            tracing::error!(%error, user_id = %user.id, "Failed to revoke API keys for disabled user");
+        }
+    }
     admin_registry()
         .activate_status
         .lock()
@@ -740,26 +762,32 @@ pub async fn generate_user_api_key(
     let Some(user) = resolve_user(&state, &username) else {
         return error_response(StatusCode::NOT_FOUND, 404, "User not found!");
     };
-    let token = format!("sk-{}", uuid::Uuid::new_v4().simple());
-    let beta: String = uuid::Uuid::new_v4().simple().to_string()[..32].to_string();
-    let entry = ApiKeyEntry {
-        tenant_id: user.id.clone(),
-        token,
-        beta,
-        create_time: now_ms(),
-        create_date: chrono::Utc::now().to_rfc3339(),
-    };
-    admin_registry()
-        .api_keys
-        .lock()
-        .unwrap()
-        .entry(user.email.clone())
-        .or_default()
-        .push(entry.clone());
-    ok_with_message(
-        "API key generated successfully",
-        serde_json::to_value(entry).unwrap_or_default(),
-    )
+    match state
+        .api_tokens
+        .issue_personal_key(&user.id, crate::api::tokens::SOURCE_ADMIN_API_KEY)
+    {
+        Ok(row) => {
+            let entry = ApiKeyEntry {
+                tenant_id: row.tenant_id,
+                token: row.token,
+                beta: row.beta,
+                create_time: row.create_time,
+                create_date: row.create_date,
+            };
+            ok_with_message(
+                "API key generated successfully",
+                serde_json::to_value(entry).unwrap_or_default(),
+            )
+        }
+        Err(error) => {
+            tracing::error!(%error, "Failed to persist admin-issued API key");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                format!("Failed to generate API key: {error}"),
+            )
+        }
+    }
 }
 
 /// GET /api/v1/admin/users/{username}/keys
@@ -774,13 +802,18 @@ pub async fn get_user_api_keys(
     let Some(user) = resolve_user(&state, &username) else {
         return error_response(StatusCode::NOT_FOUND, 404, "User not found!");
     };
-    let keys = admin_registry()
-        .api_keys
-        .lock()
-        .unwrap()
-        .get(&user.email)
-        .cloned()
-        .unwrap_or_default();
+    let keys: Vec<ApiKeyEntry> = state
+        .api_tokens
+        .list_for_tenant_source(&user.id, &[crate::api::tokens::SOURCE_ADMIN_API_KEY])
+        .into_iter()
+        .map(|row| ApiKeyEntry {
+            tenant_id: row.tenant_id,
+            token: row.token,
+            beta: row.beta,
+            create_time: row.create_time,
+            create_date: row.create_date,
+        })
+        .collect();
     ok_with_message("Get user API keys", serde_json::json!(keys))
 }
 
@@ -796,30 +829,35 @@ pub async fn delete_user_api_key(
     let Some(user) = resolve_user(&state, &username) else {
         return error_response(StatusCode::NOT_FOUND, 404, "User not found!");
     };
-    let mut keys = admin_registry().api_keys.lock().unwrap();
-    let Some(entries) = keys.get_mut(&user.email) else {
-        return error_response(
+    match state.api_tokens.delete_with_sources(
+        &user.id,
+        &key,
+        &[crate::api::tokens::SOURCE_ADMIN_API_KEY],
+    ) {
+        Ok(true) => ok_with_message("API key deleted successfully", serde_json::json!(true)),
+        Ok(false) => error_response(
             StatusCode::NOT_FOUND,
             404,
             "API key not found or could not be deleted",
-        );
-    };
-    let before = entries.len();
-    entries.retain(|entry| entry.token != key);
-    if entries.len() == before {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            404,
-            "API key not found or could not be deleted",
-        );
+        ),
+        Err(error) => {
+            tracing::error!(%error, "Failed to revoke admin-issued API key");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+                format!("Failed to delete API key: {error}"),
+            )
+        }
     }
-    ok_with_message("API key deleted successfully", serde_json::json!(true))
 }
 
 // ── Version / configs / environments ────────────────────────────
 
 /// GET /api/v1/admin/version
-pub async fn show_version() -> Response {
+pub async fn show_version(Extension(auth): Extension<AuthContext>) -> Response {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
     ok(serde_json::json!({
         "version": crate::build_info::VERSION,
         "parity": crate::build_info::PARITY_SLICE,
@@ -851,20 +889,37 @@ pub async fn get_config(
 
 /// GET /api/v1/admin/environments — RAYRAG_* environment snapshot with
 /// secret-looking values redacted.
-pub async fn get_environments() -> Response {
+pub async fn get_environments(Extension(auth): Extension<AuthContext>) -> Response {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
     let mut list = Vec::new();
     for (key, value) in std::env::vars() {
         if !key.starts_with("RAYRAG_") {
             continue;
         }
-        let masked = if key.contains("PASSWORD")
-            || key.contains("SECRET")
-            || key.contains("TOKEN")
-            || key.contains("KEY")
-        {
-            "<redacted>"
+        let upper = key.to_ascii_uppercase();
+        let sensitive = [
+            "PASSWORD",
+            "SECRET",
+            "TOKEN",
+            "KEY",
+            "CREDENTIAL",
+            "DSN",
+            "POSTGRES_URL",
+            "OAUTH_CONFIG",
+            "CHANNELS_CONFIG",
+        ]
+        .iter()
+        .any(|needle| upper.contains(needle));
+        let masked = if sensitive {
+            "<redacted>".to_string()
+        } else if value.contains("://") && value.contains('@') {
+            // URL userinfo can carry credentials even when the key name is
+            // innocuous (e.g. internal service URLs).
+            crate::persistence::redact_dsn(&value)
         } else {
-            &value
+            value
         };
         list.push(serde_json::json!({ "name": key, "value": masked }));
     }
@@ -875,15 +930,25 @@ pub async fn get_environments() -> Response {
 // ── Log levels ──────────────────────────────────────────────────
 
 /// GET /api/v1/admin/log_levels — current tracing target levels.
-pub async fn get_log_levels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({ "code": 0, "data": state.log_levels.levels() }))
+pub async fn get_log_levels(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
+    Json(serde_json::json!({ "code": 0, "data": state.log_levels.levels() })).into_response()
 }
 
 /// PUT /api/v1/admin/log_levels — set one tracing target level.
 pub async fn set_log_level(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Json(update): Json<serde_json::Value>,
 ) -> Response {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
     let Some(pkg_name) = update.get("pkg_name").and_then(serde_json::Value::as_str) else {
         return error_response(
             StatusCode::BAD_REQUEST,

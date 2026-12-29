@@ -420,8 +420,12 @@ pub async fn fetch_user_info(
     if !status.is_success() {
         anyhow::bail!("Failed to fetch user info: HTTP {status}");
     }
-    if (channel.kind.as_deref() == Some("github") || channel.channel == "github")
-        && let Ok(emails) = client
+    let is_github = channel.kind.as_deref() == Some("github") || channel.channel == "github";
+    if is_github {
+        // GitHub's public profile can carry an unverified address; only the
+        // `/emails` endpoint reports verification. Require a verified entry
+        // before trusting the identity for account linking.
+        let emails = client
             .get(format!("{userinfo_url}/emails"))
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -429,17 +433,37 @@ pub async fn fetch_user_info(
             )
             .send()
             .await
-        && let Ok(list) = emails.json::<Value>().await
-        && let Some(primary) = list.as_array().and_then(|entries| {
+            .map_err(|error| anyhow::anyhow!("Failed to fetch GitHub emails: {error}"))?;
+        let list: Value = emails
+            .json()
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to parse GitHub emails: {error}"))?;
+        let verified = list.as_array().and_then(|entries| {
             entries
                 .iter()
-                .find(|entry| entry.get("primary").and_then(Value::as_bool) == Some(true))
-                .or_else(|| entries.first())
-        })
-        && let Some(email) = primary.get("email").and_then(Value::as_str)
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.insert("email".to_string(), Value::String(email.to_string()));
+                .find(|entry| {
+                    entry.get("primary").and_then(Value::as_bool) == Some(true)
+                        && entry.get("verified").and_then(Value::as_bool) == Some(true)
+                })
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.get("verified").and_then(Value::as_bool) == Some(true))
+                })
+        });
+        let Some(email) = verified
+            .and_then(|entry| entry.get("email"))
+            .and_then(Value::as_str)
+        else {
+            anyhow::bail!("GitHub account has no verified email address");
+        };
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("email".to_string(), Value::String(email.to_string()));
+            object.insert("email_verified".to_string(), Value::Bool(true));
+        }
+    }
+    if payload.get("email_verified").and_then(Value::as_bool) == Some(false) {
+        anyhow::bail!("the identity provider reports this email as unverified");
     }
     Ok(normalize_user_info(&payload))
 }

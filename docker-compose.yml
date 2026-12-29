@@ -115,7 +115,7 @@ services:
       RAYRAG_ASR_API_BASE: ${RAYRAG_ASR_API_BASE:-}
       RAYRAG_ASR_API_KEY: ${RAYRAG_ASR_API_KEY:-}
       RAYRAG_ASR_MODEL: ${RAYRAG_ASR_MODEL:-}
-      RAYRAG_NO_FSYNC: ${RAYRAG_NO_FSYNC:-1}
+      RAYRAG_NO_FSYNC: ${RAYRAG_NO_FSYNC:-0}
       # Upstream `settings.REGISTER_ENABLED` / `DISABLE_PASSWORD_LOGIN` and the
       # `oauth:` registry consumed by the login page (see src/oauth_config.rs).
       # `REGISTER_ENABLED` gates both the page's sign-up face and

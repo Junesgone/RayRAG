@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use rand::Rng as _;
 
 /// How long a code stays valid.
 const CODE_TTL_SECS: u64 = 600;
@@ -82,7 +83,14 @@ impl OtpStore {
 
     fn persist(state: &State, path: &PathBuf) -> Result<(), String> {
         let raw = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
-        crate::persistence::atomic_write(path, &raw).map_err(|error| error.to_string())
+        crate::persistence::atomic_write(path, &raw).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Issue a fresh code for an address, replacing any previous one.
@@ -148,22 +156,9 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Six digits from the system clock and the process id, mixed with a counter so two codes issued
-/// in the same second cannot collide.
+/// Six digits from the operating system's CSPRNG.
 fn random_six_digits() -> u32 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.subsec_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let mixed = nanos
-        .wrapping_mul(2_654_435_761)
-        .wrapping_add(pid.wrapping_mul(40_503))
-        .wrapping_add(tick.wrapping_mul(97));
-    mixed % 1_000_000
+    rand::rng().random_range(0..1_000_000)
 }
 
 /// True when an SMTP host is configured; nothing else in RayRAG sends mail today, so the code is

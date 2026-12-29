@@ -23,15 +23,75 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     atomic_write_with_mirror(path, data, mirror)
 }
 
+/// Remove temporary snapshots left behind by an interrupted/crashed atomic
+/// write. `atomic_write_local` cleans its own temp file on normal errors, but
+/// SIGKILL/power loss can leave `name.tmp-<uuid>` siblings that would otherwise
+/// accumulate (the FPK data directory accumulated hundreds of MB this way).
+/// Only files older than `max_age` are touched; callers invoke this at startup
+/// before any writer is running.
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains(".tmp-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).map_or(true, |age| age < max_age) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                tracing::info!(path = %path.display(), "Removed stale temporary snapshot");
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Failed to remove stale temporary snapshot");
+            }
+        }
+    }
+    removed
+}
+
 fn atomic_write_with_mirror(
     path: &Path,
     data: &[u8],
     mirror: Option<&dyn SnapshotMirror>,
 ) -> anyhow::Result<()> {
-    let previous = match std::fs::read(path) {
-        Ok(previous) => Some(previous),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+    // High-churn/derived/large snapshots (index.json, multi-MB docs/tasks/logs)
+    // and credentials must not be copied into PostgreSQL on every write. Doing
+    // so previously inflated the mirror TOAST table to hundreds of GB. The
+    // local atomic snapshot remains the source of truth; small state files are
+    // still mirrored for recovery.
+    let mirror = mirror.filter(|_| {
+        if state_mirror_allowed(path, data) {
+            true
+        } else {
+            log_mirror_skip(path);
+            false
+        }
+    });
+    let previous = if mirror.is_some() {
+        match std::fs::read(path) {
+            Ok(previous) => Some(previous),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
     };
     atomic_write_local(path, data)?;
     if let Some(mirror) = mirror
@@ -60,6 +120,41 @@ fn atomic_write_with_mirror(
     Ok(())
 }
 
+const STATE_MIRROR_MAX_BYTES: usize = 4 << 20;
+
+/// Files that may be copied into the PostgreSQL snapshot mirror. Keep this
+/// deliberately conservative: the local JSON file is the source of truth and
+/// large/derived snapshots can be rebuilt.
+fn state_mirror_allowed(path: &Path, data: &[u8]) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if matches!(name, "index.json" | "pg_credentials.json" | ".env") {
+        return false;
+    }
+    data.len() <= STATE_MIRROR_MAX_BYTES
+}
+
+fn log_mirror_skip(path: &Path) {
+    static LOGGED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let key = path.display().to_string();
+    if let Ok(mut logged) = logged.lock()
+        && logged.insert(key)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            "Skipping PostgreSQL state mirror for large, derived or credential snapshot; local file remains authoritative"
+        );
+    }
+}
+
+/// Only explicit truthy values disable fsync. Previously any value (including
+/// `0`) disabled it because the code checked only whether the variable existed.
+fn no_fsync_enabled() -> bool {
+    std::env::var("RAYRAG_NO_FSYNC")
+        .ok()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 fn atomic_write_local(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -70,12 +165,12 @@ fn atomic_write_local(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         file.write_all(data)?;
         // 容器 overlay 文件系统上 fsync 极慢（~10s/次）。RAYRAG_NO_FSYNC=1
         // 跳过 fsync 换取吞吐（崩溃时最多丢最后一次快照，JSON 可重建）。
-        if std::env::var("RAYRAG_NO_FSYNC").is_err() {
+        if !no_fsync_enabled() {
             file.sync_all()?;
         }
         drop(file);
         std::fs::rename(&tmp, path)?;
-        if std::env::var("RAYRAG_NO_FSYNC").is_err() {
+        if !no_fsync_enabled() {
             sync_parent(path)?;
         }
         Ok(())
@@ -243,6 +338,20 @@ pub fn redact_dsn(url: &str) -> String {
 pub const POSTGRES_CREDENTIALS_FILE: &str = "pg_credentials.json";
 
 pub fn postgres_credentials_path(static_dir: &str) -> std::path::PathBuf {
+    // Keep credentials OUT of the directory served by `ServeDir`. The file used
+    // to live in `static/` and was downloadable without authentication at
+    // `/pg_credentials.json`; it now sits beside (never inside) the static root.
+    let static_path = std::path::Path::new(static_dir);
+    let state_dir = static_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(static_path);
+    state_dir.join(POSTGRES_CREDENTIALS_FILE)
+}
+
+/// Pre-v0.130.144 location (inside the HTTP static root). Read only for the
+/// one-time startup migration below.
+fn legacy_postgres_credentials_path(static_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(static_dir).join(POSTGRES_CREDENTIALS_FILE)
 }
 
@@ -251,10 +360,11 @@ pub fn persist_postgres_url(static_dir: &str, url: &str) -> anyhow::Result<()> {
     let path = postgres_credentials_path(static_dir);
     let payload = serde_json::to_vec(&serde_json::json!({ "url": url }))?;
     atomic_write(&path, &payload)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    restrict_credential_permissions(&path)?;
+    // A stale copy inside the static root must not remain downloadable.
+    let legacy = legacy_postgres_credentials_path(static_dir);
+    if legacy != path {
+        let _ = std::fs::remove_file(legacy);
     }
     Ok(())
 }
@@ -264,6 +374,28 @@ pub fn persist_postgres_url(static_dir: &str, url: &str) -> anyhow::Result<()> {
 /// credential is the one that matches the live database role.
 pub fn apply_persisted_postgres_url(static_dir: &str) -> anyhow::Result<()> {
     let path = postgres_credentials_path(static_dir);
+    let legacy = legacy_postgres_credentials_path(static_dir);
+    if legacy != path && legacy.exists() {
+        if !path.exists() {
+            std::fs::rename(&legacy, &path).map_err(|error| {
+                anyhow::anyhow!(
+                    "Cannot move the PostgreSQL credential out of the public static directory ({} -> {}): {error}. Move it manually and restore user-only permissions, then restart RayRAG.",
+                    legacy.display(),
+                    path.display()
+                )
+            })?;
+            tracing::warn!(
+                legacy = %legacy.display(),
+                migrated = %path.display(),
+                "Moved PostgreSQL credential out of the HTTP static directory"
+            );
+        } else {
+            let _ = std::fs::remove_file(&legacy);
+        }
+    }
+    if path.exists() {
+        restrict_credential_permissions(&path)?;
+    }
     let url = load_postgres_url(&path).map_err(|error| {
         anyhow::anyhow!(
             "Cannot load the saved PostgreSQL credential at {}: {error}. Restore this file from a trusted backup or repair its JSON url field to match the current database credential, then restart RayRAG. Keep the password private.",
@@ -278,6 +410,15 @@ pub fn apply_persisted_postgres_url(static_dir: &str) -> anyhow::Result<()> {
         "applied the rotated PostgreSQL credential saved at {}",
         path.display()
     );
+    Ok(())
+}
+
+fn restrict_credential_permissions(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 

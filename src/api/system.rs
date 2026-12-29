@@ -105,11 +105,73 @@ pub async fn login_channels(State(state): State<Arc<AppState>>) -> impl IntoResp
     Json(serde_json::json!({ "code": 0, "data": channels }))
 }
 
+const OAUTH_STATE_COOKIE: &str = "rayrag_oauth_state";
+
+fn request_is_https(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
+}
+
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    for header in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(text) = header.to_str() else {
+            continue;
+        };
+        for part in text.split(';') {
+            if let Some((key, value)) = part.trim().split_once('=')
+                && key.trim() == name
+            {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn oauth_state_cookie(state: &str, secure: bool) -> String {
+    format!(
+        "{OAUTH_STATE_COOKIE}={state}; Path=/api/v1/auth; Max-Age=600; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn clear_oauth_state_cookie(secure: bool) -> String {
+    format!(
+        "{OAUTH_STATE_COOKIE}=; Path=/api/v1/auth; Max-Age=0; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn session_cookie(token: &str, secure: bool) -> String {
+    format!(
+        "rayrag_token={token}; path=/; max-age=86400; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn redirect_response(location: &str, cookies: &[&str]) -> Response {
+    let mut response = (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(axum::http::header::LOCATION, location.to_string())],
+    )
+        .into_response();
+    for cookie in cookies {
+        if let Ok(value) = axum::http::HeaderValue::from_str(cookie) {
+            response.headers_mut().append(axum::http::header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
 /// GET `/api/v1/auth/login/{channel}` — upstream `user_api.oauth_login`:
 /// redirect to the provider authorization URL, or fail with
 /// `Invalid channel name: {channel}` when the channel is not configured.
 pub async fn oauth_login(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Path(channel): Path<String>,
 ) -> Response {
     let channels = state.oauth_channels.read().unwrap().clone();
@@ -125,12 +187,9 @@ pub async fn oauth_login(
     };
     // Upstream stores the state in the session; RayRAG keeps a single-use store.
     let state_value = state.oauth_states.issue();
+    let secure = request_is_https(&headers);
     match entry.authorization_request(&state_value) {
-        Some(url) => (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(axum::http::header::LOCATION, url)],
-        )
-            .into_response(),
+        Some(url) => redirect_response(&url, &[&oauth_state_cookie(&state_value, secure)]),
         None => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -149,23 +208,27 @@ pub async fn oauth_login(
 /// `?error=` code instead of returning JSON.
 pub async fn oauth_callback(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Path(channel): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    fn redirect_error(code: &str) -> Response {
-        (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(axum::http::header::LOCATION, format!("/?error={code}"))],
-        )
-            .into_response()
-    }
+    let secure = request_is_https(&headers);
+    let clear_cookie = clear_oauth_state_cookie(secure);
+    let redirect_error = |code: &str| {
+        redirect_response(&format!("/?error={code}"), &[clear_cookie.as_str()])
+    };
 
     let channels = state.oauth_channels.read().unwrap().clone();
     let Some(entry) = crate::oauth_config::find(&channels, &channel) else {
         return redirect_error(&format!("Invalid channel name: {channel}"));
     };
     let state_value = query.get("state").cloned().unwrap_or_default();
-    if !state.oauth_states.consume(&state_value) {
+    let cookie_state = cookie_value(&headers, OAUTH_STATE_COOKIE).unwrap_or_default();
+    if state_value.is_empty()
+        || cookie_state.is_empty()
+        || !crate::channels::common::constant_time_eq(cookie_state.as_bytes(), state_value.as_bytes())
+        || !state.oauth_states.consume(&state_value)
+    {
         return redirect_error("invalid_state");
     }
     let Some(code) = query
@@ -196,8 +259,25 @@ pub async fn oauth_callback(
     // `user_register(..., login_channel=channel)`.
     let email = user_info.email.to_ascii_lowercase();
     let user = match state.users.get_user(&email) {
-        Some(user) => user,
+        Some(user) => {
+            if user.disabled {
+                return redirect_error("account_disabled");
+            }
+            user
+        }
         None => {
+            // OAuth must not silently create the administrator account: the
+            // first account is created by the normal setup/register flow with
+            // its explicit admin credential provisioning.
+            if state.users.list_users().is_empty() {
+                return redirect_error("setup_required");
+            }
+            if state.register_enabled == 0 {
+                return redirect_error("register_disabled");
+            }
+            if !state.whitelist.allows(&email) {
+                return redirect_error("whitelist_denied");
+            }
             let password = uuid::Uuid::new_v4().simple().to_string();
             let nickname = if user_info.nickname.is_empty() {
                 user_info.username.clone()
@@ -226,17 +306,13 @@ pub async fn oauth_callback(
     let Some(access_token) = state.users.issue_token_for(&user.id) else {
         return redirect_error("token_failed");
     };
-    (
-        StatusCode::TEMPORARY_REDIRECT,
-        [
-            (axum::http::header::LOCATION, format!("/?auth={}", user.id)),
-            (
-                axum::http::header::SET_COOKIE,
-                format!("rayrag_token={access_token}; path=/; max-age=86400"),
-            ),
+    redirect_response(
+        &format!("/?auth={}", user.id),
+        &[
+            &session_cookie(&access_token, secure),
+            clear_cookie.as_str(),
         ],
     )
-        .into_response()
 }
 
 /// GET `/api/v1/system/version` — upstream `system_api.version` returns
@@ -291,13 +367,32 @@ pub async fn update_system(
     Json(serde_json::json!({"code":0,"message":"Updated","data":body})).into_response()
 }
 
-/// GET /api/v1/system/new_api_key — generate new API key
-pub async fn new_api_key(Extension(auth): Extension<AuthContext>) -> Response {
+/// POST /api/v1/system/new_api_key — generate new API key
+pub async fn new_api_key(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
     if let Some(response) = require_admin(&auth) {
         return response;
     }
-    let key = format!("sk-{}", uuid::Uuid::new_v4());
-    Json(serde_json::json!({"code":0,"data":{"api_key":key}})).into_response()
+    match state
+        .api_tokens
+        .issue_personal_key(&auth.user_id, crate::api::tokens::SOURCE_LEGACY_NEW_API_KEY)
+    {
+        Ok(row) => Json(serde_json::json!({"code":0,"data":{"api_key":row.token}})).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Failed to persist API key");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "code": 500,
+                    "message": format!("Failed to generate API key: {error}"),
+                    "data": null,
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// GET /api/v1/system/status — detailed status
@@ -388,15 +483,25 @@ pub async fn system_status_detail(
 }
 
 /// GET /api/v1/system/config/log — return current runtime target levels.
-pub async fn get_log_levels(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({ "code": 0, "data": state.log_levels.levels() }))
+pub async fn get_log_levels(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
+    Json(serde_json::json!({ "code": 0, "data": state.log_levels.levels() })).into_response()
 }
 
 /// PUT /api/v1/system/config/log — update one tracing target without restarting.
 pub async fn set_log_level(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Json(update): Json<serde_json::Value>,
 ) -> Response {
+    if let Some(response) = require_admin(&auth) {
+        return response;
+    }
     let Some(pkg_name) = update.get("pkg_name").and_then(|value| value.as_str()) else {
         return Json(serde_json::json!({
             "code": 102,
@@ -811,7 +916,12 @@ pub async fn update_me(
         )
         .await
         {
-            Ok(true) => state.users.logout_user_tokens(&auth.user_id),
+            Ok(true) => {
+                state.users.logout_user_tokens(&auth.user_id);
+                if let Err(error) = state.api_tokens.delete_for_tenant(&auth.user_id) {
+                    tracing::error!(%error, user_id = %auth.user_id, "Failed to revoke API keys after password change");
+                }
+            }
             Ok(false) => {
                 return (
                     StatusCode::BAD_REQUEST,

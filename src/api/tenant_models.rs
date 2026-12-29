@@ -3300,6 +3300,12 @@ pub async fn delete_ragflow_instance_model(
 ) -> Response {
     let tenant_id =
         selected_tenant(&auth, body.get("tenant_id").and_then(|v| v.as_str())).to_string();
+    // Consuming a tenant's saved provider instance/key is a tenant-admin
+    // action; without this check any signed-in user could use another
+    // tenant's credentials by passing its id.
+    if !state.tenants.can_manage(&tenant_id, &auth.user_id) {
+        return forbidden("Tenant administrator access required");
+    }
     if !state.tenants.can_manage(&tenant_id, &auth.user_id) {
         return forbidden("Tenant administrator access required");
     }

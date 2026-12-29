@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,14 @@ impl ChatAppStore {
     }
 }
 
+/// Chat apps are owned by the tenant that created them (the personal tenant id
+/// is the user id). Legacy rows with an empty tenant_id are visible only to
+/// administrators; otherwise any signed-in user could drive another tenant's
+/// knowledge bases and LLM credentials through the share endpoints.
+fn can_manage_chat_app(auth: &crate::server::AuthContext, app: &ChatApp) -> bool {
+    auth.is_admin || (!app.tenant_id.is_empty() && app.tenant_id == auth.user_id)
+}
+
 // ---- HTTP handlers (RAGFlow /api/v1/chatapps parity) ----
 
 #[derive(Debug, Deserialize)]
@@ -200,16 +208,23 @@ pub struct UpdateChatAppRequest {
 
 pub async fn list_chat_apps(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let store = state
         .chat_apps
         .as_ref()
         .ok_or_else(|| (StatusCode::NOT_IMPLEMENTED, "chat apps disabled".into()))?;
-    Ok(Json(serde_json::json!({ "code": 0, "data": store.list() })))
+    let apps: Vec<ChatApp> = store
+        .list()
+        .into_iter()
+        .filter(|app| can_manage_chat_app(&auth, app))
+        .collect();
+    Ok(Json(serde_json::json!({ "code": 0, "data": apps })))
 }
 
 pub async fn create_chat_app(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     Json(body): Json<CreateChatAppRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let store = state
@@ -235,7 +250,7 @@ pub async fn create_chat_app(
         } else {
             body.icon.trim().to_string()
         },
-        tenant_id: String::new(),
+        tenant_id: auth.user_id.clone(),
         kb_ids: body.kb_ids,
         llm_id: None,
         llm_setting: body.llm_setting,
@@ -256,6 +271,7 @@ pub async fn create_chat_app(
 
 pub async fn update_chat_app(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<UpdateChatAppRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -266,6 +282,9 @@ pub async fn update_chat_app(
     let mut app = store
         .get(&id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "chat app not found".into()))?;
+    if !can_manage_chat_app(&auth, &app) {
+        return Err((StatusCode::FORBIDDEN, "administrator or owner access required".into()));
+    }
     let mut changed = false;
     if let Some(name) = body.name {
         let name = name.trim().to_string();
@@ -339,12 +358,19 @@ pub async fn update_chat_app(
 
 pub async fn delete_chat_app(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let store = state
         .chat_apps
         .as_ref()
         .ok_or_else(|| (StatusCode::NOT_IMPLEMENTED, "chat apps disabled".into()))?;
+    let Some(app) = store.get(&id) else {
+        return Err((StatusCode::NOT_FOUND, "chat app not found".into()));
+    };
+    if !can_manage_chat_app(&auth, &app) {
+        return Err((StatusCode::FORBIDDEN, "administrator or owner access required".into()));
+    }
     let removed = store
         .remove(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -360,6 +386,7 @@ pub async fn delete_chat_app(
 /// 对齐 RAGFlow `bot_api.chatbots_inputs`，供分享页 / 嵌入组件读取标题、头像、开场白等。
 pub async fn chatbot_info(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(chat_id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let store = state
@@ -370,6 +397,12 @@ pub async fn chatbot_info(
         StatusCode::NOT_FOUND,
         "Authentication error: no access to this chatbot!".into(),
     ))?;
+    if !can_manage_chat_app(&auth, &app) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Authentication error: no access to this chatbot!".into(),
+        ));
+    }
     let prologue = app
         .prompt_config
         .as_ref()
@@ -398,6 +431,7 @@ pub async fn chatbot_info(
 /// 复用聊天应用绑定的知识库与模型，对齐 RAGFlow `chatbot_completions`。
 pub async fn chatbot_completions(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(chat_id): axum::extract::Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> axum::response::Response {
@@ -421,6 +455,13 @@ pub async fn chatbot_completions(
         )
             .into_response(),
     };
+    if !can_manage_chat_app(&auth, &app) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": 403, "message": "Authentication error: no access to this chatbot!" })),
+        )
+            .into_response();
+    }
     let kb_ids = app.kb_ids.clone();
     let llm_id = app.llm_id.clone();
     if kb_ids.is_empty() {
@@ -457,10 +498,19 @@ pub async fn chatbot_completions(
     let state2 = state.clone();
     let question2 = question.clone();
     let kb_ids2 = kb_ids.clone();
+    let auth_user_id = auth.user_id.clone();
+    let app_tenant_id = app.tenant_id.clone();
     tokio::spawn(async move {
         use axum::response::sse::Event;
-        let anon_auth = crate::server::AuthContext {
-            user_id: String::new(),
+        // Run the RAG generation under the app owner's identity (the caller is
+        // the owner or an administrator validated above), not an anonymous
+        // context, so KB access checks apply to the owning tenant.
+        let owner_auth = crate::server::AuthContext {
+            user_id: if app.tenant_id.is_empty() {
+                auth_user_id.clone()
+            } else {
+                app_tenant_id.clone()
+            },
             is_admin: false,
             token: String::new(),
         };
@@ -476,7 +526,7 @@ pub async fn chatbot_completions(
         };
         let generated = crate::api::features::generate_chat_answer(
             &state2,
-            &anon_auth,
+            &owner_auth,
             crate::api::features::ChatGenerationRequest {
                 question: &question2,
                 kb_ids: &kb_ids2,

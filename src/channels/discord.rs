@@ -268,11 +268,12 @@ impl Channel for DiscordChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
-        let payload = request.body_json()?;
-        let reply = self.handle_raw(&payload).await?;
-        Ok(match reply {
-            Some(reply) => InboundReply::Json(reply),
-            None => InboundReply::Json(json!({ "code": 0, "message": "ok" })),
-        })
+        // Discord interactions are signed with Ed25519; without a verified
+        // public key we must not dispatch unsigned webhook JSON.
+        let _ = request;
+        Err(super::common::inbound_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "discord inbound webhooks are disabled: use the gateway bot connection",
+        ))
     }
 }

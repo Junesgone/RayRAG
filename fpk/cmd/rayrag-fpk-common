@@ -373,6 +373,30 @@ select_rayrag_runtime() {
   return 0
 }
 
+# Rotate the append-only service log before a fresh process starts. The file
+# is not held by the old process at this point, so a plain rename is safe.
+rotate_rayrag_log() {
+  local file="$FPK_VAR/rayrag.log"
+  local max_bytes="${1:-52428800}" # 50 MiB
+  local keep="${2:-3}"
+  [ -f "$file" ] || return 0
+  local size
+  size=$(stat -c %s "$file" 2>/dev/null || echo 0)
+  [ "$size" -ge "$max_bytes" ] 2>/dev/null || return 0
+  local i="$keep"
+  while [ "$i" -gt 1 ]; do
+    [ -f "$file.$((i - 1))" ] && mv -f "$file.$((i - 1))" "$file.$i"
+    i=$((i - 1))
+  done
+  mv -f "$file" "$file.1"
+  : >"$file"
+  if [ -n "$FPK_APP_USER" ]; then
+    chown "$FPK_APP_USER:$FPK_APP_GROUP" "$file" 2>/dev/null || true
+  fi
+  chmod 600 "$file" 2>/dev/null || true
+  log_msg "Rotated rayrag.log (previous size ${size} bytes; keeping ${keep} backups)"
+}
+
 start_rayrag() {
   sync_static || return 1
   select_rayrag_runtime || return 1
@@ -410,6 +434,7 @@ start_rayrag() {
     log_msg "Starting RayRAG on port $FPK_SERVICE_PORT (vector backend: $RAYRAG_BACKEND)"
     cd "$FPK_DATA" || return 1
     fix_ownership
+    rotate_rayrag_log 52428800 3
     if [ "$(id -u)" = "0" ] && [ -n "$FPK_APP_USER" ]; then
       runuser -u "$FPK_APP_USER" -- env \
         RAYRAG_ENV_FILE="$FPK_ENV" \

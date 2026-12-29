@@ -153,3 +153,21 @@ fn wecom_aes_key() -> String {
 
 
 
+
+fn inbound_request(headers: &[(&str, &str)], body: &[u8]) -> InboundHttp {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        map.append(
+            name.parse::<axum::http::HeaderName>().unwrap(),
+            value.parse::<axum::http::HeaderValue>().unwrap(),
+        );
+    }
+    InboundHttp {
+        method: "POST".into(),
+        headers: map,
+        query: Vec::new(),
+        body: body.to_vec(),
+    }
+}
+
+

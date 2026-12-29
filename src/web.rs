@@ -598,7 +598,7 @@ fn t(k: &str, zh: bool) -> &str {
         "You can set the permissions of the team members here." => {
             "你可以在这里设置团队成员的权限。"
         }
-        "The password must be at least 8 characters" => "密码长度至少 8 位",
+        "The password must be at least 12 characters" => "密码长度至少 12 位",
         // Provider "List models" picker + custom-model dialog (setting.* keys).
         "List models" => "模型列表",
         "All models" => "所有模型",
@@ -790,7 +790,7 @@ fn t(k: &str, zh: bool) -> &str {
         "What do you want to know?" => "你想了解什么？",
         "Change Password" => "修改密码",
         "Current Password" => "当前密码",
-        "New Password (min 6 chars)" => "新密码（至少 6 位）",
+        "New Password (min 12 chars)" => "新密码（至少 12 位）",
         "Update Password" => "更新密码",
         "Chat Channels" => "聊天渠道",
         "MCP Servers" => "MCP 服务器",
@@ -886,6 +886,48 @@ fn t(k: &str, zh: bool) -> &str {
         "Deleting…" => "删除中…",
         "Please enter the secret key" => "请输入密钥",
         "Please enter the public key" => "请输入公钥",
+        // API settings page + API Docs page (v0.130.144 UI audit): copy flow,
+        // generating/retry feedback, localized API docs headings and rows.
+        "API Key" => "API 密钥",
+        "Copy failed" => "复制失败",
+        "Retry" => "重试",
+        "Generating…" => "生成中…",
+        "Base URL" => "基础地址",
+        "Method" => "方法",
+        "Path" => "路径",
+        "Auth & Users" => "认证与用户",
+        "Search & Chat" => "搜索与对话",
+        "OpenAI-Compatible" => "OpenAI 兼容",
+        "Files & Memories" => "文件与记忆",
+        "Agents & System" => "智能体与系统",
+        "31 RESTful endpoints. Full RAG pipeline." => "31 个 RESTful 端点，完整 RAG 流水线。",
+        "Optional RSA password transport public key" => "可选的 RSA 密码传输公钥",
+        "Register (alias: /api/v1/user/register)" => "注册（别名：/api/v1/user/register）",
+        "Delete user / reset password" => "删除用户 / 重置密码",
+        "KB list/create" => "知识库列表/创建",
+        "Update config / delete" => "更新配置 / 删除",
+        "Upload document" => "上传文档",
+        "Get / delete / rename" => "获取 / 删除 / 重命名",
+        "Build knowledge graph" => "构建知识图谱",
+        "Query graph context" => "查询图谱上下文",
+        "Vector/hybrid search" => "向量/混合检索",
+        "RAG chat" => "RAG 对话",
+        "RAG chat (history, SSE)" => "RAG 对话（历史记录，SSE）",
+        "Clear messages" => "清空消息",
+        "Export Markdown" => "导出 Markdown",
+        "Chat (stream + non-stream)" => "对话（流式 + 非流式）",
+        "Embeddings" => "向量嵌入",
+        "Rerank (Jina format)" => "重排（Jina 格式）",
+        "OpenAI model list" => "OpenAI 模型列表",
+        "Get / delete file" => "获取 / 删除文件",
+        "Download file" => "下载文件",
+        "Tenant model selector catalog" => "租户模型选择器目录",
+        "Clear all conversations" => "清空所有会话",
+        "Agents CRUD" => "智能体增删改查",
+        "Run agent" => "运行智能体",
+        "Stats" => "统计信息",
+        "Health check" => "健康检查",
+        "Configured (leave blank to keep)" => "已配置（留空保持不变）",
         "Service" => "服务",
         "Port" => "端口",
         "Nickname" => "昵称",
@@ -1586,7 +1628,7 @@ pub async fn user_setting_profile_page(
         email = t("Email", zh),
         email_desc = t("Once registered, E-mail cannot be changed.", zh),
         password = t("Password", zh),
-    ) + r#"<div class='modal-overlay' id='profileEditDialog' data-testid='profile-edit-dialog' onclick='if(event.target===this)closeProfileEdit()'><div class='modal' style='max-width:440px' role='dialog' aria-modal='true' aria-labelledby='profileEditTitle'><h2 id='profileEditTitle'>Edit Name</h2><div id='profileNameFields'><label class='provider-instance-field'>Username<input id='profileEditName' placeholder='Username' autocomplete='off'><p id='profileEditNameError' class='provider-instance-error'></p></label></div><div id='profileTimezoneFields' hidden><label class='provider-instance-field'>Time Zone<input id='profileEditTimezone' placeholder='Select a timeZone' autocomplete='off' oninput='tzRenderList()'><div id='profileTzList' class='provider-tz-list'></div><p id='profileEditTimezoneError' class='provider-instance-error'></p></label></div><div id='profilePasswordFields' hidden><label class='provider-instance-field'>Current Password<input id='profileCurPw' type='password' autocomplete='current-password'><p id='profileCurPwError' class='provider-instance-error'></p></label><label class='provider-instance-field'>New Password<input id='profileNewPw' type='password' placeholder='At least 8 characters' autocomplete='new-password'><p id='profileNewPwError' class='provider-instance-error'></p></label><label class='provider-instance-field'>Confirm Password<input id='profileConfirmPw' type='password' autocomplete='new-password'><p id='profileConfirmPwError' class='provider-instance-error'></p></label></div><p id='profileEditStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeProfileEdit()'>Cancel</button><button class='btn btn-p' id='profileEditSave' type='button' onclick='saveProfileEdit()'>Save</button></div></div></div><script>var PROFILE_TIMEZONES=(function(){var src=(typeof Intl.supportedValuesOf==='function')?Intl.supportedValuesOf('timeZone'):[];var arr=src.map(function(tz){var dtf=new Intl.DateTimeFormat('en-US',{hourCycle:'h24',timeZone:tz,timeZoneName:'longOffset'});var parts=dtf.formatToParts(new Date());var offsetString=parts[parts.length-1].value;var m=/^GMT([+-])(\d{2}):(\d{2})$/i.exec(offsetString);var sign=m?m[1]:'+';var hours=m?m[2]:'00';var minutes=m?m[3]:'00';return{name:offsetString+' '+tz,id:tz,offset:(sign==='-'?-1:1)*(Number(hours)*60+Number(minutes)),offsetString:offsetString}});arr.sort(function(a,b){return a.offset-b.offset});return arr})();var PROFILE_LOADED={timezone:''};var profileEditType='name';function profileApi(url,options){return fetch(url,options).then(function(response){return response.json()})}async function loadProfile(){var data=await profileApi('/api/v1/user/info');var user=data.data||{};document.getElementById('profileNickname').textContent=user.nickname||'';document.getElementById('profileEmail').textContent=user.email||'';var storedTz=user.timezone||'';PROFILE_LOADED.timezone=storedTz;document.getElementById('profileTimezone').textContent=(PROFILE_TIMEZONES.find(function(tz){return tz.name===storedTz})||{}).name||'';profileAvatarSet(user.avatar||'',user.nickname||'')}
+    ) + r#"<div class='modal-overlay' id='profileEditDialog' data-testid='profile-edit-dialog' onclick='if(event.target===this)closeProfileEdit()'><div class='modal' style='max-width:440px' role='dialog' aria-modal='true' aria-labelledby='profileEditTitle'><h2 id='profileEditTitle'>Edit Name</h2><div id='profileNameFields'><label class='provider-instance-field'>Username<input id='profileEditName' placeholder='Username' autocomplete='off'><p id='profileEditNameError' class='provider-instance-error'></p></label></div><div id='profileTimezoneFields' hidden><label class='provider-instance-field'>Time Zone<input id='profileEditTimezone' placeholder='Select a timeZone' autocomplete='off' oninput='tzRenderList()'><div id='profileTzList' class='provider-tz-list'></div><p id='profileEditTimezoneError' class='provider-instance-error'></p></label></div><div id='profilePasswordFields' hidden><label class='provider-instance-field'>Current Password<input id='profileCurPw' type='password' autocomplete='current-password'><p id='profileCurPwError' class='provider-instance-error'></p></label><label class='provider-instance-field'>New Password<input id='profileNewPw' type='password' placeholder='At least 12 characters' autocomplete='new-password'><p id='profileNewPwError' class='provider-instance-error'></p></label><label class='provider-instance-field'>Confirm Password<input id='profileConfirmPw' type='password' autocomplete='new-password'><p id='profileConfirmPwError' class='provider-instance-error'></p></label></div><p id='profileEditStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeProfileEdit()'>Cancel</button><button class='btn btn-p' id='profileEditSave' type='button' onclick='saveProfileEdit()'>Save</button></div></div></div><script>var PROFILE_TIMEZONES=(function(){var src=(typeof Intl.supportedValuesOf==='function')?Intl.supportedValuesOf('timeZone'):[];var arr=src.map(function(tz){var dtf=new Intl.DateTimeFormat('en-US',{hourCycle:'h24',timeZone:tz,timeZoneName:'longOffset'});var parts=dtf.formatToParts(new Date());var offsetString=parts[parts.length-1].value;var m=/^GMT([+-])(\d{2}):(\d{2})$/i.exec(offsetString);var sign=m?m[1]:'+';var hours=m?m[2]:'00';var minutes=m?m[3]:'00';return{name:offsetString+' '+tz,id:tz,offset:(sign==='-'?-1:1)*(Number(hours)*60+Number(minutes)),offsetString:offsetString}});arr.sort(function(a,b){return a.offset-b.offset});return arr})();var PROFILE_LOADED={timezone:''};var profileEditType='name';function profileApi(url,options){return fetch(url,options).then(function(response){return response.json()})}async function loadProfile(){var data=await profileApi('/api/v1/user/info');var user=data.data||{};document.getElementById('profileNickname').textContent=user.nickname||'';document.getElementById('profileEmail').textContent=user.email||'';var storedTz=user.timezone||'';PROFILE_LOADED.timezone=storedTz;document.getElementById('profileTimezone').textContent=(PROFILE_TIMEZONES.find(function(tz){return tz.name===storedTz})||{}).name||'';profileAvatarSet(user.avatar||'',user.nickname||'')}
 function profileAvatarSet(avatar,nickname){var preview=document.getElementById('profileAvatarPreview');var add=document.getElementById('profileAvatarAdd');var img=document.getElementById('profileAvatar');var fallback=document.getElementById('profileAvatarFallback');if(avatar){img.src=avatar;img.hidden=false;if(preview)preview.hidden=false;if(add)add.hidden=true;fallback.hidden=true}else{img.removeAttribute('src');img.hidden=true;if(preview)preview.hidden=true;if(add)add.hidden=false;fallback.hidden=false;fallback.textContent=String(nickname||'A').charAt(0).toUpperCase()}}function openProfileEdit(type){profileEditType=type;var titles={name:'Edit Name',timezone:'Edit Time Zone',password:'Edit Password'};document.getElementById('profileEditTitle').textContent=titles[type]||'Edit';document.getElementById('profileNameFields').hidden=type!=='name';document.getElementById('profileTimezoneFields').hidden=type!=='timezone';document.getElementById('profilePasswordFields').hidden=type!=='password';['profileEditNameError','profileEditTimezoneError','profileCurPwError','profileNewPwError','profileConfirmPwError'].forEach(function(id){document.getElementById(id).textContent=''});document.getElementById('profileEditStatus').textContent='';if(type==='name'){document.getElementById('profileEditName').value=document.getElementById('profileNickname').textContent}if(type==='timezone'){var tzInput=document.getElementById('profileEditTimezone');tzInput.value=PROFILE_LOADED.timezone;tzRenderList()}if(type==='password'){['profileCurPw','profileNewPw','profileConfirmPw'].forEach(function(id){document.getElementById(id).value=''})}document.getElementById('profileEditDialog').classList.add('show')}function closeProfileEdit(){document.getElementById('profileEditDialog').classList.remove('show');document.getElementById('profileTzList').replaceChildren()}function tzRenderList(){var input=document.getElementById('profileEditTimezone');var q=input.value.trim().toLowerCase();var list=document.getElementById('profileTzList');list.replaceChildren();PROFILE_TIMEZONES.forEach(function(tz){if(q&&tz.name.toLowerCase().indexOf(q)<0)return;var item=document.createElement('div');item.textContent=tz.name;item.onclick=function(){input.value=tz.name;list.replaceChildren()};list.appendChild(item)})}async function saveProfileEdit(){var status=document.getElementById('profileEditStatus');var payload={};if(profileEditType==='name'){var name=document.getElementById('profileEditName').value.trim();if(!name){document.getElementById('profileEditNameError').textContent=PROFILE_LABELS.nameRequired;return}if(name.length>100){document.getElementById('profileEditNameError').textContent=PROFILE_LABELS.nameMax;return}if(!PROFILE_NAME_PATTERN.test(name)){document.getElementById('profileEditNameError').textContent=PROFILE_LABELS.nameCharset;return}payload={nickname:name}}else if(profileEditType==='timezone'){var tzValue=document.getElementById('profileEditTimezone').value.trim();if(!tzValue){document.getElementById('profileEditTimezoneError').textContent=PROFILE_LABELS.timezoneRequired;return}payload={timezone:tzValue}}else{var current=document.getElementById('profileCurPw').value;var next=document.getElementById('profileNewPw').value;var confirm=document.getElementById('profileConfirmPw').value;var valid=true;if(!current){document.getElementById('profileCurPwError').textContent=PROFILE_LABELS.oldPasswordRequired;valid=false}if(next.length<8){document.getElementById('profileNewPwError').textContent=PROFILE_LABELS.passwordLength;valid=false}if(next!==confirm){document.getElementById('profileConfirmPwError').textContent=PROFILE_LABELS.confirmPasswordMessage;valid=false}if(!valid)return;payload={password:current,new_password:next}}var button=document.getElementById('profileEditSave');button.disabled=true;status.textContent=MCP_ZH?'保存中…':'Saving…';try{var data=await profileApi('/api/v1/users/me',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(data.code!==0)throw new Error(data.message||('HTTP '+data.code));if(profileEditType==='password'){localStorage.removeItem('rayrag_token');document.cookie='rayrag_token=; path=/; max-age=0';location.href='/login';return}closeProfileEdit();loadProfile()}catch(error){status.textContent=error.message}finally{button.disabled=false}}
 var PROFILE_NAME_PATTERN=/^[\p{L}\p{N} ._'-]+$/u;
 var PROFILE_AVATAR_EXT=/\.(jpg|jpeg|png|webp|bmp)$/i;
@@ -1638,9 +1680,14 @@ pub async fn user_setting_api_page(
 ) -> impl IntoResponse {
     let zh = detect_lang(req.headers());
     let api_labels = serde_json::json!({
-        "key": t("Key", zh),
+        "key": t("API Key", zh),
         "created": t("Created", zh),
         "delete": t("Delete", zh),
+        "copy": t("Copy", zh),
+        "copied": t("Copied", zh),
+        "copyFailed": t("Copy failed", zh),
+        "retry": t("Retry", zh),
+        "generating": t("Generating…", zh),
         "noKeys": t("No API keys yet.", zh),
         "loadFailed": t("Load failed", zh),
         "generated": t("Generated", zh),
@@ -1651,10 +1698,13 @@ pub async fn user_setting_api_page(
         "deleteFailed": t("Delete failed", zh),
         "secretRequired": t("Please enter the secret key", zh),
         "publicRequired": t("Please enter the public key", zh),
+        "secretPlaceholder": t("Please enter the secret key", zh),
+        "publicPlaceholder": t("Please enter the public key", zh),
+        "configuredKeep": t("Configured (leave blank to keep)", zh),
         "saving": t("Saving…", zh),
         "deleting": t("Deleting…", zh),
     });
-    let body = r#"<h1>API</h1><div class='card' data-testid='api-endpoint-card'><h2>@API_ENDPOINT@</h2><p class='user-setting-description'>@API_ENDPOINT_DESC@</p><p><code id='settingApiBase' data-testid='api-base-url'>/api/v1</code></p><p><a id='settingApiDocs' data-testid='api-docs-link' href='/api-docs' target='_blank' rel='noopener noreferrer'>@API_DOCS@</a></p></div><div class='card'><h2>@API_KEY@</h2><p class='user-setting-description'>@API_KEY_DESC@</p><button type='button' class='btn btn-p' onclick='generateSettingKey()'>@GENERATE@</button><p id='settingKeyStatus' class='provider-instance-status' aria-live='polite' style='margin-top:8px'></p><div id='settingApiKeyList' class='user-setting-table-wrap' aria-live='polite'>@LOADING@</div></div><div class='card' data-testid='langfuse-card'><div class='user-setting-card-head'><h2>Langfuse</h2><div class='user-setting-actions'><a id='langfuseView' class='btn btn-o btn-sm' target='_blank' rel='noopener noreferrer' hidden>@VIEW@</a><button type='button' class='btn btn-p btn-sm' onclick='openLangfuseDialog()'>@CONFIGURATION@</button></div></div><p class='user-setting-description'>@LANGFUSE_DESC@</p></div><div class='modal-overlay' id='langfuseDialog' data-testid='langfuse-config-dialog' onclick='if(event.target===this)closeLangfuseDialog()'><div class='modal' style='max-width:520px' role='dialog' aria-modal='true' aria-labelledby='langfuseDialogTitle'><h2 id='langfuseDialogTitle'>@CONFIGURATION_LANGFUSE@</h2><label class='provider-instance-field'>@SECRET_KEY@<input id='lfSecret' type='password' placeholder='@SECRET_PLACEHOLDER@' autocomplete='new-password'></label><p id='lfSecretError' class='provider-instance-error'></p><label class='provider-instance-field'>@PUBLIC_KEY@<input id='lfPublic' type='password' placeholder='@PUBLIC_PLACEHOLDER@' autocomplete='new-password'></label><p id='lfPublicError' class='provider-instance-error'></p><label class='provider-instance-field'>@HOST@<input id='lfHost' placeholder='https://cloud.langfuse.com' autocomplete='off'></label><p id='lfHostError' class='provider-instance-error'></p><p id='lfStatus' class='provider-instance-status' aria-live='polite'></p><div class='langfuse-dialog-footer'><a class='langfuse-docs-link' href='https://langfuse.com/docs' target='_blank' rel='noopener noreferrer'>@VIEW_DOCS@</a><div class='provider-instance-actions'><button class='btn btn-d' id='lfDelete' type='button' onclick='confirmDeleteLangfuse()'>@DELETE@</button><button class='btn btn-o' type='button' onclick='closeLangfuseDialog()'>@CANCEL@</button><button class='btn btn-p' id='lfSave' type='button' onclick='saveLangfuse()'>@SAVE@</button></div></div></div></div><div class='modal-overlay' id='langfuseDeleteDialog' data-testid='langfuse-delete-dialog' onclick='if(event.target===this)closeLangfuseDeleteDialog()'><div class='modal' style='max-width:440px' role='alertdialog' aria-modal='true' aria-labelledby='langfuseDeleteTitle'><h2 id='langfuseDeleteTitle'>@DELETE_LANGFUSE_TITLE@</h2><p id='langfuseDeleteText' class='user-setting-description'>@DELETE_LANGFUSE_DESC@</p><p id='lfDeleteStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeLangfuseDeleteDialog()'>@CANCEL@</button><button class='btn btn-d' id='lfDeleteOk' type='button' onclick='deleteLangfuse()'>@DELETE@</button></div></div></div><div class='modal-overlay' id='settingKeyDeleteDialog' data-testid='api-key-delete-dialog' onclick='if(event.target===this)closeSettingKeyDelete()'><div class='modal' style='max-width:440px' role='alertdialog' aria-modal='true' aria-labelledby='settingKeyDeleteTitle'><h2 id='settingKeyDeleteTitle'>@DELETE_API_KEY_TITLE@</h2><p id='settingKeyDeleteText' class='user-setting-description'></p><p id='settingKeyDeleteStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeSettingKeyDelete()'>@CANCEL@</button><button class='btn btn-d' id='settingKeyDeleteOk' data-testid='api-key-delete-confirm' type='button' onclick='deleteSettingKeyConfirm()'>@DELETE@</button></div></div></div><script>var API_L=@API_LABELS@;function settingShowEndpoint(){var origin=window.location.origin;var base=document.getElementById('settingApiBase');if(base)base.textContent=origin+'/api/v1';var docs=document.getElementById('settingApiDocs');if(docs)docs.href=origin+'/api-docs';}settingShowEndpoint();function settingApiCall(url,options){return fetch(url,options).then(function(r){return r.json()})}function loadSettingKeys(){settingApiCall('/api/v1/system/api_keys').then(function(d){var list=document.getElementById('settingApiKeyList');list.replaceChildren();var keys=d.data||[];if(!keys.length){var empty=document.createElement('p');empty.className='user-setting-description';empty.textContent=API_L.noKeys;list.appendChild(empty);return}var table=document.createElement('table');var head=document.createElement('thead');head.innerHTML='<tr><th>'+API_L.key+'</th><th>'+API_L.created+'</th><th></th></tr>';table.appendChild(head);var tbody=document.createElement('tbody');keys.forEach(function(k){var row=document.createElement('tr');var key=document.createElement('td');key.className='co';key.textContent=k.token;var created=document.createElement('td');created.textContent=k.create_date||'';var action=document.createElement('td');var button=document.createElement('button');button.type='button';button.className='btn btn-d btn-sm';button.textContent=API_L.delete;button.addEventListener('click',function(){deleteSettingKey(k.token)});action.appendChild(button);row.append(key,created,action);tbody.appendChild(row)});table.appendChild(tbody);list.appendChild(table)}).catch(function(error){settingKeyStatus((error&&error.message)||API_L.loadFailed,true)})}function settingKeyStatus(text,error){var status=document.getElementById('settingKeyStatus');if(!status)return;status.textContent=text||'';status.style.color=error?'var(--d)':'var(--tm)'}function generateSettingKey(){settingApiCall('/api/v1/system/api_keys',{method:'POST'}).then(function(d){if(d.code===0){settingKeyStatus(API_L.generated,false);loadSettingKeys()}else{settingKeyStatus(d.message||API_L.generateFailed,true)}}).catch(function(error){settingKeyStatus((error&&error.message)||API_L.generateFailed,true)})}function deleteSettingKey(key){window.__settingKeyToDelete=key;var text=document.getElementById('settingKeyDeleteText');var status=document.getElementById('settingKeyDeleteStatus');if(text)text.textContent=API_L.deleteKeyPrefix+key+API_L.deleteKeySuffix;if(status)status.textContent='';var dialog=document.getElementById('settingKeyDeleteDialog');if(dialog)dialog.classList.add('show')}function closeSettingKeyDelete(){var dialog=document.getElementById('settingKeyDeleteDialog');if(dialog)dialog.classList.remove('show')}function deleteSettingKeyConfirm(){var key=window.__settingKeyToDelete;var status=document.getElementById('settingKeyDeleteStatus');if(!key)return;settingApiCall('/api/v1/system/api_keys/'+encodeURIComponent(key),{method:'DELETE'}).then(function(d){if(d.code===0){closeSettingKeyDelete();window.__settingKeyToDelete=null;settingKeyStatus(API_L.deleted,false);loadSettingKeys()}else if(status){status.textContent=d.message||API_L.deleteFailed;status.style.color='var(--d)'}}).catch(function(error){if(status){status.textContent=(error&&error.message)||API_L.deleteFailed;status.style.color='var(--d)'}})}function langfuseStatus(text,error){var status=document.getElementById('lfStatus');status.textContent=text||'';status.style.color=error?'var(--d)':'var(--tm)'}function langfuseViewUrl(config){var host=(config&&config.host||'').replace(/\/+$/,'');if(!host||host==='https://cloud.langfuse.com')return 'https://cloud.langfuse.com/project/'+(config&&config.project_id||'');return host+'/project/'+(config&&config.project_id||'')}function loadLangfuse(){settingApiCall('/api/v1/langfuse/api-key').then(function(d){var view=document.getElementById('langfuseView');var config=d.data;if(!config){view.hidden=true;view.removeAttribute('href');return}view.href=langfuseViewUrl(config);view.hidden=false}).catch(function(){document.getElementById('langfuseView').hidden=true})}function openLangfuseDialog(){['lfSecret','lfPublic','lfHost'].forEach(function(id){document.getElementById(id).value=''});['lfSecretError','lfPublicError','lfHostError'].forEach(function(id){document.getElementById(id).textContent=''});langfuseStatus('',false);document.getElementById('lfDelete').hidden=true;settingApiCall('/api/v1/langfuse/api-key').then(function(d){if(d.data){document.getElementById('lfSecret').value=d.data.secret_key||'';document.getElementById('lfPublic').value=d.data.public_key||'';document.getElementById('lfHost').value=d.data.host||'';document.getElementById('lfDelete').hidden=false}}).catch(function(){});document.getElementById('langfuseDialog').classList.add('show')}function closeLangfuseDialog(){document.getElementById('langfuseDialog').classList.remove('show')}function saveLangfuse(){['lfSecretError','lfPublicError','lfHostError'].forEach(function(id){document.getElementById(id).textContent=''});var valid=true;if(!document.getElementById('lfSecret').value.trim()){document.getElementById('lfSecretError').textContent=API_L.secretRequired;valid=false}if(!document.getElementById('lfPublic').value.trim()){document.getElementById('lfPublicError').textContent=API_L.publicRequired;valid=false}if(!valid)return;var button=document.getElementById('lfSave');button.disabled=true;langfuseStatus(API_L.saving,false);settingApiCall('/api/v1/langfuse/api-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret_key:document.getElementById('lfSecret').value,public_key:document.getElementById('lfPublic').value,host:document.getElementById('lfHost').value.trim()})}).then(function(d){if(d.code!==0)throw new Error(d.message||('HTTP '+d.code));closeLangfuseDialog();loadLangfuse()}).catch(function(error){langfuseStatus(error.message,true)}).finally(function(){button.disabled=false})}function confirmDeleteLangfuse(){closeLangfuseDialog();document.getElementById('lfDeleteStatus').textContent='';document.getElementById('langfuseDeleteDialog').classList.add('show')}function closeLangfuseDeleteDialog(){document.getElementById('langfuseDeleteDialog').classList.remove('show')}function deleteLangfuse(){var button=document.getElementById('lfDeleteOk');button.disabled=true;document.getElementById('lfDeleteStatus').textContent=API_L.deleting;settingApiCall('/api/v1/langfuse/api-key',{method:'DELETE'}).then(function(d){if(d.code!==0)throw new Error(d.message||('HTTP '+d.code));closeLangfuseDeleteDialog();loadLangfuse()}).catch(function(error){document.getElementById('lfDeleteStatus').textContent=error.message}).finally(function(){button.disabled=false})}loadSettingKeys();loadLangfuse()</script>"#;
+    let body = r#"<h1>API</h1><div class='card' data-testid='api-endpoint-card'><h2>@API_ENDPOINT@</h2><p class='user-setting-description'>@API_ENDPOINT_DESC@</p><p><code id='settingApiBase' data-testid='api-base-url'>/api/v1</code></p><p><a id='settingApiDocs' data-testid='api-docs-link' href='/api-docs' target='_blank' rel='noopener noreferrer'>@API_DOCS@</a></p></div><div class='card'><h2>@API_KEY@</h2><p class='user-setting-description'>@API_KEY_DESC@</p><button type='button' class='btn btn-p' id='settingKeyGenerate' data-testid='api-key-generate' onclick='generateSettingKey()'>@GENERATE@</button><p id='settingKeyStatus' class='provider-instance-status' aria-live='polite' style='margin-top:8px'></p><div id='settingApiKeyList' data-testid='api-key-list' class='user-setting-table-wrap' aria-live='polite'>@LOADING@</div></div><div class='card' data-testid='langfuse-card'><div class='user-setting-card-head'><h2>Langfuse</h2><div class='user-setting-actions'><a id='langfuseView' class='btn btn-o btn-sm' target='_blank' rel='noopener noreferrer' hidden>@VIEW@</a><button type='button' class='btn btn-p btn-sm' onclick='openLangfuseDialog()'>@CONFIGURATION@</button></div></div><p class='user-setting-description'>@LANGFUSE_DESC@</p></div><div class='modal-overlay' id='langfuseDialog' data-testid='langfuse-config-dialog' onclick='if(event.target===this)closeLangfuseDialog()'><div class='modal' style='max-width:520px' role='dialog' aria-modal='true' aria-labelledby='langfuseDialogTitle'><h2 id='langfuseDialogTitle'>@CONFIGURATION_LANGFUSE@</h2><label class='provider-instance-field'>@SECRET_KEY@<input id='lfSecret' type='password' placeholder='@SECRET_PLACEHOLDER@' autocomplete='new-password'></label><p id='lfSecretError' class='provider-instance-error'></p><label class='provider-instance-field'>@PUBLIC_KEY@<input id='lfPublic' type='password' placeholder='@PUBLIC_PLACEHOLDER@' autocomplete='new-password'></label><p id='lfPublicError' class='provider-instance-error'></p><label class='provider-instance-field'>@HOST@<input id='lfHost' placeholder='https://cloud.langfuse.com' autocomplete='off'></label><p id='lfHostError' class='provider-instance-error'></p><p id='lfStatus' class='provider-instance-status' aria-live='polite'></p><div class='langfuse-dialog-footer'><a class='langfuse-docs-link' href='https://langfuse.com/docs' target='_blank' rel='noopener noreferrer'>@VIEW_DOCS@</a><div class='provider-instance-actions'><button class='btn btn-d' id='lfDelete' type='button' onclick='confirmDeleteLangfuse()'>@DELETE@</button><button class='btn btn-o' type='button' onclick='closeLangfuseDialog()'>@CANCEL@</button><button class='btn btn-p' id='lfSave' type='button' onclick='saveLangfuse()'>@SAVE@</button></div></div></div></div><div class='modal-overlay' id='langfuseDeleteDialog' data-testid='langfuse-delete-dialog' onclick='if(event.target===this)closeLangfuseDeleteDialog()'><div class='modal' style='max-width:440px' role='alertdialog' aria-modal='true' aria-labelledby='langfuseDeleteTitle'><h2 id='langfuseDeleteTitle'>@DELETE_LANGFUSE_TITLE@</h2><p id='langfuseDeleteText' class='user-setting-description'>@DELETE_LANGFUSE_DESC@</p><p id='lfDeleteStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeLangfuseDeleteDialog()'>@CANCEL@</button><button class='btn btn-d' id='lfDeleteOk' type='button' onclick='deleteLangfuse()'>@DELETE@</button></div></div></div><div class='modal-overlay' id='settingKeyDeleteDialog' data-testid='api-key-delete-dialog' onclick='if(event.target===this)closeSettingKeyDelete()'><div class='modal' style='max-width:440px' role='alertdialog' aria-modal='true' aria-labelledby='settingKeyDeleteTitle' aria-describedby='settingKeyDeleteText'><h2 id='settingKeyDeleteTitle'>@DELETE_API_KEY_TITLE@</h2><p id='settingKeyDeleteText' class='user-setting-description'></p><p id='settingKeyDeleteStatus' class='provider-instance-status' aria-live='polite'></p><div class='provider-instance-actions'><button class='btn btn-o' type='button' onclick='closeSettingKeyDelete()'>@CANCEL@</button><button class='btn btn-d' id='settingKeyDeleteOk' data-testid='api-key-delete-confirm' type='button' onclick='deleteSettingKeyConfirm()'>@DELETE@</button></div></div></div><script>var API_L=@API_LABELS@;function settingShowEndpoint(){var origin=window.location.origin;var base=document.getElementById('settingApiBase');if(base)base.textContent=origin+'/api/v1';var docs=document.getElementById('settingApiDocs');if(docs)docs.href=origin+'/api-docs';}settingShowEndpoint();function settingApiCall(url,options){return fetch(url,options).then(function(r){return r.json()})}function settingMaskKey(key){var value=String(key||'');if(value.length<=12)return value;return value.slice(0,8)+'…'+value.slice(-4)}function settingCopyFallback(text,report){try{var field=document.createElement('textarea');field.value=text;field.setAttribute('readonly','');field.style.position='fixed';field.style.top='-1000px';field.style.opacity='0';document.body.appendChild(field);field.select();var copied=document.execCommand('copy');document.body.removeChild(field);report(!!copied)}catch(error){report(false)}}function settingCopyText(text,button){function report(ok){settingKeyStatus(ok?API_L.copied:API_L.copyFailed,!ok);if(button){button.textContent=ok?API_L.copied:API_L.copyFailed;setTimeout(function(){button.textContent=API_L.copy},1500)}}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){report(true)}).catch(function(){settingCopyFallback(text,report)});return}settingCopyFallback(text,report)}function settingRenderLoadError(message){var list=document.getElementById('settingApiKeyList');if(!list)return;list.replaceChildren();var note=document.createElement('p');note.className='user-setting-description';note.setAttribute('role','alert');note.style.color='var(--d)';note.textContent=message||API_L.loadFailed;list.appendChild(note);var retry=document.createElement('button');retry.type='button';retry.className='btn btn-o btn-sm';retry.textContent=API_L.retry;retry.addEventListener('click',function(){loadSettingKeys()});list.appendChild(retry)}function loadSettingKeys(){settingApiCall('/api/v1/system/api_keys').then(function(d){if(!d||d.code!==0)throw new Error((d&&d.message)||API_L.loadFailed);var list=document.getElementById('settingApiKeyList');list.replaceChildren();var keys=Array.isArray(d.data)?d.data:[];if(!keys.length){var empty=document.createElement('p');empty.className='user-setting-description';empty.textContent=API_L.noKeys;list.appendChild(empty);return}var table=document.createElement('table');var head=document.createElement('thead');head.innerHTML='<tr><th>'+API_L.key+'</th><th>'+API_L.created+'</th><th></th></tr>';table.appendChild(head);var tbody=document.createElement('tbody');keys.forEach(function(k){var row=document.createElement('tr');row.dataset.testid='api-key-row';var key=document.createElement('td');key.className='co';key.textContent=k.token;var created=document.createElement('td');created.textContent=k.create_date||'';var action=document.createElement('td');action.className='user-setting-key-actions';var copy=document.createElement('button');copy.type='button';copy.className='btn btn-o btn-sm';copy.textContent=API_L.copy;copy.setAttribute('aria-label',API_L.copy+' '+settingMaskKey(k.token));copy.addEventListener('click',function(){settingCopyText(k.token,copy)});action.appendChild(copy);var button=document.createElement('button');button.type='button';button.className='btn btn-d btn-sm';button.textContent=API_L.delete;button.addEventListener('click',function(){deleteSettingKey(k.token)});action.appendChild(button);row.append(key,created,action);tbody.appendChild(row)});table.appendChild(tbody);list.appendChild(table)}).catch(function(error){var message=(error&&error.message)||API_L.loadFailed;settingRenderLoadError(message);settingKeyStatus(message,true)})}function settingKeyStatus(text,error){var status=document.getElementById('settingKeyStatus');if(!status)return;status.textContent=text||'';status.style.color=error?'var(--d)':'var(--tm)'}function generateSettingKey(){var button=document.getElementById('settingKeyGenerate');if(button&&button.disabled)return;if(button)button.disabled=true;settingKeyStatus(API_L.generating,false);settingApiCall('/api/v1/system/api_keys',{method:'POST'}).then(function(d){if(!d||d.code!==0)throw new Error((d&&d.message)||API_L.generateFailed);settingKeyStatus(API_L.generated,false);loadSettingKeys()}).catch(function(error){settingKeyStatus((error&&error.message)||API_L.generateFailed,true)}).finally(function(){if(button)button.disabled=false})}function deleteSettingKey(key){window.__settingKeyToDelete=key;window.__settingKeyDeleteFocus=document.activeElement;var text=document.getElementById('settingKeyDeleteText');var status=document.getElementById('settingKeyDeleteStatus');if(text)text.textContent=API_L.deleteKeyPrefix+settingMaskKey(key)+API_L.deleteKeySuffix;if(status){status.textContent='';status.style.color='var(--tm)'}var dialog=document.getElementById('settingKeyDeleteDialog');if(dialog){dialog.classList.add('show');var cancel=dialog.querySelector('.btn-o');if(cancel)cancel.focus()}}function closeSettingKeyDelete(){var dialog=document.getElementById('settingKeyDeleteDialog');if(dialog)dialog.classList.remove('show');window.__settingKeyToDelete=null;var focus=window.__settingKeyDeleteFocus;window.__settingKeyDeleteFocus=null;if(focus&&typeof focus.focus==='function'&&document.contains(focus)){try{focus.focus()}catch(error){}}}function deleteSettingKeyConfirm(){var key=window.__settingKeyToDelete;var status=document.getElementById('settingKeyDeleteStatus');if(!key)return;var button=document.getElementById('settingKeyDeleteOk');if(button){if(button.disabled)return;button.disabled=true}if(status){status.textContent=API_L.deleting;status.style.color='var(--tm)'}settingApiCall('/api/v1/system/api_keys/'+encodeURIComponent(key),{method:'DELETE'}).then(function(d){if(d.code===0){closeSettingKeyDelete();settingKeyStatus(API_L.deleted,false);loadSettingKeys()}else if(status){status.textContent=d.message||API_L.deleteFailed;status.style.color='var(--d)'}}).catch(function(error){if(status){status.textContent=(error&&error.message)||API_L.deleteFailed;status.style.color='var(--d)'}}).finally(function(){if(button)button.disabled=false})}document.addEventListener('keydown',function(event){if(event.key!=='Escape')return;var dialog=document.getElementById('settingKeyDeleteDialog');if(dialog&&dialog.classList.contains('show'))closeSettingKeyDelete()});function langfuseStatus(text,error){var status=document.getElementById('lfStatus');status.textContent=text||'';status.style.color=error?'var(--d)':'var(--tm)'}function langfuseViewUrl(config){var host=(config&&config.host||'').replace(/\/+$/,'');if(!host||host==='https://cloud.langfuse.com')return 'https://cloud.langfuse.com/project/'+(config&&config.project_id||'');return host+'/project/'+(config&&config.project_id||'')}function loadLangfuse(){settingApiCall('/api/v1/langfuse/api-key').then(function(d){var view=document.getElementById('langfuseView');var config=d.data;if(!config){view.hidden=true;view.removeAttribute('href');return}view.href=langfuseViewUrl(config);view.hidden=false}).catch(function(){document.getElementById('langfuseView').hidden=true})}var LANG_CFG=null;function langfuseApplyConfig(config){LANG_CFG=config||null;var secret=document.getElementById('lfSecret');var pub=document.getElementById('lfPublic');var secretFlag=config&&config.secret_key_configured;var publicFlag=config&&config.public_key_configured;var secretConfigured=typeof secretFlag==='boolean'?secretFlag:!!(config&&(config.secret_key_masked||config.secret_key));var publicConfigured=typeof publicFlag==='boolean'?publicFlag:!!(config&&(config.public_key_masked||config.public_key));var secretMasked=config?(config.secret_key_masked||(config.secret_key?settingMaskKey(config.secret_key):'********')):'';var publicMasked=config?(config.public_key_masked||(config.public_key?settingMaskKey(config.public_key):'********')):'';secret.placeholder=secretConfigured?API_L.configuredKeep+' '+secretMasked:API_L.secretPlaceholder;pub.placeholder=publicConfigured?API_L.configuredKeep+' '+publicMasked:API_L.publicPlaceholder;secret.setAttribute('data-configured',secretConfigured?'true':'false');pub.setAttribute('data-configured',publicConfigured?'true':'false')}function openLangfuseDialog(){['lfSecret','lfPublic','lfHost'].forEach(function(id){document.getElementById(id).value=''});var secret=document.getElementById('lfSecret');var pub=document.getElementById('lfPublic');secret.placeholder=API_L.secretPlaceholder;pub.placeholder=API_L.publicPlaceholder;['lfSecretError','lfPublicError','lfHostError'].forEach(function(id){document.getElementById(id).textContent=''});langfuseStatus('',false);document.getElementById('lfDelete').hidden=true;langfuseApplyConfig(null);var save=document.getElementById('lfSave');if(save)save.disabled=true;document.getElementById('langfuseDialog').classList.add('show');settingApiCall('/api/v1/langfuse/api-key').then(function(d){if(!d||d.code!==0)throw new Error((d&&d.message)||API_L.loadFailed);var config=d.data||null;langfuseApplyConfig(config);if(config){document.getElementById('lfHost').value=config.host||'';document.getElementById('lfDelete').hidden=false}if(save)save.disabled=false}).catch(function(error){langfuseApplyConfig(null);langfuseStatus((error&&error.message)||API_L.loadFailed,true)})}function closeLangfuseDialog(){document.getElementById('langfuseDialog').classList.remove('show')}function saveLangfuse(){['lfSecretError','lfPublicError','lfHostError'].forEach(function(id){document.getElementById(id).textContent=''});var secret=document.getElementById('lfSecret');var pub=document.getElementById('lfPublic');var secretConfigured=secret.getAttribute('data-configured')==='true';var publicConfigured=pub.getAttribute('data-configured')==='true';var valid=true;if(!secretConfigured&&!secret.value.trim()){document.getElementById('lfSecretError').textContent=API_L.secretRequired;valid=false}if(!publicConfigured&&!pub.value.trim()){document.getElementById('lfPublicError').textContent=API_L.publicRequired;valid=false}if(!valid)return;var button=document.getElementById('lfSave');if(button){if(button.disabled)return;button.disabled=true}langfuseStatus(API_L.saving,false);settingApiCall('/api/v1/langfuse/api-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret_key:secret.value.trim(),public_key:pub.value.trim(),host:document.getElementById('lfHost').value.trim()})}).then(function(d){if(!d||d.code!==0)throw new Error((d&&d.message)||API_L.loadFailed);closeLangfuseDialog();loadLangfuse()}).catch(function(error){langfuseStatus(error.message,true)}).finally(function(){if(button)button.disabled=false})}function confirmDeleteLangfuse(){closeLangfuseDialog();document.getElementById('lfDeleteStatus').textContent='';document.getElementById('langfuseDeleteDialog').classList.add('show')}function closeLangfuseDeleteDialog(){document.getElementById('langfuseDeleteDialog').classList.remove('show')}function deleteLangfuse(){var button=document.getElementById('lfDeleteOk');button.disabled=true;document.getElementById('lfDeleteStatus').textContent=API_L.deleting;settingApiCall('/api/v1/langfuse/api-key',{method:'DELETE'}).then(function(d){if(d.code!==0)throw new Error(d.message||('HTTP '+d.code));closeLangfuseDeleteDialog();loadLangfuse()}).catch(function(error){document.getElementById('lfDeleteStatus').textContent=error.message}).finally(function(){button.disabled=false})}loadSettingKeys();loadLangfuse()</script>"#;
     let body = body
         .replace("@API_ENDPOINT@", &html_escape(t("API endpoint", zh)))
         .replace(
@@ -13159,7 +13209,7 @@ pub async fn settings_page(
     b.push_str("</h2><div style='display:grid;gap:8px;max-width:360px'><input id='curPw' type='password' placeholder='");
     b.push_str(t("Current Password", zh));
     b.push_str("'><input id='newPw' type='password' placeholder='");
-    b.push_str(t("New Password (min 6 chars)", zh));
+    b.push_str(t("New Password (min 12 chars)", zh));
     b.push_str("'><button class='btn btn-p' onclick='changePw()'>");
     b.push_str(t("Update Password", zh));
     b.push_str("</button><p id='pwMsg' style='font-size:12px;color:var(--tm)'></p></div></div>");
@@ -13232,10 +13282,175 @@ pub async fn settings_page(
 
 pub async fn api_docs(req: axum::http::Request<axum::body::Body>) -> impl IntoResponse {
     let zh = detect_lang(req.headers());
-    let b = "<h1>API Docs</h1><div class='card'><p style='color:var(--t2)'>45+ RESTful endpoints. Full RAG pipeline.</p><h3 style='margin-top:16px'>Auth & Users</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>GET</td><td class='co'>/api/v1/system/password-public-key</td><td>Optional RSA password transport public key</td></tr><tr><td>POST</td><td class='co'>/api/v1/auth/login</td><td>Login</td></tr><tr><td>POST</td><td class='co'>/api/v1/users</td><td>Register (alias: /api/v1/user/register)</td></tr><tr><td>PATCH</td><td class='co'>/api/v1/user/password</td><td>Change password</td></tr><tr><td>DELETE/PATCH</td><td class='co'>/api/v1/admin/users/{id}</td><td>Delete user / reset password</td></tr></table><h3>Knowledge Bases</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>GET/POST</td><td class='co'>/api/v1/datasets</td><td>KB list/create</td></tr><tr><td>PUT/DELETE</td><td class='co'>/api/v1/datasets/{id}</td><td>Update config / delete</td></tr><tr><td>POST</td><td class='co'>/api/v1/datasets/{id}/documents</td><td>Upload document</td></tr><tr><td>GET/DELETE/PATCH</td><td class='co'>/api/v1/datasets/{id}/documents/{did}</td><td>Get / delete / rename</td></tr><tr><td>POST</td><td class='co'>/api/v1/datasets/{id}/documents/{did}/reparse</td><td>Reparse</td></tr><tr><td>POST</td><td class='co'>/api/v1/datasets/{id}/graphrag/build</td><td>Build knowledge graph</td></tr><tr><td>POST</td><td class='co'>/api/v1/datasets/{id}/graphrag/query</td><td>Query graph context</td></tr></table><h3>Search & Chat</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>POST</td><td class='co'>/api/v1/retrieval</td><td>Vector/hybrid search</td></tr><tr><td>POST</td><td class='co'>/api/v1/completions</td><td>RAG chat</td></tr><tr><td>POST</td><td class='co'>/api/v1/chats/{id}/completions</td><td>RAG chat (history, SSE)</td></tr><tr><td>DELETE</td><td class='co'>/api/v1/conversations/{id}</td><td>Delete conversation</td></tr><tr><td>PATCH</td><td class='co'>/api/v1/conversations/{id}</td><td>Rename conversation</td></tr><tr><td>POST</td><td class='co'>/api/v1/conversations/{id}/clear</td><td>Clear messages</td></tr><tr><td>GET</td><td class='co'>/api/v1/conversations/{id}/export</td><td>Export Markdown</td></tr></table><h3>OpenAI-Compatible</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>POST</td><td class='co'>/api/v1/chat/completions</td><td>Chat (stream + non-stream)</td></tr><tr><td>POST</td><td class='co'>/api/v1/embeddings</td><td>Embeddings</td></tr><tr><td>POST</td><td class='co'>/api/v1/rerank</td><td>Rerank (Jina format)</td></tr><tr><td>GET</td><td class='co'>/api/v1/openai/models</td><td>OpenAI model list</td></tr></table><h3>Files & Memories</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>GET/DELETE</td><td class='co'>/api/v1/files/{id}</td><td>Get / delete file</td></tr><tr><td>GET</td><td class='co'>/api/v1/files/{id}/download</td><td>Download file</td></tr><tr><td>GET</td><td class='co'>/api/v1/models</td><td>Tenant model selector catalog</td></tr><tr><td>DELETE</td><td class='co'>/api/v1/memories/clear</td><td>Clear all conversations</td></tr></table><h3>Agents & System</h3><table><tr><th>Method</th><th>Path</th><th>Description</th></tr><tr><td>GET/POST</td><td class='co'>/api/v1/agents</td><td>Agents CRUD</td></tr><tr><td>POST</td><td class='co'>/api/v1/agents/{id}/completions</td><td>Run agent</td></tr><tr><td>GET</td><td class='co'>/api/v1/stats</td><td>Stats</td></tr><tr><td>GET</td><td class='co'>/api/v1/system/healthz</td><td>Health check</td></tr></table></div>";
-    let b = b
-        .replace("<table>", "<div class='api-docs-table-wrap'><table>")
-        .replace("</table>", "</table></div>");
+    // Every heading, column and row is translated through `t`; the base URL is
+    // filled from `window.location.origin` so the documented address follows
+    // whatever host and port the page was opened on (same contract as
+    // `/user-setting/api`).
+    const GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
+        (
+            "Auth & Users",
+            &[
+                (
+                    "GET",
+                    "/api/v1/system/password-public-key",
+                    "Optional RSA password transport public key",
+                ),
+                ("POST", "/api/v1/auth/login", "Login"),
+                (
+                    "POST",
+                    "/api/v1/users",
+                    "Register (alias: /api/v1/user/register)",
+                ),
+                ("PATCH", "/api/v1/user/password", "Change password"),
+                (
+                    "DELETE/PATCH",
+                    "/api/v1/admin/users/{id}",
+                    "Delete user / reset password",
+                ),
+            ],
+        ),
+        (
+            "Knowledge Bases",
+            &[
+                ("GET/POST", "/api/v1/datasets", "KB list/create"),
+                ("PUT/DELETE", "/api/v1/datasets/{id}", "Update config / delete"),
+                (
+                    "POST",
+                    "/api/v1/datasets/{id}/documents",
+                    "Upload document",
+                ),
+                (
+                    "GET/DELETE/PATCH",
+                    "/api/v1/datasets/{id}/documents/{did}",
+                    "Get / delete / rename",
+                ),
+                (
+                    "POST",
+                    "/api/v1/datasets/{id}/documents/{did}/reparse",
+                    "Reparse",
+                ),
+                (
+                    "POST",
+                    "/api/v1/datasets/{id}/graphrag/build",
+                    "Build knowledge graph",
+                ),
+                (
+                    "POST",
+                    "/api/v1/datasets/{id}/graphrag/query",
+                    "Query graph context",
+                ),
+            ],
+        ),
+        (
+            "Search & Chat",
+            &[
+                ("POST", "/api/v1/retrieval", "Vector/hybrid search"),
+                ("POST", "/api/v1/completions", "RAG chat"),
+                (
+                    "POST",
+                    "/api/v1/chats/{id}/completions",
+                    "RAG chat (history, SSE)",
+                ),
+                ("DELETE", "/api/v1/conversations/{id}", "Delete conversation"),
+                ("PATCH", "/api/v1/conversations/{id}", "Rename conversation"),
+                (
+                    "POST",
+                    "/api/v1/conversations/{id}/clear",
+                    "Clear messages",
+                ),
+                (
+                    "GET",
+                    "/api/v1/conversations/{id}/export",
+                    "Export Markdown",
+                ),
+            ],
+        ),
+        (
+            "OpenAI-Compatible",
+            &[
+                (
+                    "POST",
+                    "/api/v1/chat/completions",
+                    "Chat (stream + non-stream)",
+                ),
+                ("POST", "/api/v1/embeddings", "Embeddings"),
+                ("POST", "/api/v1/rerank", "Rerank (Jina format)"),
+                (
+                    "GET",
+                    "/api/v1/openai/models",
+                    "OpenAI model list",
+                ),
+            ],
+        ),
+        (
+            "Files & Memories",
+            &[
+                ("GET/DELETE", "/api/v1/files/{id}", "Get / delete file"),
+                (
+                    "GET",
+                    "/api/v1/files/{id}/download",
+                    "Download file",
+                ),
+                (
+                    "GET",
+                    "/api/v1/models",
+                    "Tenant model selector catalog",
+                ),
+                (
+                    "DELETE",
+                    "/api/v1/memories/clear",
+                    "Clear all conversations",
+                ),
+            ],
+        ),
+        (
+            "Agents & System",
+            &[
+                ("GET/POST", "/api/v1/agents", "Agents CRUD"),
+                (
+                    "POST",
+                    "/api/v1/agents/{id}/completions",
+                    "Run agent",
+                ),
+                ("GET", "/api/v1/stats", "Stats"),
+                ("GET", "/api/v1/system/healthz", "Health check"),
+            ],
+        ),
+    ];
+    let mut b = String::new();
+    b.push_str("<h1>");
+    b.push_str(&html_escape(t("API Docs", zh)));
+    b.push_str("</h1><div class='card'><p style='color:var(--t2)'>");
+    b.push_str(&html_escape(t(
+        "31 RESTful endpoints. Full RAG pipeline.",
+        zh,
+    )));
+    b.push_str("</p><p style='color:var(--t2)'>");
+    b.push_str(&html_escape(t("Base URL", zh)));
+    b.push_str(": <code class='co' id='apiDocsBase' data-testid='api-docs-base'>/api/v1</code></p>");
+    for &(heading, rows) in GROUPS {
+        b.push_str("<h3 style='margin-top:16px'>");
+        b.push_str(&html_escape(t(heading, zh)));
+        b.push_str("</h3><div class='api-docs-table-wrap'><table><tr><th>");
+        b.push_str(&html_escape(t("Method", zh)));
+        b.push_str("</th><th>");
+        b.push_str(&html_escape(t("Path", zh)));
+        b.push_str("</th><th>");
+        b.push_str(&html_escape(t("Description", zh)));
+        b.push_str("</th></tr>");
+        for &(method, path, description) in rows {
+            b.push_str("<tr><td>");
+            b.push_str(method);
+            b.push_str("</td><td class='co'>");
+            b.push_str(path);
+            b.push_str("</td><td>");
+            b.push_str(&html_escape(t(description, zh)));
+            b.push_str("</td></tr>");
+        }
+        b.push_str("</table></div>");
+    }
+    b.push_str("<script>(function(){var node=document.getElementById('apiDocsBase');if(node)node.textContent=window.location.origin+'/api/v1'})()</script>");
+    b.push_str("</div>");
     Html(layout("API Docs", &b, zh))
 }
 

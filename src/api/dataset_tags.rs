@@ -103,9 +103,12 @@ pub fn rewrite_tags(
 /// GET /api/v1/datasets/{id}/tags
 pub async fn list_tags(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Path(dataset_id): Path<String>,
 ) -> Response {
-    if state.kbs.get(&dataset_id).is_none() {
+    if state.kbs.get(&dataset_id).is_none()
+        || !crate::server::kb_accessible(&state, &dataset_id, &auth)
+    {
         // Upstream list_tags answers the bare "no authorization" data error.
         return Json(serde_json::json!({"code": 102, "message": "no authorization"}))
             .into_response();
@@ -174,10 +177,13 @@ pub async fn aggregate_tags(
 /// DELETE /api/v1/datasets/{id}/tags
 pub async fn delete_tags(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Path(dataset_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if state.kbs.get(&dataset_id).is_none() {
+    if state.kbs.get(&dataset_id).is_none()
+        || !crate::server::kb_manageable(&state, &dataset_id, &auth)
+    {
         return Json(serde_json::json!({"code": 102, "message": "no authorization"}))
             .into_response();
     }
@@ -223,10 +229,13 @@ pub async fn delete_tags(
 /// PUT /api/v1/datasets/{id}/tags
 pub async fn rename_tag(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
     Path(dataset_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if state.kbs.get(&dataset_id).is_none() {
+    if state.kbs.get(&dataset_id).is_none()
+        || !crate::server::kb_manageable(&state, &dataset_id, &auth)
+    {
         return Json(serde_json::json!({"code": 102, "message": "no authorization"}))
             .into_response();
     }

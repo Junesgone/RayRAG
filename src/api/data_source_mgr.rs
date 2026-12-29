@@ -643,6 +643,7 @@ fn default_max_items() -> usize {
 
 pub async fn list_data_sources(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(_auth): Extension<crate::server::AuthContext>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
     let store = state
         .data_sources
@@ -667,10 +668,42 @@ pub fn data_source_error(status: StatusCode, message: impl Into<String>) -> Data
     )
 }
 
+/// Data-source records are deployment-wide connectors with no owner column, so
+/// their stored credentials belong to the whole instance. Any authenticated
+/// user may read the redacted list/detail (the knowledge-base configuration
+/// page needs it to show/link a source), while every mutating or
+/// credential-disclosing endpoint is administrator-only.
+fn require_data_source_admin(auth: &crate::server::AuthContext) -> Result<(), DataSourceError> {
+    if auth.is_admin {
+        Ok(())
+    } else {
+        Err(data_source_error(
+            StatusCode::FORBIDDEN,
+            "administrator access required to manage data sources",
+        ))
+    }
+}
+
+/// Detail projection for `GET /api/v1/data_sources/{id}`: administrators get
+/// the editable detail (nested `config.credentials.*` and the sync log), while
+/// every other user gets only the redacted record so credentials and sync
+/// history never leave the admin surface.
+fn data_source_detail_for_viewer(record: &DataSourceRecord, is_admin: bool) -> serde_json::Value {
+    if is_admin {
+        let mut detail = record.detail_json();
+        detail["sync_logs"] = serde_json::to_value(&record.sync_logs).unwrap_or_default();
+        detail
+    } else {
+        record.redacted()
+    }
+}
+
 pub async fn create_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     Json(body): Json<CreateDataSourceRequest>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -830,6 +863,7 @@ pub struct UpdateDataSourceRequest {
 /// GET `/api/v1/datasources/{id}` — redacted detail plus the sync log.
 pub async fn get_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
     let store = state
@@ -839,8 +873,7 @@ pub async fn get_data_source(
     let record = store
         .get(&id)
         .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
-    let mut detail = record.detail_json();
-    detail["sync_logs"] = serde_json::to_value(&record.sync_logs).unwrap_or_default();
+    let detail = data_source_detail_for_viewer(&record, auth.is_admin);
     Ok(Json(serde_json::json!({ "code": 0, "data": detail })))
 }
 
@@ -854,6 +887,7 @@ pub async fn update_data_source(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<UpdateDataSourceRequest>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -968,13 +1002,11 @@ pub async fn update_data_source(
         let updated = store
             .get(&id)
             .ok_or_else(|| data_source_error(StatusCode::NOT_FOUND, "data source not found"))?;
-        let mut detail = updated.detail_json();
-        detail["sync_logs"] = serde_json::to_value(&updated.sync_logs).unwrap_or_default();
+        let detail = data_source_detail_for_viewer(&updated, true);
         return Ok(Json(serde_json::json!({ "code": 0, "data": detail })));
     }
 
-    let mut detail = record.detail_json();
-    detail["sync_logs"] = serde_json::to_value(&record.sync_logs).unwrap_or_default();
+    let detail = data_source_detail_for_viewer(&record, true);
     Ok(Json(serde_json::json!({ "code": 0, "data": detail })))
 }
 
@@ -985,9 +1017,11 @@ pub async fn update_data_source(
 /// `update_time DESC` (RayRAG keeps rows newest-first).
 pub async fn get_data_source_logs(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -1034,8 +1068,10 @@ pub async fn get_data_source_logs(
 
 pub async fn delete_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -1091,6 +1127,7 @@ pub async fn sync_data_source(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let kb_id = query.get("kb_id").cloned();
     // A persisted "running" status only means something while this process is
     // actually running that sync; otherwise it is a leftover from a crash or a
@@ -1706,8 +1743,10 @@ pub(crate) fn schedule_link_sync(
 /// Mirrors RAGFlow's "测试连接" (validate connector settings).
 pub async fn connect_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -1867,8 +1906,10 @@ pub async fn connect_data_source(
 /// disconnected (RAGFlow disables the connector without deleting it).
 pub async fn disconnect_data_source(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()
@@ -1889,8 +1930,10 @@ pub async fn disconnect_data_source(
 /// return the remote file listing (RAGFlow slim-doc listing).
 pub async fn list_data_source_files(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, DataSourceError> {
+    require_data_source_admin(&auth)?;
     let store = state
         .data_sources
         .as_ref()

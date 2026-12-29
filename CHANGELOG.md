@@ -2,6 +2,40 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.144] - 2026-12-29
+
+Security hotfix release: credential handling, authentication boundaries, webhook verification and runtime safety.
+
+### Security
+
+- **API keys persist and authenticate**: keys created by `/api/v1/system/api_keys`, `/api/v1/system/new_api_key` and admin user key endpoints are stored (0600) and accepted by both `/api/v1/*` and `/v1/*`; revocation removes them immediately and user/source isolation is enforced.
+- **Share/beta credentials are scoped**: beta tokens are limited to bot, attachment and preview surfaces and are rejected on `/api/v1/*` and `/v1/*`; `/api/v1/chatbots/` is no longer public. Session/API keys and beta credentials are never interchangeable.
+- **Database credential file moved out of the HTTP static tree**: `pg_credentials.json` now lives beside the static directory (startup migrates legacy files, mode 0600) and static sensitive files return 404. Rotate the PostgreSQL password if the old file was reachable.
+- **Snapshot mirror hardening**: startup skips sensitive files and oversized snapshots, avoids restoring old large blobs, and `RAYRAG_NO_FSYNC` is only honored when truthy; compose/helm default it to `0`.
+- **Data sources require admin for credentials and mutations**: normal users only receive redacted list/detail data; create/update/delete/sync/connect/disconnect/logs/files are administrator-only.
+- **Admin surfaces**: environment, log-level, configuration, version and system log endpoints require an administrator; environment values redact credentials and secret-bearing URLs.
+- **OAuth**: state is bound to an HttpOnly/SameSite cookie, auto-registration honors the registration switch and whitelist, the first OAuth user can no longer become administrator, unverified emails are rejected, and session cookies are HttpOnly/SameSite (Secure behind HTTPS).
+- **Password reset**: codes and captchas use the OS CSPRNG, reset endpoints are rate-limited, codes are no longer written to logs, password minimum length is 12, and password changes/resets revoke active sessions and API keys.
+- **Channel webhooks fail closed**: LINE, WeCom, Telegram, DingTalk, WhatsApp and Feishu validate platform signatures/tokens; unsigned channels (including Discord/QQBot until Ed25519 verification is implemented) reject inbound callbacks.
+- **Provider model discovery**: custom `base_url` probes require administrator access and an explicit API key when the origin differs, so stored provider keys are not forwarded to attacker-chosen hosts.
+- **Attachments and tenant models**: URL uploads use the shared SSRF guard; consuming another tenant's provider credentials requires tenant-admin permission.
+- **Chat apps, search apps and dataset tags**: owner/tenant and knowledge-base permissions are enforced on list/update/delete/completion/tag mutations.
+- **Local sandbox**: disabled by default; set `RAYRAG_SANDBOX_ALLOW_LOCAL=1` on trusted hosts and clear the service environment before executing code.
+- **Secrets and temporary files**: Langfuse exposes masked/configured status instead of secret values; SSH temporary credential files use unique 0600 paths and are removed on drop.
+- **Accounts**: disabled/deleted users lose sessions and API keys; disabled accounts cannot log in.
+- **FPK**: `rayrag.log` rotates at 50 MiB (three backups) and startup cleans stale temporary document files.
+
+### Upgrade notes
+
+- API keys issued before this release were held only in memory and are not portable; generate a new key after upgrading (User settings → API).
+- Restart once so the legacy `pg_credentials.json` migration and snapshot-mirror cleanup take effect.
+- Local sandbox execution is off by default; polling/gateway channels continue to work, while unverified inbound webhook channels are rejected until secrets are configured.
+
+### Verification
+
+- Full library test suite: 3220 passed / 0 failed / 34 ignored (Rust 1.101.0).
+- Added regression coverage for API-key authentication/revocation, beta scoping, disabled accounts, provider-key exfiltration, channel webhook verification, data-source permissions, SSRF rejection and environment registry drift.
+
 ## [0.130.143] - 2026-12-25
 
 Parity expansion wave: LLM model factories, app-domain parser wiring, 9 chat-channel adapters, local GraphRAG NER, tag/search, built-in PDF layout heuristics, Docling model fetcher, and UI/API polish.

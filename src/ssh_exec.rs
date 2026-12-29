@@ -232,6 +232,51 @@ fn truncate_output(bytes: &[u8], limit: usize) -> String {
     text
 }
 
+/// A temporary credential file that is created `0600` and unlinked by its
+/// `Drop` guard, so every early return, spawn failure or timeout cleans up.
+struct TempSecretFile {
+    path: PathBuf,
+}
+
+impl TempSecretFile {
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempSecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Create a credential file under the system temp directory with an
+/// unguessable UUID name. `create_new` refuses pre-existing paths (including
+/// symlinks), and on Unix the file is opened with mode `0600` from the start.
+fn create_private_temp_file(prefix: &str, contents: &[u8]) -> std::io::Result<TempSecretFile> {
+    use std::io::Write as _;
+    let path = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    if let Err(error) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    drop(file);
+    Ok(TempSecretFile { path })
+}
+
 /// Run `code` on the remote host through OpenSSH.
 ///
 /// Mirrors upstream's `execute_code`: the snippet is piped to the configured
@@ -254,33 +299,27 @@ pub async fn execute(config: &SshConfig, language: &str, code: &str) -> Result<S
     let remote = config.remote_command(language, code)?;
 
     // An inline key is materialised as a 0600 temporary file for the duration of
-    // the call and removed afterwards.
-    let mut key_file: Option<PathBuf> = None;
-    let mut known_hosts_file: Option<PathBuf> = None;
-    if let Some(key) = config.private_key.as_deref() {
-        let path = std::env::temp_dir().join(format!(
-            "rayrag-ssh-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        std::fs::write(&path, key).map_err(|error| format!("cannot write private key: {error}"))?;
-        restrict_permissions(&path);
-        key_file = Some(path);
-    }
+    // the call; its Drop guard removes it on every exit path. The UUID filename
+    // keeps concurrent runs from overwriting each other's credentials.
+    let key_file = config
+        .private_key
+        .as_deref()
+        .map(|key| {
+            create_private_temp_file("rayrag-ssh", key.as_bytes())
+                .map_err(|error| format!("cannot write private key: {error}"))
+        })
+        .transpose()?;
     // `sshpass` reads the password from a file when `-f` is used, which keeps it
     // out of the process table.
-    let mut password_file: Option<PathBuf> = None;
-    if let Some(password) = config.password.as_deref() {
-        let path = std::env::temp_dir().join(format!(
-            "rayrag-sshpass-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        std::fs::write(&path, password)
-            .map_err(|error| format!("cannot write password file: {error}"))?;
-        restrict_permissions(&path);
-        password_file = Some(path);
-    }
+    let password_file = config
+        .password
+        .as_deref()
+        .map(|password| {
+            create_private_temp_file("rayrag-sshpass", password.as_bytes())
+                .map_err(|error| format!("cannot write password file: {error}"))
+        })
+        .transpose()?;
+    let mut known_hosts_file: Option<PathBuf> = None;
     if let Some(known_hosts) = config.known_hosts.as_deref()
         && std::path::Path::new(known_hosts).is_file()
     {
@@ -292,10 +331,10 @@ pub async fn execute(config: &SshConfig, language: &str, code: &str) -> Result<S
     if let Some(password_file) = password_file.as_ref() {
         program = "sshpass".to_string();
         args.push("-f".into());
-        args.push(password_file.to_string_lossy().to_string());
+        args.push(password_file.path().to_string_lossy().to_string());
         args.push("ssh".into());
     }
-    args.extend(config.ssh_arguments(key_file.as_ref()));
+    args.extend(config.ssh_arguments(key_file.as_ref().map(TempSecretFile::path)));
     args.push(remote);
 
     let started = Instant::now();
@@ -320,13 +359,6 @@ pub async fn execute(config: &SshConfig, language: &str, code: &str) -> Result<S
     )
     .await;
     let execution_time_ms = started.elapsed().as_millis();
-
-    for path in [key_file.as_ref(), password_file.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        let _ = std::fs::remove_file(path);
-    }
     let _ = known_hosts_file;
 
     match waited {
@@ -343,15 +375,6 @@ pub async fn execute(config: &SshConfig, language: &str, code: &str) -> Result<S
         )),
     }
 }
-
-#[cfg(unix)]
-fn restrict_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &std::path::Path) {}
 
 /// The admin console's "Test" payload, shaped exactly like the other providers
 /// (`{success, message, details{exit_code, execution_time, stdout, stderr}}`).

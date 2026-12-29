@@ -11,6 +11,9 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::password_reset::{OtpCheck, OtpStore};
 use crate::server::{AppState, api_error, api_error_code};
@@ -22,13 +25,110 @@ fn normalise(body: &Value, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Sliding-window limiter for the reset endpoints. Keys combine the caller's
+/// forwarded address (when present) with the target email so neither a single
+/// account nor a single source can hammer the flow.
+fn rate_limit_allow(bucket: &str, key: &str, limit: usize, window: Duration) -> bool {
+    static LIMITER: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
+    let map = LIMITER.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = map.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, entries| {
+            entries.retain(|at| now.duration_since(*at) < Duration::from_secs(900));
+            !entries.is_empty()
+        });
+    }
+    let entries = map.entry(format!("{bucket}:{key}")).or_default();
+    entries.retain(|at| now.duration_since(*at) < window);
+    if entries.len() >= limit {
+        return false;
+    }
+    entries.push(now);
+    true
+}
+
+fn client_key(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn too_many_requests() -> Response {
+    api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many requests. Please wait and try again.",
+    )
+}
+
+/// Deliver the reset code by SMTP when it is fully configured. Otherwise the
+/// code stays only in the private reset store; it is never written to logs.
+async fn deliver_reset_code(email: &str, code: &str) -> &'static str {
+    let params = serde_json::Map::new();
+    let mut config = crate::email::EmailConfig::from_params_and_env(&params);
+    if config.smtp_server.trim().is_empty() {
+        config.smtp_server = std::env::var("EMAIL_SMTP_HOST").unwrap_or_default();
+    }
+    if config.smtp_server.trim().is_empty()
+        || config.email.trim().is_empty()
+        || config.password.trim().is_empty()
+    {
+        return "server_store";
+    }
+    let request = crate::email::EmailRequest {
+        to_email: email.to_string(),
+        cc_email: String::new(),
+        subject: "RayRAG password reset code".to_string(),
+        content: format!(
+            "<p>Your RayRAG password reset code is <b>{code}</b>.</p><p>It expires in 10 minutes. If you did not request it, ignore this message.</p>"
+        ),
+    };
+    let sent = tokio::task::spawn_blocking(move || {
+        let client = crate::email::EmailClient;
+        client.send(&config, &request)
+    })
+    .await;
+    match sent {
+        Ok(Ok((true, _))) => "email",
+        Ok(Ok((false, error))) => {
+            tracing::error!(%email, %error, "password reset email was not accepted; code remains in the private reset store");
+            "server_store"
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%email, %error, "password reset email delivery failed; code remains in the private reset store");
+            "server_store"
+        }
+        Err(error) => {
+            tracing::error!(%email, %error, "password reset email task failed; code remains in the private reset store");
+            "server_store"
+        }
+    }
+}
+
 /// `GET`/`POST /api/v1/auth/password/forgot/captcha?email=...` — the image in front of the reset flow.
 ///
 /// Upstream caches the answer under `captcha:{email}` for 60 seconds and refuses to send a reset code
 /// until it comes back. RayRAG had the OTP half of that flow and not this half, so reset codes could be
 /// requested for any address as fast as a caller liked. The answer is issued here, drawn into a real
 /// PNG, and verified by [`request_otp`].
-pub async fn forgot_captcha(Query(query): Query<CaptchaQuery>) -> Response {
+pub async fn forgot_captcha(
+    Query(query): Query<CaptchaQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let Some(email) = query
         .email
         .as_deref()
@@ -37,6 +137,14 @@ pub async fn forgot_captcha(Query(query): Query<CaptchaQuery>) -> Response {
     else {
         return api_error(StatusCode::BAD_REQUEST, "An email address is required.");
     };
+    if !rate_limit_allow(
+        "captcha",
+        &format!("{}:{email}", client_key(&headers)),
+        20,
+        Duration::from_secs(600),
+    ) {
+        return too_many_requests();
+    }
     let code = crate::captcha::CaptchaStore::shared().issue(email);
     let png = match crate::captcha::render_png(&code) {
         Ok(png) => png,
@@ -71,10 +179,18 @@ pub struct CaptchaQuery {
 }
 
 /// `POST /api/v1/auth/password/forgot/otp`.
-pub async fn request_otp(Json(body): Json<Value>) -> Response {
+pub async fn request_otp(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
     let Some(email) = normalise(&body, "email") else {
         return api_error(StatusCode::BAD_REQUEST, "An email address is required.");
     };
+    if !rate_limit_allow(
+        "otp_request",
+        &format!("{}:{email}", client_key(&headers)),
+        5,
+        Duration::from_secs(900),
+    ) {
+        return too_many_requests();
+    }
     // The captcha comes first, as upstream orders it: without it a caller can ask for reset codes for
     // arbitrary addresses in a loop. The message distinguishes "asked for nothing" from "answered
     // wrongly or too late", because those need different things from the user.
@@ -102,37 +218,47 @@ pub async fn request_otp(Json(body): Json<Value>) -> Response {
             );
         }
     };
-    // No mail transport in RayRAG today: the operator (who owns the logs) is the delivery channel,
-    // and the caller is told so rather than being told to check an inbox.
-    tracing::warn!(
-        %email,
-        code = %code,
-        "password reset code issued; no mail server is configured so it is only in this log"
-    );
+    let delivered_by = deliver_reset_code(&email, &code).await;
+    if delivered_by == "email" {
+        tracing::info!(%email, "password reset code delivered by email");
+    } else {
+        tracing::warn!(
+            %email,
+            "password reset code issued; no mail transport is configured, so it is only in the private reset store"
+        );
+    }
     Json(json!({
         "code": 0,
         "data": {
             "email": email,
-            "delivered_by": if crate::password_reset::mail_configured() { "email" } else { "server_log" },
+            "delivered_by": delivered_by,
             "expires_in_seconds": 600
         },
-        "message": if crate::password_reset::mail_configured() {
+        "message": if delivered_by == "email" {
             "A reset code has been sent.".to_string()
         } else {
-            "No mail server is configured, so the reset code was written to the RayRAG server log. Ask your administrator for it.".to_string()
+            "No mail transport is configured. Ask the server administrator to read the reset code from the RayRAG data directory (password_reset.json, mode 0600).".to_string()
         }
     }))
     .into_response()
 }
 
 /// `POST /api/v1/auth/password/forgot/otp/verify`.
-pub async fn verify_otp(Json(body): Json<Value>) -> Response {
+pub async fn verify_otp(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
     let (Some(email), Some(code)) = (normalise(&body, "email"), normalise(&body, "code")) else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "An email address and a code are required.",
         );
     };
+    if !rate_limit_allow(
+        "otp_verify",
+        &format!("{}:{email}", client_key(&headers)),
+        15,
+        Duration::from_secs(900),
+    ) {
+        return too_many_requests();
+    }
     match OtpStore::shared().verify(&email, &code) {
         Ok(OtpCheck::Ok) => Json(json!({
             "code": 0,
@@ -166,6 +292,7 @@ pub async fn verify_otp(Json(body): Json<Value>) -> Response {
 /// `POST /api/v1/auth/password/reset`.
 pub async fn reset_password(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let (Some(email), Some(code), Some(password)) = (
@@ -178,6 +305,14 @@ pub async fn reset_password(
             "An email address, a code and a new password are required.",
         );
     };
+    if !rate_limit_allow(
+        "password_reset",
+        &format!("{}:{email}", client_key(&headers)),
+        10,
+        Duration::from_secs(900),
+    ) {
+        return too_many_requests();
+    }
     let otp = OtpStore::shared();
     // A reset requires a code that was verified; verifying again here keeps the two-step flow
     // usable by API clients that skip the verify call.
@@ -218,7 +353,12 @@ pub async fn reset_password(
         return api_error(StatusCode::BAD_REQUEST, "No account uses that address.");
     };
     match crate::server::update_account_password(&state, &user.id, None, &password).await {
-        Ok(true) => {}
+        Ok(true) => {
+            state.users.logout_user_tokens(&user.id);
+            if let Err(error) = state.api_tokens.delete_for_tenant(&user.id) {
+                tracing::error!(%error, user_id = %user.id, "Failed to revoke API keys after password reset");
+            }
+        }
         Ok(false) => return api_error(StatusCode::BAD_REQUEST, "No account uses that address."),
         Err(error) => {
             return api_error(

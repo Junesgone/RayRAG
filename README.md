@@ -87,7 +87,7 @@ When it finishes you will see something like:
 
 Open the Web UI, register with your email and chosen password, then complete the first-run guide.
 
-If startup reports a damaged `pg_credentials.json`, restore the file from a trusted backup or repair its JSON `url` field using the database's current credentials, then restart. The file lives in the configured static/state directory. Keep its contents private.
+If startup reports a damaged `pg_credentials.json`, restore the file from a trusted backup or repair its JSON `url` field using the database's current credentials, then restart. The file lives beside the configured static directory (in its parent state directory, never inside the HTTP-served tree). Keep its contents private.
 
 ### Useful flags
 
@@ -303,8 +303,11 @@ administrator.
 
 **Q4 — I forgot the login password.**
 Use **Forgot password** on the login page and follow the verification-code flow (image captcha →
-code → new password). The response says where the code went; with no mail server configured the
-code is written to the RayRAG server log (`docker compose logs rayrag`). While signed in, use
+code → new password). The response says where the code went. With SMTP configured
+(`EMAIL_SMTP_HOST`/`EMAIL_SMTP_SERVER`, `EMAIL_SENDER`, `EMAIL_SMTP_USERNAME`,
+`EMAIL_SMTP_PASSWORD`) the code is emailed; otherwise it stays only in the private
+`password_reset.json` beside the static directory (mode 0600) and is never written to
+server logs. While signed in, use
 avatar → `Profile` → `Password`. An administrator can also reset another account's password
 from user management.
 

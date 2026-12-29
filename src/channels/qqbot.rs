@@ -406,12 +406,13 @@ impl Channel for QQBotChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
-        let payload = request.body_json()?;
-        let reply = self.handle_raw(&payload).await?;
-        Ok(match reply {
-            Some(reply) => InboundReply::Json(reply),
-            None => InboundReply::Json(json!({ "code": 0, "message": "ok" })),
-        })
+        // QQBot webhook events use Ed25519 signatures; until that verifier is
+        // implemented, reject unverified callbacks instead of dispatching them.
+        let _ = request;
+        Err(super::common::inbound_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "qqbot inbound webhooks are disabled: use the gateway connection",
+        ))
     }
 }
 

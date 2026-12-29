@@ -32,6 +32,10 @@ pub struct User {
     pub timezone: String,
     /// Account creation timestamp (Unix ms)
     pub created_at: u64,
+    /// Administrator activation flag (RAGFlow `activate_status`). Disabled
+    /// accounts cannot log in and their existing tokens/API keys are rejected.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// In-memory token store (token → user_id).
@@ -144,6 +148,9 @@ impl UserStore {
                 Some(user) => user,
                 None => return Ok(None),
             };
+            if user.disabled {
+                return Ok(None);
+            }
             match verify_password(password.as_ref(), &user.password_hash) {
                 PasswordVerification::Valid { needs_upgrade } => {
                     (user.id.clone(), user.password_hash.clone(), needs_upgrade)
@@ -216,8 +223,8 @@ impl UserStore {
             .map(|value| self.decode_password(value))
             .transpose()?;
         let new_password = self.decode_password(new_password)?;
-        if new_password.len() < 6 {
-            anyhow::bail!("New password must be at least 6 characters");
+        if new_password.len() < 12 {
+            anyhow::bail!("New password must be at least 12 characters");
         }
         let password_hash = hash_password(new_password.as_ref())?;
         let _save_guard = self.save_lock.lock().unwrap();
@@ -334,6 +341,7 @@ impl UserStore {
             avatar: String::new(),
             timezone: String::new(),
             created_at: now_ms(),
+            disabled: false,
         };
         self.mutate(|users| {
             if users.contains_key(&user.email) {
@@ -355,6 +363,21 @@ impl UserStore {
                 return Ok((true, false));
             }
             user.role = role.to_string();
+            Ok((true, true))
+        })
+    }
+
+    /// Administrator: enable/disable an account. The flag is persisted in
+    /// users.json and enforced by login and token validation.
+    pub fn set_disabled(&self, user_id: &str, disabled: bool) -> Result<bool> {
+        self.mutate_if_changed(|users| {
+            let Some(user) = users.values_mut().find(|user| user.id == user_id) else {
+                return Ok((false, false));
+            };
+            if user.disabled == disabled {
+                return Ok((true, false));
+            }
+            user.disabled = disabled;
             Ok((true, true))
         })
     }
@@ -388,7 +411,14 @@ impl UserStore {
         if entry.expires_at < now_ms() {
             return None;
         }
-        Some(entry.user_id.clone())
+        let user_id = entry.user_id.clone();
+        drop(tokens);
+        self.users
+            .read()
+            .unwrap()
+            .values()
+            .any(|user| user.id == user_id && !user.disabled)
+            .then_some(user_id)
     }
 
     /// Register a new user.
@@ -429,6 +459,7 @@ impl UserStore {
             avatar: String::new(),
             timezone: String::new(),
             created_at: now_ms(),
+            disabled: false,
         };
         let _save_guard = self.save_lock.lock().unwrap();
         let mut users = self.users.write().unwrap();

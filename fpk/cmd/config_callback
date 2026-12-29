@@ -3,7 +3,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 . "$DIR/rayrag-fpk-common"
 
 # The server persists the administrator-managed DSN in the writable state volume.
-if [ -f "$FPK_DATA/static/pg_credentials.json" ]; then
+if [ -f "$FPK_DATA/pg_credentials.json" ] || [ -f "$FPK_DATA/static/pg_credentials.json" ]; then
   log_msg "config_callback: keeping the database credential managed by the RayRAG administrator account"
   stop_all
   start_all || exit 1

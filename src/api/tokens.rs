@@ -62,6 +62,14 @@ struct ApiTokenSnapshot {
     api_tokens: Vec<ApiToken>,
 }
 
+/// `source` markers for RayRAG's `sk-...` personal keys. Upstream RAGFlow
+/// tokens have `source = None` and carry a `ragflow-...` token plus a 32-char
+/// beta; personal/admin keys reuse the same persisted table so they survive
+/// restarts and are accepted by the shared auth middleware.
+pub const SOURCE_PERSONAL_API_KEY: &str = "self_api_key";
+pub const SOURCE_ADMIN_API_KEY: &str = "admin_api_key";
+pub const SOURCE_LEGACY_NEW_API_KEY: &str = "new_api_key";
+
 pub struct ApiTokenStore {
     tokens: RwLock<Vec<ApiToken>>,
     path: Option<PathBuf>,
@@ -72,6 +80,9 @@ impl ApiTokenStore {
     pub fn new(path: &str) -> anyhow::Result<Self> {
         let path = PathBuf::from(path);
         crate::persistence::restore_if_missing(&path)?;
+        if path.exists() {
+            restrict_permissions(&path)?;
+        }
         let tokens = if path.exists() {
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("Failed to read API tokens '{}':", path.display()))?;
@@ -107,7 +118,8 @@ impl ApiTokenStore {
             &serde_json::to_vec_pretty(&ApiTokenSnapshot {
                 api_tokens: tokens.to_vec(),
             })?,
-        )
+        )?;
+        restrict_permissions(path)
     }
 
     fn persist_current(&self) -> anyhow::Result<()> {
@@ -139,13 +151,93 @@ impl ApiTokenStore {
             .map(|token| token.tenant_id.clone())
     }
 
+    /// `APIToken.query(token=<token>)` — the AUTH_API lookup. Upstream accepts
+    /// both the legacy `ragflow-...` token and its beta secret as Bearer
+    /// credentials; RayRAG's personal `sk-...` keys are stored in the same
+    /// table and resolve through the same path.
+    pub fn tenant_for_token(&self, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        self.tokens
+            .read()
+            .unwrap()
+            .iter()
+            .find(|row| row.token == token)
+            .map(|row| row.tenant_id.clone())
+    }
+
+    /// Rows owned by one tenant whose `source` is one of `sources`.
+    pub fn list_for_tenant_source(&self, tenant_id: &str, sources: &[&str]) -> Vec<ApiToken> {
+        self.tokens
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row.tenant_id == tenant_id
+                    && row
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| sources.contains(&source))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Issue and persist a RayRAG personal API key (`sk-<uuid>`).
+    pub fn issue_personal_key(&self, tenant_id: &str, source: &str) -> anyhow::Result<ApiToken> {
+        let row = ApiToken {
+            tenant_id: tenant_id.to_string(),
+            token: format!("sk-{}", uuid::Uuid::new_v4()),
+            dialog_id: None,
+            source: Some(source.to_string()),
+            beta: new_beta(),
+            create_time: now_ms(),
+            create_date: now_date(),
+            update_time: None,
+            update_date: None,
+        };
+        self.insert(row)
+    }
+
+    /// Delete one of the tenant's keys, but only when its source matches the
+    /// endpoint's allowed set (so `/system/api_keys` cannot revoke upstream
+    /// tokens or keys issued by another admin surface).
+    pub fn delete_with_sources(
+        &self,
+        tenant_id: &str,
+        token: &str,
+        sources: &[&str],
+    ) -> anyhow::Result<bool> {
+        let _save_guard = self.save_lock.lock().unwrap();
+        let mut guard = self.tokens.write().unwrap();
+        let previous = guard.clone();
+        guard.retain(|row| {
+            !(row.tenant_id == tenant_id
+                && row.token == token
+                && row
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| sources.contains(&source)))
+        });
+        let removed = guard.len() != previous.len();
+        if removed {
+            if let Err(error) = self.persist(&guard) {
+                *guard = previous;
+                return Err(error);
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn insert(&self, token: ApiToken) -> anyhow::Result<ApiToken> {
+        let _save_guard = self.save_lock.lock().unwrap();
         let mut guard = self.tokens.write().unwrap();
         guard.push(token.clone());
-        let snapshot = guard.clone();
-        drop(guard);
-        let _save_guard = self.save_lock.lock().unwrap();
-        self.persist(&snapshot)?;
+        if let Err(error) = self.persist(&guard) {
+            guard.pop();
+            return Err(error);
+        }
         Ok(token)
     }
 
@@ -162,6 +254,7 @@ impl ApiTokenStore {
         if updated.is_empty() {
             return Ok(());
         }
+        let _save_guard = self.save_lock.lock().unwrap();
         {
             let mut guard = self.tokens.write().unwrap();
             for row in &updated {
@@ -174,24 +267,50 @@ impl ApiTokenStore {
             }
         }
         let snapshot = self.tokens.read().unwrap().clone();
-        let _save_guard = self.save_lock.lock().unwrap();
         self.persist(&snapshot)
     }
 
     /// `APITokenService.filter_delete([tenant_id == t, token == token])`.
     pub fn delete(&self, tenant_id: &str, token: &str) -> anyhow::Result<bool> {
+        let _save_guard = self.save_lock.lock().unwrap();
         let mut guard = self.tokens.write().unwrap();
-        let before = guard.len();
+        let previous = guard.clone();
         guard.retain(|row| !(row.tenant_id == tenant_id && row.token == token));
-        let removed = guard.len() != before;
-        let snapshot = guard.clone();
-        drop(guard);
+        let removed = guard.len() != previous.len();
         if removed {
-            let _save_guard = self.save_lock.lock().unwrap();
-            self.persist(&snapshot)?;
+            if let Err(error) = self.persist(&guard) {
+                *guard = previous;
+                return Err(error);
+            }
         }
         Ok(removed)
     }
+
+    /// Revoke every API credential owned by a tenant (used when an account is
+    /// disabled or deleted, and after an administrator password reset).
+    pub fn delete_for_tenant(&self, tenant_id: &str) -> anyhow::Result<usize> {
+        let _save_guard = self.save_lock.lock().unwrap();
+        let mut guard = self.tokens.write().unwrap();
+        let previous = guard.clone();
+        guard.retain(|row| row.tenant_id != tenant_id);
+        let removed = previous.len().saturating_sub(guard.len());
+        if removed > 0 && let Err(error) = self.persist(&guard) {
+            *guard = previous;
+            return Err(error);
+        }
+        Ok(removed)
+    }
+}
+
+/// API tokens are credentials: keep the persisted snapshot unreadable to other
+/// local users even if the process umask or an older file was permissive.
+fn restrict_permissions(path: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 impl Default for ApiTokenStore {
@@ -255,7 +374,15 @@ pub async fn list_tokens(
     let Some(tenant_id) = owner_tenant(&state, &auth.user_id) else {
         return tenant_not_found();
     };
-    let mut rows = state.api_tokens.list_for_tenant(&tenant_id);
+    // `/system/tokens` is the RAGFlow APIToken list (source None). RayRAG's
+    // personal/admin `sk-` keys share the table for authentication but are
+    // managed by `/system/api_keys` and `/admin/users/{username}/keys`.
+    let mut rows: Vec<ApiToken> = state
+        .api_tokens
+        .list_for_tenant(&tenant_id)
+        .into_iter()
+        .filter(|row| row.source.is_none())
+        .collect();
     if let Err(error) = state.api_tokens.backfill_beta(&mut rows) {
         return Json(serde_json::json!({
             "code": 500,

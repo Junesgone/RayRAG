@@ -318,54 +318,91 @@ struct SelfApiKey {
     create_date: String,
 }
 
-static SELF_API_KEYS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<SelfApiKey>>>,
-> = std::sync::OnceLock::new();
-
-fn self_api_keys() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<SelfApiKey>>>
-{
-    SELF_API_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
 /// GET /api/v1/system/api_keys — list the current user's personal API keys.
-async fn list_my_api_keys(Extension(auth): Extension<AuthContext>) -> Response {
-    let keys = self_api_keys()
-        .lock()
-        .unwrap()
-        .get(&auth.user_id)
-        .cloned()
-        .unwrap_or_default();
+async fn list_my_api_keys(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let keys: Vec<SelfApiKey> = state
+        .api_tokens
+        .list_for_tenant_source(
+            &auth.user_id,
+            &[
+                crate::api::tokens::SOURCE_PERSONAL_API_KEY,
+                crate::api::tokens::SOURCE_LEGACY_NEW_API_KEY,
+            ],
+        )
+        .into_iter()
+        .map(|row| SelfApiKey {
+            token: row.token,
+            create_time: row.create_time,
+            create_date: row.create_date,
+        })
+        .collect();
     Json(serde_json::json!({ "code": 0, "data": keys })).into_response()
 }
 
 /// POST /api/v1/system/api_keys — generate and persist a personal API key.
-async fn generate_my_api_key(Extension(auth): Extension<AuthContext>) -> Response {
-    let token = format!("sk-{}", uuid::Uuid::new_v4());
-    let now = unix_ms();
-    let entry = SelfApiKey {
-        token: token.clone(),
-        create_time: now,
-        create_date: chrono::Utc::now().to_rfc3339(),
-    };
-    self_api_keys()
-        .lock()
-        .unwrap()
-        .entry(auth.user_id.clone())
-        .or_default()
-        .push(entry);
-    Json(serde_json::json!({ "code": 0, "data": { "api_key": token } })).into_response()
+async fn generate_my_api_key(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    match state
+        .api_tokens
+        .issue_personal_key(&auth.user_id, crate::api::tokens::SOURCE_PERSONAL_API_KEY)
+    {
+        Ok(row) => Json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "api_key": row.token,
+                "create_time": row.create_time,
+                "create_date": row.create_date,
+            }
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Failed to persist personal API key");
+            Json(serde_json::json!({
+                "code": 500,
+                "message": format!("Failed to generate API key: {error}"),
+                "data": null,
+            }))
+            .into_response()
+        }
+    }
 }
 
 /// DELETE /api/v1/system/api_keys/{key} — revoke one of the current user's API keys.
 async fn delete_my_api_key(
+    State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
     Path(key): Path<String>,
 ) -> Response {
-    let mut map = self_api_keys().lock().unwrap();
-    if let Some(keys) = map.get_mut(&auth.user_id) {
-        keys.retain(|entry| entry.token != key);
+    match state.api_tokens.delete_with_sources(
+        &auth.user_id,
+        &key,
+        &[
+            crate::api::tokens::SOURCE_PERSONAL_API_KEY,
+            crate::api::tokens::SOURCE_LEGACY_NEW_API_KEY,
+        ],
+    ) {
+        Ok(true) => Json(serde_json::json!({ "code": 0, "data": true })).into_response(),
+        Ok(false) => Json(serde_json::json!({
+            "code": 404,
+            "message": "API key not found",
+            "data": null,
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Failed to revoke personal API key");
+            Json(serde_json::json!({
+                "code": 500,
+                "message": format!("Failed to revoke API key: {error}"),
+                "data": null,
+            }))
+            .into_response()
+        }
     }
-    Json(serde_json::json!({ "code": 0, "data": true })).into_response()
 }
 
 // ── File rename / copy (files page) ────────────────────────────────────
@@ -5715,7 +5752,13 @@ async fn change_password(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     match update_account_password(&state, &auth.user_id, Some(current), new_password).await {
-        Ok(true) => Json(serde_json::json!({ "code": 0, "message": "ok" })).into_response(),
+        Ok(true) => {
+            state.users.logout_user_tokens(&auth.user_id);
+            if let Err(error) = state.api_tokens.delete_for_tenant(&auth.user_id) {
+                tracing::error!(%error, user_id = %auth.user_id, "Failed to revoke API keys after password change");
+            }
+            Json(serde_json::json!({ "code": 0, "message": "ok" })).into_response()
+        }
         Ok(false) => {
             Json(serde_json::json!({ "code": 400, "message": "User not found" })).into_response()
         }
@@ -7121,11 +7164,6 @@ fn public_api_path(path: &str) -> bool {
         .iter()
         .chain(CHANNEL_PATTERNS.iter())
         .any(|pattern| path_matches_pattern(pattern, path))
-        || {
-            // 公共分享端点（免登录）：动态 {chat_id} 无法用字面量匹配，
-            // 对齐 RAGFlow 分享页使用的 chatbots 端点（info / completions）。
-            path.starts_with("/api/v1/chatbots/")
-        }
 }
 
 /// Segment-wise pattern match where `{name}` segments match any single segment.
@@ -7168,7 +7206,24 @@ async fn require_api_auth(
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
         .map(|(_, token)| token.to_string())
+        // Upstream `login_required` also accepts a raw Authorization value
+        // without the `Bearer ` prefix. Keep that compatibility, but never
+        // treat a multi-word scheme (Basic, Digest, ...) as an API key.
         .or_else(|| {
+            request
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.contains(char::is_whitespace))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            // `/v1/*` is an API surface: never accept the browser session cookie
+            // there. OpenAI clients must send an Authorization credential.
+            if is_openai_api_path(path) {
+                return None;
+            }
             // 页面导航兜底：cookie rayrag_token（登录后由前端注入）
             request
                 .headers()
@@ -7182,25 +7237,45 @@ async fn require_api_auth(
                 })
         });
 
-    // A session token first (`UserService.query(access_token=...)`); when it is
-    // not one, the credential may be an `APIToken.beta` secret — upstream
-    // `login_required(auth_types=AUTH_BETA)` resolves it through
-    // `APIToken.query(beta=auth_token)` and loads the owner
-    // (`UserService.query(id=objs[0].tenant_id)`). The embed/share surfaces
-    // authenticate exactly this way: the URL carries `?auth=<beta>` and every
-    // follow-up request sends `Authorization: Bearer <beta>`.
+    // Upstream `login_required` resolves credentials by auth family. Session
+    // tokens and API credentials (`ragflow-...` tokens and RayRAG's persisted
+    // `sk-...` keys) are valid on the default API surface; the share/embed
+    // `beta` secret is ONLY valid on the bot/attachment surfaces that upstream
+    // marks `AUTH_BETA` (chatbots/agentbots/searchbots and shared document
+    // images/previews). Mixing the families would let a share link mint keys or
+    // drive `/v1/*` as the owner.
     let resolved = token.as_deref().and_then(|token| {
-        state
+        let credential = token.to_string();
+        if let Some(user_id) = state
             .users
             .validate_token(token)
-            .or_else(|| {
-                let tenant_id = state.api_tokens.tenant_for_beta(token)?;
-                // The personal tenant id is the owner's user id, so the token's
-                // tenant must still resolve to a live account.
-                state.users.get_user_by_id(&tenant_id)?;
-                Some(tenant_id)
+            .filter(|user_id| {
+                state
+                    .users
+                    .get_user_by_id(user_id)
+                    .is_some_and(|user| !user.disabled)
             })
-            .map(|user_id| (user_id, token.to_string()))
+        {
+            return Some((user_id, credential));
+        }
+        if let Some(tenant_id) = state.api_tokens.tenant_for_token(token)
+            && state
+                .users
+                .get_user_by_id(&tenant_id)
+                .is_some_and(|user| !user.disabled)
+        {
+            return Some((tenant_id, credential));
+        }
+        if beta_auth_path(path)
+            && let Some(tenant_id) = state.api_tokens.tenant_for_beta(token)
+            && state
+                .users
+                .get_user_by_id(&tenant_id)
+                .is_some_and(|user| !user.disabled)
+        {
+            return Some((tenant_id, credential));
+        }
+        None
     });
 
     if let Some((user_id, token)) = resolved {
@@ -7244,8 +7319,29 @@ fn is_openai_api_path(path: &str) -> bool {
     path == "/v1" || path.starts_with("/v1/")
 }
 
+/// Routes whose upstream handlers accept the share/embed `APIToken.beta`
+/// credential (`AUTH_BETA`): bot API routes plus shared document media/previews.
+/// Everything else requires a session token or an API token (`ragflow-...` /
+/// `sk-...`).
+fn beta_auth_path(path: &str) -> bool {
+    path.starts_with("/api/v1/agentbots/")
+        || path.starts_with("/api/v1/searchbots/")
+        || path.starts_with("/api/v1/chatbots/")
+        || path == "/api/v1/thumbnails"
+        || path.starts_with("/api/v1/documents/images/")
+        || (path.starts_with("/api/v1/documents/") && path.ends_with("/preview"))
+        || path.starts_with("/api/v1/agents/attachments/")
+        || (path.starts_with("/api/v1/agents/") && path.ends_with("/upload"))
+}
+
 /// Catch-all for `/v1/*` paths the router did not match: OpenAI clients need a
 /// JSON `not_found` envelope for every method, not the SPA HTML 404 page.
+/// Never serve credentials or state snapshots through the SPA's static
+/// fallback, regardless of what is left in the static directory.
+async fn sensitive_static_file_not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
 async fn unmatched_openai_endpoint(req: Request) -> Response {
     let path = req.uri().path();
     openai_error_response(
@@ -9354,6 +9450,25 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     crate::mcp_server::post_message(st.clone(), headers, params, body)
                 }
             }),
+        )
+        // Defense in depth: credential/state files must never be reachable via
+        // the static-file fallback even if an operator or an older release
+        // leaves one in the static root.
+        .route(
+            "/pg_credentials.json",
+            axum::routing::any(sensitive_static_file_not_found),
+        )
+        .route(
+            "/users.json",
+            axum::routing::any(sensitive_static_file_not_found),
+        )
+        .route(
+            "/api_tokens.json",
+            axum::routing::any(sensitive_static_file_not_found),
+        )
+        .route(
+            "/.env",
+            axum::routing::any(sensitive_static_file_not_found),
         )
         .fallback_service(
             ServeDir::new(sd)

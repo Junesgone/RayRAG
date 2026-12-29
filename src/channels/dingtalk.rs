@@ -9,8 +9,8 @@
 //! `timestamp + "\n" + secret` HMAC-SHA256 scheme).
 
 use super::common::{
-    InboundHttp, InboundReply, credential_str, hmac_sha256_base64, http_client,
-    percent_encode_component, retry_attempts, timeout_secs, with_retry,
+    InboundHttp, InboundReply, constant_time_eq, credential_str, hmac_sha256_base64, http_client,
+    inbound_error, percent_encode_component, retry_attempts, timeout_secs, with_retry,
 };
 use crate::channels::{
     Channel, HandlerSlot, IncomingMessage, MediaAttachment, Mention, MessageHandler,
@@ -503,6 +503,43 @@ impl Channel for DingTalkChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
+        // DingTalk callback signature: base64(HMAC-SHA256(client_secret,
+        // timestamp + "\n" + client_secret)), with a one-hour clock window.
+        let timestamp = request.header("timestamp").unwrap_or_default();
+        let signature = request.header("sign").unwrap_or_default();
+        let parsed_timestamp = timestamp.trim().parse::<i64>().ok();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        if timestamp.is_empty()
+            || signature.is_empty()
+            || parsed_timestamp.is_none_or(|value| (now_ms - value).abs() > 3_600_000)
+        {
+            warn!("[dingtalk:{}] rejected inbound with missing or stale timestamp/sign", self.account_id);
+            return Err(inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "dingtalk callback timestamp/sign verification failed",
+            ));
+        }
+        let mut candidates = vec![self.client_secret.as_str()];
+        if let Some(secret) = self.sign_secret.as_deref() {
+            candidates.push(secret);
+        }
+        let valid = candidates.iter().any(|secret| {
+            let expected = hmac_sha256_base64(
+                secret.as_bytes(),
+                format!("{timestamp}\n{secret}").as_bytes(),
+            );
+            constant_time_eq(signature.as_bytes(), expected.as_bytes())
+        });
+        if !valid {
+            warn!("[dingtalk:{}] rejected inbound with invalid sign", self.account_id);
+            return Err(inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "dingtalk callback signature verification failed",
+            ));
+        }
         let payload = request.body_json()?;
         let reply = self.handle_raw(&payload).await?;
         Ok(match reply {

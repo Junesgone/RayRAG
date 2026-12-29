@@ -198,25 +198,13 @@ pub(crate) fn url_is_fetchable(raw: &str) -> Result<reqwest::Url, String> {
             url.scheme()
         ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| format!("Invalid url '{raw}': no host"))?
-        .to_ascii_lowercase();
-    let blocked = host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| match address {
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                }
-                std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-            });
-    if blocked {
-        return Err(format!("Refusing to fetch the internal address '{host}'"));
-    }
+    // Use the shared RAGFlow/SSRF guard: it resolves every address the host
+    // maps to (including IPv4-mapped IPv6), normalizes IPv6 bracket literals
+    // and rejects private/loopback/link-local/metadata ranges. The old local
+    // check failed for "[::1]" and never resolved DNS names.
+    let (host, _address) = crate::common::ssrf_guard::assert_url_is_safe(raw)
+        .map_err(|error| format!("Refusing to fetch '{raw}': {error}"))?;
+    let _ = host;
     Ok(url)
 }
 

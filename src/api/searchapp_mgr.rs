@@ -412,6 +412,7 @@ pub struct UpdateSearchAppRequest {
 /// PUT /api/v1/searchapps/{id} — partial update (rename + settings).
 pub async fn update_search_app(
     State(state): State<std::sync::Arc<crate::server::AppState>>,
+    Extension(auth): Extension<crate::server::AuthContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<UpdateSearchAppRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
@@ -429,6 +430,12 @@ pub async fn update_search_app(
             "message": format!("Cannot find search {id}")
         })));
     };
+    if app.owner_id != auth.user_id && !auth.is_admin {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            "You do not have permission to edit this search".into(),
+        ));
+    }
     let mut next = app.clone();
     let mut changed = false;
     if let Some(name) = body.name {

@@ -76,6 +76,22 @@ impl Default for LocalSandbox {
     }
 }
 
+/// Parse the opt-in flag for the local sandbox provider. Only explicit
+/// truthy values enable it; an unset or unrecognized value fails closed.
+fn local_sandbox_allowed(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn local_sandbox_allowed_from_env() -> bool {
+    let raw = std::env::var("RAYRAG_SANDBOX_ALLOW_LOCAL").ok();
+    local_sandbox_allowed(raw.as_deref())
+}
+
 impl LocalSandbox {
     pub fn new(limits: SandboxLimits) -> Self {
         Self {
@@ -93,6 +109,14 @@ impl LocalSandbox {
         language: &str,
         arguments: &Map<String, Value>,
     ) -> Result<SandboxExecution> {
+        // Executing user-supplied code in-process (same OS user as RayRAG, no
+        // chroot/namespace/network isolation) is a privileged escape hatch. It
+        // is disabled unless the operator explicitly opts in.
+        if !local_sandbox_allowed_from_env() {
+            bail!(
+                "Local sandbox execution is disabled. Set RAYRAG_SANDBOX_ALLOW_LOCAL=1 only on a trusted host (local mode has no chroot/namespace/network isolation), or use self_managed/remote sandbox provider."
+            );
+        }
         let normalized = normalize_language(language);
         if self.limits.timeout_seconds == 0 {
             bail!("Execution timeout must be greater than 0 seconds");
@@ -140,11 +164,15 @@ impl LocalSandbox {
             .arg("-c")
             .arg(&shell_cmd)
             .current_dir(dir)
+            // Never inherit the server's credential environment (DB DSN,
+            // provider API keys, tokens). Pass only a minimal execution env.
+            .env_clear()
             .env("HOME", dir)
             .env("TMPDIR", dir)
             .env("MPLBACKEND", "Agg")
             .env("PYTHONUNBUFFERED", "1")
             .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);

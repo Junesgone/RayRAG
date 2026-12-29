@@ -2794,10 +2794,24 @@ pub async fn list_provider_models(
     Path(id): Path<String>,
     Query(query): Query<ProviderModelsQuery>,
 ) -> axum::response::Response {
-    // Upstream exposes this read-only discovery endpoint to every signed-in
-    // user opening Model providers. Tenant/admin mutation rights are checked
-    // only by Verify/Create, not by the picker itself.
-    let _ = auth;
+    // Model discovery with a caller-supplied base_url is an administrative
+    // action. A stored provider key must NEVER be forwarded to a URL chosen by
+    // an arbitrary signed-in user (credential exfiltration + SSRF).
+    let custom_base = query
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if custom_base.is_some() && !auth.is_admin {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": 403,
+                "message": "Administrator access is required to probe a custom base_url"
+            })),
+        )
+            .into_response();
+    }
     let Some(provider) = crate::api::tenant_models::provider_connection_candidate(
         &state.providers,
         &id,
@@ -2809,13 +2823,28 @@ pub async fn list_provider_models(
         )
             .into_response();
     };
-    let base_url = query
-        .base_url
+    let base_url = custom_base.unwrap_or(&provider.api_base);
+    let normalized = |value: &str| value.trim().trim_end_matches('/').to_ascii_lowercase();
+    let same_origin = normalized(base_url) == normalized(&provider.api_base);
+    let query_key = query
+        .api_key
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&provider.api_base);
-    let api_key = query.api_key.as_deref().or(provider.api_key.as_deref());
+        .filter(|value| !value.is_empty());
+    if !same_origin && query_key.is_none() {
+        // With a different base URL, require an explicit key from the caller.
+        // Falling back to provider.api_key or the environment key here would
+        // send a server-side secret to an attacker-controlled host.
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": 400,
+                "message": "api_key is required when base_url differs from the configured provider endpoint"
+            })),
+        )
+            .into_response();
+    }
+    let api_key = query_key.or_else(|| same_origin.then_some(provider.api_key.as_deref()).flatten());
     match crate::model_meta::discover_provider_models(
         &provider.id,
         &provider.name,

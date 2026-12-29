@@ -97,6 +97,15 @@ pub struct DocStore {
 impl DocStore {
     pub fn new(path: &str) -> anyhow::Result<Self> {
         crate::persistence::restore_if_missing(std::path::Path::new(path))?;
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            let removed = crate::persistence::cleanup_stale_temp_files(
+                parent,
+                std::time::Duration::from_secs(3600),
+            );
+            if removed > 0 {
+                tracing::info!(removed, dir = %parent.display(), "Cleaned stale snapshot temp files");
+            }
+        }
         let docs = if std::path::Path::new(path).exists() {
             let data = std::fs::read_to_string(path)?;
             let list: Vec<DocRecord> = serde_json::from_str(&data).map_err(|error| {
