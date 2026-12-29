@@ -356,6 +356,7 @@ pub async fn exchange_code(channel: &OAuthChannel, code: &str) -> anyhow::Result
         .ok_or_else(|| anyhow::anyhow!("channel {} has no token_url", channel.channel))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(channel.timeout_secs.max(1)))
+        .redirect(crate::common::cmd_timeout::safe_redirect_policy())
         .build()?;
     let response = client
         .post(token_url)
@@ -402,6 +403,7 @@ pub async fn fetch_user_info(
         .ok_or_else(|| anyhow::anyhow!("channel {} has no userinfo_url", channel.channel))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(channel.timeout_secs.max(1)))
+        .redirect(crate::common::cmd_timeout::safe_redirect_policy())
         .build()?;
     let response = client
         .get(userinfo_url)

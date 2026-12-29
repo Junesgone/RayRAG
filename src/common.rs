@@ -1641,6 +1641,30 @@ pub mod cmd_timeout {
         std::time::Duration::from_secs(seconds())
     }
 
+    /// True when two URLs share scheme, host and effective port.
+    pub(crate) fn is_same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+        left.scheme() == right.scheme()
+            && left.host_str() == right.host_str()
+            && left.port_or_known_default() == right.port_or_known_default()
+    }
+
+    /// Redirect policy for clients that carry API keys or OAuth/channel
+    /// credentials. Only same-origin redirects are followed (bounded to five
+    /// hops); a cross-origin redirect is returned to the caller instead of
+    /// forwarding custom auth headers (x-api-key/api-key/etc.) to another host.
+    pub(crate) fn safe_redirect_policy() -> reqwest::redirect::Policy {
+        reqwest::redirect::Policy::custom(|attempt| {
+            let Some(previous) = attempt.previous().last() else {
+                return attempt.follow();
+            };
+            if is_same_origin(previous, attempt.url()) && attempt.previous().len() < 5 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    }
+
     /// Build a client from `primary`; if the build fails, log the error and use
     /// `fallback` (which keeps minimal timeout protection) instead of silently
     /// returning a completely timeout-less client. Only if both fail do we fall
@@ -1711,9 +1735,15 @@ pub mod cmd_timeout {
                 reqwest::Client::builder()
                     .timeout(total)
                     .connect_timeout(CONNECT_TIMEOUT)
+                    .redirect(safe_redirect_policy())
                     .build()
             },
-            || reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).build(),
+            || {
+                reqwest::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .redirect(safe_redirect_policy())
+                    .build()
+            },
         )
     }
 
@@ -1811,14 +1841,23 @@ pub mod cmd_timeout {
                     reqwest::Client::builder()
                         .connect_timeout(CONNECT_TIMEOUT)
                         .timeout(timeout)
+                        .redirect(safe_redirect_policy())
                         .build()
                 },
-                || reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).build(),
+                || {
+                    reqwest::Client::builder()
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .redirect(safe_redirect_policy())
+                        .build()
+                },
             ),
             // Local model endpoints deliberately keep no total timeout and no
             // connection timeout (a slow local TLS handshake must be allowed to
             // finish); a build failure is still logged instead of hidden.
-            None => match reqwest::Client::builder().build() {
+            None => match reqwest::Client::builder()
+                .redirect(safe_redirect_policy())
+                .build()
+            {
                 Ok(client) => client,
                 Err(error) => {
                     tracing::error!(

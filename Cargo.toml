@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.145"
+version = "0.130.146"
 edition = "2024"
 rust-version = "1.101"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"

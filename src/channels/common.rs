@@ -100,6 +100,7 @@ pub fn http_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
+        .redirect(crate::common::cmd_timeout::safe_redirect_policy())
         .build()
         .unwrap_or_else(|error| {
             warn!("chat channel HTTP client build failed ({error}); using default client");

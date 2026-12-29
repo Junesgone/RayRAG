@@ -2,6 +2,29 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.146] - 2026-12-30
+
+Maintenance release: credential-redirect hardening, startup task cleanup, NLP helper parity and WhatsApp gateway lifecycle.
+
+### Security
+
+- The public readiness probe (`/api/v1/system/healthz` and `/v1/system/healthz`) no longer exposes `zvec_version` or internal error strings; failures are logged server-side and the probe returns only component status.
+- HTTP clients that carry credentials (LLM/embedding/vision/speech model calls, reranking, sandbox executor, chat-channel APIs, OAuth token/userinfo) now follow only same-origin redirects, capped at five hops. Custom auth headers such as `x-api-key`/`api-key` are no longer forwarded to another host on redirect.
+
+### Runtime
+
+- Startup now prunes terminal `done`/`failed`/`cancelled` tasks whose documents no longer exist, in a single snapshot write. Live orphan tasks are left for the dispatcher to record their failure and are pruned on a later startup; memory tasks are preserved.
+
+### NLP and channels
+
+- Added reusable `tokenize_table`, `attach_media_context` and `docx_question_level` implementations with 16 regression tests; they are public helpers in `src/nlp.rs` and not yet wired into the parser pipeline (DOCX style positions and parser table/media positions are still flattened upstream of chunking).
+- WhatsApp gateway shutdown now sends SIGTERM, waits up to 10 seconds, then falls back to SIGKILL; the wait happens outside the runtime lock so status queries/new syncs are not blocked. A sync-generation token prevents stale concurrent sync/stop calls from overriding newer state.
+
+### Verification
+
+- Full library test suite: **3246 passed / 0 failed / 34 ignored** (Rust 1.101.0).
+- New tests cover cross-origin redirect policy, orphan task pruning, NLP table/media/docx helpers and wrapper/gateway graceful-stop behavior.
+
 ## [0.130.145] - 2026-12-30
 
 Follow-up hardening release: sandbox process isolation, verified channel callbacks, startup task recovery and snapshot-mirror resilience.

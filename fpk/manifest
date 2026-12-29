@@ -1,5 +1,5 @@
 appname               = rayrag
-version               = 0.130.145
+version               = 0.130.146
 display_name          = RayRAG
 desc                  = RayRAG 是 Rust 编写的 RAGFlow 兼容知识库与智能体服务：内置 PostgreSQL 与 zvec，支持 PDF/Office/图片等文档解析、向量检索、知识库问答、聊天、搜索、智能体、MCP、文件与记忆管理；首次注册账户即管理员，开箱即用。欢迎各位在 https://github.com/Junesgone/RayRAG 或 邮箱junesgone@foxmail.com 提出改进和问题。
 source                = thirdparty
@@ -14,4 +14,4 @@ service_port          = 9395
 checkport             = false
 ctl_stop              = true
 os_min_version        = 1.1.3100
-changelog             = v0.130.145: 沙箱进程组超时回收与探测门禁、Discord/QQBot Ed25519 与飞书加密事件、渠道记录周期协调、启动恢复 RUNNING 文档、PostgreSQL 镜像重连与心跳降频。
+changelog             = v0.130.146: 凭据型 HTTP 客户端限制同源重定向、公共健康探针脱敏、启动清理无主终态任务、NLP 表格/媒体/标题辅助函数、WhatsApp 网关优雅停止与代际保护。

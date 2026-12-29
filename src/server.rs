@@ -9980,6 +9980,19 @@ pub async fn run(
             "Reconciled documents left RUNNING by failed or missing tasks at startup"
         );
     }
+    let live_doc_ids: std::collections::HashSet<String> = state
+        .docs
+        .list_all()
+        .into_iter()
+        .map(|doc| doc.id)
+        .collect();
+    match state.tasks.prune_terminal_orphans(&live_doc_ids) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(removed, "Pruned terminal tasks whose documents no longer exist");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!(%error, "Failed to prune orphan terminal tasks at startup"),
+    }
     start_document_task_dispatcher(state.clone());
     start_data_source_refresh(state.clone());
     start_mirror_repair(state.clone());

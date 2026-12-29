@@ -463,6 +463,7 @@ impl RemoteReranker {
                 reqwest::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(5))
                     .timeout(std::time::Duration::from_secs(30))
+                    .redirect(crate::common::cmd_timeout::safe_redirect_policy())
                     .build()
                     .expect("valid reranker HTTP client configuration")
             },

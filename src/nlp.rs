@@ -1993,3 +1993,720 @@ fn eval_query_node(node: &QueryNode, fields: &FieldIndexes) -> (bool, f64) {
 }
 
 
+
+// ── Media-aware chunk helpers (rag/nlp/__init__.py:375,409,1201) ──
+//
+// Ports of the long-tail helpers used by the PDF/DOCX/paper/book/manual
+// parsers:
+//
+//   * `tokenize_table` (nlp/__init__.py:375-406)
+//   * `attach_media_context` (nlp/__init__.py:409-704)
+//   * `docx_question_level` (nlp/__init__.py:1201-1211)
+//
+// They reuse the project's `ChunkDoc` / `tokenize_doc` / `add_positions`
+// (`crate::naive`), `token_count` (`crate::chunk`) and `BULLET_PATTERN` /
+// `anchored` (`crate::paper`). Upstream stores these fields on plain Python
+// dicts; the Rust port wraps `ChunkDoc` in `TokenizedMedia`, adding the
+// media-only keys (`image`, `text`, `page_number`, `top`, `bottom`, `x0`).
+
+use crate::chunk::token_count;
+use crate::naive::{ChunkDoc, add_positions, tokenize_doc};
+use crate::paper::{BULLET_PATTERN, anchored};
+use std::collections::BTreeMap;
+
+/// A table block in the shape RAGFlow's PDF/DOCX extractors hand to
+/// `tokenize_table`: upstream `tbls` is a list of `((img, rows), poss)`.
+#[derive(Debug, Clone, Default)]
+pub struct TableBlock {
+    /// Optional image crop/reference for the table region.
+    pub image: Option<String>,
+    /// Table body: either a pre-rendered string or a list of row strings.
+    pub rows: TableRows,
+    /// Position rows `(pn, left, right, top, bottom)` (0-based page; converted
+    /// to 1-based page numbers by `add_positions`).
+    pub positions: Vec<(f64, f64, f64, f64, f64)>,
+}
+
+/// Upstream `rows` accepts either a string or a list of row strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableRows {
+    /// Pre-rendered table text (often HTML `<table>...` or markdown).
+    Text(String),
+    /// Row strings joined with `"; "` (English) or `"； "` (Chinese) in
+    /// batches of `batch_size`.
+    Rows(Vec<String>),
+}
+
+impl Default for TableRows {
+    fn default() -> Self {
+        TableRows::Text(String::new())
+    }
+}
+
+impl TableRows {
+    /// Build a row-list payload from any string-like iterator.
+    pub fn rows<I, S>(rows: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        TableRows::Rows(rows.into_iter().map(Into::into).collect())
+    }
+}
+
+impl From<&str> for TableRows {
+    fn from(value: &str) -> Self {
+        TableRows::Text(value.to_string())
+    }
+}
+
+impl From<String> for TableRows {
+    fn from(value: String) -> Self {
+        TableRows::Text(value)
+    }
+}
+
+impl From<Vec<String>> for TableRows {
+    fn from(value: Vec<String>) -> Self {
+        TableRows::Rows(value)
+    }
+}
+
+impl From<Vec<&str>> for TableRows {
+    fn from(value: Vec<&str>) -> Self {
+        TableRows::rows(value)
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for TableRows {
+    fn from(value: [&str; N]) -> Self {
+        TableRows::rows(value)
+    }
+}
+
+impl TableBlock {
+    /// Build a block with `rows` and `positions`, no image.
+    pub fn new(rows: impl Into<TableRows>, positions: Vec<(f64, f64, f64, f64, f64)>) -> Self {
+        Self {
+            image: None,
+            rows: rows.into(),
+            positions,
+        }
+    }
+
+    /// Attach an image reference (empty strings are treated as absent,
+    /// matching Python truthiness for `if img:`).
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        let image = image.into();
+        self.image = (!image.is_empty()).then_some(image);
+        self
+    }
+}
+
+/// Media-aware ES document used by [`tokenize_table`] and
+/// [`attach_media_context`]. Wraps [`ChunkDoc`] (keeping the standard ES
+/// fields shared with `tokenize_chunks`) and adds the media-only keys that
+/// upstream stores on the same dict.
+#[derive(Debug, Clone, Default)]
+pub struct TokenizedMedia {
+    /// Standard tokenized chunk fields (`content_with_weight`, `content_ltks`,
+    /// `content_sm_ltks`, `page_num_int`, `position_int`, `top_int`,
+    /// `doc_type_kwd`, ...).
+    pub doc: ChunkDoc,
+    /// Upstream `image` key (truthy when non-empty).
+    pub image: Option<String>,
+    /// Upstream `text` key. `None` means the chunk carries
+    /// `doc.content_with_weight`; `Some` (with an empty
+    /// `content_with_weight`) models chunks assembled from raw `text` dicts and
+    /// is what `attach_media_context` reads/writes instead of
+    /// `content_with_weight`.
+    pub text: Option<String>,
+    /// Upstream `page_number` fallback when `page_num_int` is absent/empty.
+    pub page_number: Option<i64>,
+    /// Upstream `top` fallback when `top_int` is absent/empty.
+    pub top: Option<f64>,
+    /// Upstream `bottom` fallback paired with `top`/`top_int`.
+    pub bottom: Option<f64>,
+    /// Upstream `x0` fallback for the left edge when `position_int` is absent.
+    pub x0: Option<f64>,
+}
+
+impl TokenizedMedia {
+    /// Wrap an existing tokenized [`ChunkDoc`].
+    pub fn new(doc: ChunkDoc) -> Self {
+        Self {
+            doc,
+            ..Default::default()
+        }
+    }
+
+    /// Build a chunk carrying upstream's raw `text` key instead of
+    /// `content_with_weight`.
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Set the upstream `image` reference.
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        let image = image.into();
+        self.image = (!image.is_empty()).then_some(image);
+        self
+    }
+
+    /// Set the upstream `doc_type_kwd` (`"table"`, `"image"`, ...).
+    pub fn with_doc_type(mut self, doc_type: impl Into<String>) -> Self {
+        self.doc.doc_type_kwd = Some(doc_type.into());
+        self
+    }
+
+    /// Add positions through [`add_positions`] (page numbers become 1-based).
+    pub fn with_positions(mut self, positions: &[(f64, f64, f64, f64, f64)]) -> Self {
+        add_positions(&mut self.doc, positions);
+        self
+    }
+
+    /// `get_text` from upstream: `content_with_weight` when present, else
+    /// `text`, else `""`.
+    pub fn get_content(&self) -> &str {
+        media_get_text(self)
+    }
+}
+
+/// `tokenize_table` — mirrors nlp/__init__.py:375-406.
+///
+/// Turns extracted table blocks into ES documents. Empty tables are skipped.
+/// String rows are tokenized as-is; row lists are joined in batches of
+/// `batch_size` (clamped to at least 1 so a zero batch size cannot loop
+/// forever) with `"; "` for English and `"； "` for Chinese. `doc_type_kwd`
+/// is `"table"`, except blocks carrying an image whose content has no `<tr>`
+/// marker: those become `"image"`. `positions` are converted via
+/// [`add_positions`] (0-based page -> 1-based `page_num_int`).
+pub fn tokenize_table(
+    tbls: &[TableBlock],
+    doc: &ChunkDoc,
+    eng: bool,
+    batch_size: usize,
+) -> Vec<TokenizedMedia> {
+    let batch_size = batch_size.max(1);
+    let separator = if eng { "; " } else { "； " };
+    let mut res = Vec::new();
+    for block in tbls {
+        let image = block
+            .image
+            .as_deref()
+            .filter(|image| !image.is_empty())
+            .map(str::to_string);
+        match &block.rows {
+            TableRows::Text(rows) => {
+                if rows.is_empty() {
+                    continue;
+                }
+                let mut d = TokenizedMedia {
+                    doc: doc.clone(),
+                    image: image.clone(),
+                    ..Default::default()
+                };
+                tokenize_doc(&mut d.doc, rows);
+                d.doc.doc_type_kwd = Some("table".to_string());
+                if d.image.is_some() && !d.doc.content_with_weight.contains("<tr>") {
+                    d.doc.doc_type_kwd = Some("image".to_string());
+                }
+                if !block.positions.is_empty() {
+                    add_positions(&mut d.doc, &block.positions);
+                }
+                res.push(d);
+            }
+            TableRows::Rows(rows) => {
+                if rows.is_empty() {
+                    continue;
+                }
+                for batch in rows.chunks(batch_size) {
+                    let mut d = TokenizedMedia {
+                        doc: doc.clone(),
+                        image: image.clone(),
+                        ..Default::default()
+                    };
+                    let joined = batch.join(separator);
+                    tokenize_doc(&mut d.doc, &joined);
+                    d.doc.doc_type_kwd = Some("table".to_string());
+                    if d.image.is_some() && !d.doc.content_with_weight.contains("<tr>") {
+                        d.doc.doc_type_kwd = Some("image".to_string());
+                    }
+                    add_positions(&mut d.doc, &block.positions);
+                    res.push(d);
+                }
+            }
+        }
+    }
+    res
+}
+
+/// `attach_media_context` — mirrors nlp/__init__.py:409-704.
+///
+/// Attaches surrounding text-chunk content to media chunks (table/image).
+/// Best-effort ordering: if positional info exists on any chunk, chunks are
+/// ordered by `(page, top, left, original index)` before collecting context;
+/// unpositioned chunks keep their relative order after the positioned ones.
+/// Context is selected from the text chunk whose page bounds overlap the
+/// media bounds with the closest vertical midpoint; failing that, the nearest
+/// text neighbor at the edge of the media page is used. Pre-context is taken
+/// from the sentence ending at the text chunk's middle sentence (inclusive),
+/// post-context from the following sentences, each capped by the media token
+/// budget. Combined content is `prev + self + next` joined with `\n`; tokens
+/// are recomputed when the content changed. Chunks are reordered in place
+/// when any chunk has positional info.
+pub fn attach_media_context(
+    chunks: &mut Vec<TokenizedMedia>,
+    table_context_size: usize,
+    image_context_size: usize,
+) {
+    if chunks.is_empty() || (table_context_size == 0 && image_context_size == 0) {
+        return;
+    }
+
+    let mut positioned: Vec<(usize, i64, i64, i64)> = Vec::new();
+    let mut unpositioned: Vec<usize> = Vec::new();
+    for (idx, ck) in chunks.iter().enumerate() {
+        let (pn, top, left) = media_extract_position(ck);
+        if let (Some(pn), Some(top)) = (pn, top) {
+            positioned.push((idx, pn, top as i64, left.unwrap_or(0.0) as i64));
+        } else {
+            unpositioned.push(idx);
+        }
+    }
+    let has_positioned = !positioned.is_empty();
+    let ordered_indices: Vec<usize> = if has_positioned {
+        positioned.sort_by_key(|&(idx, pn, top, left)| (pn, top, left, idx));
+        let mut ordered: Vec<usize> = positioned.iter().map(|&(idx, _, _, _)| idx).collect();
+        ordered.extend(unpositioned.iter().copied());
+        ordered
+    } else {
+        (0..chunks.len()).collect()
+    };
+
+    let mut text_bounds: Vec<(usize, BTreeMap<i64, (f64, f64)>)> = Vec::new();
+    for (idx, ck) in chunks.iter().enumerate() {
+        if !media_is_text_chunk(ck) {
+            continue;
+        }
+        let bounds = media_bounds_by_page(ck);
+        if !bounds.is_empty() {
+            text_bounds.push((idx, bounds));
+        }
+    }
+
+    for &idx in &ordered_indices {
+        let is_image = media_is_image_chunk(&chunks[idx]);
+        let is_table = media_is_table_chunk(&chunks[idx]);
+        let token_budget = if is_image {
+            image_context_size
+        } else if is_table {
+            table_context_size
+        } else {
+            0
+        };
+        if token_budget == 0 {
+            continue;
+        }
+
+        let media_bounds = media_bounds_by_page(&chunks[idx]);
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist: Option<f64> = None;
+        if !media_bounds.is_empty() && !text_bounds.is_empty() {
+            for (text_idx, bounds) in &text_bounds {
+                for (pn, &(t_top, t_bottom)) in bounds {
+                    let Some(&(m_top, m_bottom)) = media_bounds.get(pn) else {
+                        continue;
+                    };
+                    if m_bottom < t_top || m_top > t_bottom {
+                        continue;
+                    }
+                    let m_mid = (m_top + m_bottom) / 2.0;
+                    let t_mid = (t_top + t_bottom) / 2.0;
+                    let dist = (m_mid - t_mid).abs();
+                    if best_dist.map_or(true, |d| dist < d) {
+                        best_dist = Some(dist);
+                        best_idx = Some(*text_idx);
+                    }
+                }
+            }
+        }
+        if best_idx.is_none() && !media_bounds.is_empty() {
+            let media_page = *media_bounds.keys().next().expect("non-empty bounds");
+            let mut page_order: Vec<usize> = Vec::new();
+            for &ordered_idx in &ordered_indices {
+                let (pn, _, _) = media_extract_position(&chunks[ordered_idx]);
+                if pn == Some(media_page) {
+                    page_order.push(ordered_idx);
+                }
+            }
+            if let Some(pos) = page_order.iter().position(|&x| x == idx) {
+                if pos == 0 {
+                    for &neighbor in &page_order[pos + 1..] {
+                        if media_is_text_chunk(&chunks[neighbor]) {
+                            best_idx = Some(neighbor);
+                            break;
+                        }
+                    }
+                } else if pos == page_order.len() - 1 {
+                    for &neighbor in page_order[..pos].iter().rev() {
+                        if media_is_text_chunk(&chunks[neighbor]) {
+                            best_idx = Some(neighbor);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut prev_ctx = Vec::new();
+        let mut next_ctx = Vec::new();
+        if let Some(best) = best_idx {
+            let base_text = media_get_text(&chunks[best]).to_string();
+            let sentences = split_media_sentences(&base_text);
+            if !sentences.is_empty() {
+                let boundary_idx = find_mid_sentence_index(&sentences);
+                let (prev, next) =
+                    collect_context_from_sentences(&sentences, boundary_idx, token_budget);
+                prev_ctx = prev;
+                next_ctx = next;
+            }
+        }
+        if prev_ctx.is_empty() && next_ctx.is_empty() {
+            continue;
+        }
+
+        let original = media_get_text(&chunks[idx]).to_string();
+        let self_text = original.clone();
+        let mut pieces = prev_ctx;
+        if !self_text.is_empty() {
+            pieces.push(self_text);
+        }
+        pieces.extend(next_ctx);
+        let combined = pieces.join("\n");
+        media_set_text(&mut chunks[idx], combined.clone());
+        if combined != original {
+            let ltks = rag_tokenize(&combined);
+            chunks[idx].doc.content_ltks =
+                ltks.split_whitespace().map(String::from).collect();
+            let sm_ltks = rag_fine_grained_tokenize(&ltks);
+            chunks[idx].doc.content_sm_ltks =
+                sm_ltks.split_whitespace().map(String::from).collect();
+        }
+    }
+
+    if has_positioned {
+        let reordered: Vec<TokenizedMedia> =
+            ordered_indices.iter().map(|&i| chunks[i].clone()).collect();
+        *chunks = reordered;
+    }
+}
+
+fn media_get_text(ck: &TokenizedMedia) -> &str {
+    if ck.text.is_some() && ck.doc.content_with_weight.is_empty() {
+        ck.text.as_deref().unwrap_or("")
+    } else {
+        &ck.doc.content_with_weight
+    }
+}
+
+fn media_text_key_mode(ck: &TokenizedMedia) -> bool {
+    ck.text.is_some() && ck.doc.content_with_weight.is_empty()
+}
+
+fn media_set_text(ck: &mut TokenizedMedia, combined: String) {
+    if media_text_key_mode(ck) {
+        ck.text = Some(combined);
+    } else {
+        ck.doc.content_with_weight = combined;
+    }
+}
+
+fn media_is_image_chunk(ck: &TokenizedMedia) -> bool {
+    if ck.doc.doc_type_kwd.as_deref() == Some("image") {
+        return true;
+    }
+    let has_text = !media_get_text(ck).trim().is_empty();
+    ck.image.as_deref().is_some_and(|image| !image.is_empty()) && !has_text
+}
+
+fn media_is_table_chunk(ck: &TokenizedMedia) -> bool {
+    ck.doc.doc_type_kwd.as_deref() == Some("table")
+}
+
+fn media_is_text_chunk(ck: &TokenizedMedia) -> bool {
+    !media_is_image_chunk(ck) && !media_is_table_chunk(ck)
+}
+
+fn split_media_sentences(text: &str) -> Vec<String> {
+    const DELIMITERS: &[char] = &[
+        '.', '。', '！', '？', '!', '?', '；', ';', '：', ':', '\n',
+    ];
+    let mut sentences = Vec::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        buf.push(ch);
+        if DELIMITERS.contains(&ch) {
+            sentences.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        sentences.push(buf);
+    }
+    sentences
+}
+
+fn trim_media_to_tokens(text: &str, token_budget: usize, from_tail: bool) -> String {
+    if token_budget == 0 || text.is_empty() {
+        return String::new();
+    }
+    let sentences = split_media_sentences(text);
+    if sentences.is_empty() {
+        return String::new();
+    }
+    let mut collected: Vec<String> = Vec::new();
+    let mut remaining = token_budget;
+    let seq: Vec<&String> = if from_tail {
+        sentences.iter().rev().collect()
+    } else {
+        sentences.iter().collect()
+    };
+    for s in seq {
+        let tks = token_count(s);
+        if tks == 0 {
+            continue;
+        }
+        if tks > remaining {
+            collected.push(s.clone());
+            break;
+        }
+        collected.push(s.clone());
+        remaining -= tks;
+    }
+    if from_tail {
+        collected.reverse();
+    }
+    collected.join("")
+}
+
+fn find_mid_sentence_index(sentences: &[String]) -> usize {
+    if sentences.is_empty() {
+        return 0;
+    }
+    let total: usize = sentences.iter().map(|s| token_count(s)).sum();
+    if total == 0 {
+        return sentences.len() / 2;
+    }
+    let target = total as f64 / 2.0;
+    let mut best_idx = 0usize;
+    let mut best_diff: Option<f64> = None;
+    let mut cum = 0usize;
+    for (i, s) in sentences.iter().enumerate() {
+        cum += token_count(s);
+        let diff = (cum as f64 - target).abs();
+        if best_diff.map_or(true, |d| diff < d) {
+            best_diff = Some(diff);
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+fn collect_context_from_sentences(
+    sentences: &[String],
+    boundary_idx: usize,
+    token_budget: usize,
+) -> (Vec<String>, Vec<String>) {
+    if sentences.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let boundary_idx = boundary_idx.min(sentences.len() - 1);
+
+    let mut prev_ctx = Vec::new();
+    let mut remaining_prev = token_budget;
+    for s in sentences[..=boundary_idx].iter().rev() {
+        if remaining_prev == 0 {
+            break;
+        }
+        let mut tks = token_count(s);
+        if tks == 0 {
+            continue;
+        }
+        let mut piece = s.clone();
+        if tks > remaining_prev {
+            piece = trim_media_to_tokens(s, remaining_prev, true);
+            tks = token_count(&piece);
+        }
+        prev_ctx.push(piece);
+        remaining_prev = remaining_prev.saturating_sub(tks);
+    }
+    prev_ctx.reverse();
+
+    let mut next_ctx = Vec::new();
+    let mut remaining_next = token_budget;
+    for s in &sentences[boundary_idx + 1..] {
+        if remaining_next == 0 {
+            break;
+        }
+        let mut tks = token_count(s);
+        if tks == 0 {
+            continue;
+        }
+        let mut piece = s.clone();
+        if tks > remaining_next {
+            piece = trim_media_to_tokens(s, remaining_next, false);
+            tks = token_count(&piece);
+        }
+        next_ctx.push(piece);
+        remaining_next = remaining_next.saturating_sub(tks);
+    }
+    (prev_ctx, next_ctx)
+}
+
+fn media_bounds_by_page(ck: &TokenizedMedia) -> BTreeMap<i64, (f64, f64)> {
+    let mut bounds = BTreeMap::new();
+    if let Some(positions) = ck.doc.position_int.as_ref().filter(|v| !v.is_empty()) {
+        for &(pn, _left, _right, top, bottom) in positions {
+            let mut top_val = top as f64;
+            let mut bottom_val = bottom as f64;
+            if bottom_val < top_val {
+                std::mem::swap(&mut top_val, &mut bottom_val);
+            }
+            bounds
+                .entry(pn)
+                .and_modify(|bounds: &mut (f64, f64)| {
+                    bounds.0 = bounds.0.min(top_val);
+                    bounds.1 = bounds.1.max(bottom_val);
+                })
+                .or_insert((top_val, bottom_val));
+        }
+        return bounds;
+    }
+    let pn = ck
+        .doc
+        .page_num_int
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.first().copied())
+        .or(ck.page_number);
+    let Some(pn) = pn else {
+        return bounds;
+    };
+    let top = ck
+        .doc
+        .top_int
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.first().copied())
+        .map(|t| t as f64)
+        .or(ck.top);
+    let Some(top) = top else {
+        return bounds;
+    };
+    let mut top_val = top;
+    let mut bottom_val = ck.bottom.unwrap_or(top_val);
+    if bottom_val < top_val {
+        std::mem::swap(&mut top_val, &mut bottom_val);
+    }
+    bounds.insert(pn, (top_val, bottom_val));
+    bounds
+}
+
+fn media_extract_position(ck: &TokenizedMedia) -> (Option<i64>, Option<f64>, Option<f64>) {
+    let pn = ck
+        .doc
+        .page_num_int
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.first().copied())
+        .or(ck.page_number);
+    let top = ck
+        .doc
+        .top_int
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.first().copied())
+        .map(|t| t as f64)
+        .or(ck.top);
+    let left = ck
+        .doc
+        .position_int
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.first())
+        .map(|p| p.1 as f64)
+        .or(ck.x0);
+    (pn, top, left)
+}
+
+/// `docx_question_level` — mirrors nlp/__init__.py:1201-1211.
+///
+/// Normalizes U+3000 to spaces and trims the paragraph text, then returns
+/// `(level, normalized_text)`. Heading styles return the trailing integer of
+/// the style name (`"Heading 2"` -> 2; for interoperability with RayRAG's
+/// DOCX parser, `"heading 2"`, `"Heading2"` and `"标题 2"` are accepted as
+/// well). Otherwise, when `bull >= 0`, `txt` is matched against
+/// `BULLET_PATTERN[bull]` with `re.match` semantics: the first matching
+/// pattern returns `j + 1`, and no match returns `family_len + 1`. `bull < 0`
+/// returns `(0, txt)` (not a question). Out-of-range `bull` and malformed
+/// heading style names return `(0, txt)` instead of raising like upstream.
+pub fn docx_question_level(
+    text: &str,
+    style_name: Option<&str>,
+    bull: i64,
+) -> (usize, String) {
+    let txt = text.replace('\u{3000}', " ").trim().to_string();
+    if let Some(style) = style_name.filter(|style| !style.is_empty()) {
+        if let Some(level) = heading_style_level(style) {
+            return (level, txt);
+        }
+        if is_heading_style(style) {
+            return (0, txt);
+        }
+    }
+    if bull < 0 {
+        return (0, txt);
+    }
+    let Ok(idx) = usize::try_from(bull) else {
+        return (0, txt);
+    };
+    let Some(family) = BULLET_PATTERN.get(idx) else {
+        return (0, txt);
+    };
+    for (j, title) in family.iter().enumerate() {
+        if anchored(title).is_match(&txt) {
+            return (j + 1, txt);
+        }
+    }
+    (family.len() + 1, txt)
+}
+
+fn is_heading_style(style: &str) -> bool {
+    style.starts_with("Heading")
+        || style.starts_with("标题")
+        || (style.len() >= 7
+            && style.is_char_boundary(7)
+            && style.as_bytes()[..7].eq_ignore_ascii_case(b"heading"))
+}
+
+fn heading_style_level(style: &str) -> Option<usize> {
+    let rest = if style.starts_with("Heading") {
+        &style[7..]
+    } else if style.len() >= 7
+        && style.is_char_boundary(7)
+        && style.as_bytes()[..7].eq_ignore_ascii_case(b"heading")
+    {
+        &style[7..]
+    } else if let Some(rest) = style.strip_prefix("标题") {
+        rest
+    } else {
+        return None;
+    };
+    let token = rest.split_whitespace().last()?;
+    token.parse::<usize>().ok()
+}
+
+

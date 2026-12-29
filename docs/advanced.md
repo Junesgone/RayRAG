@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-- 版本：**v0.130.145**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.117.3**（完整 ML 流水线 `docling-ml` 为可选特性）。
+- 版本：**v0.130.146**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.117.3**（完整 ML 流水线 `docling-ml` 为可选特性）。
 - 运行形态：纯 Linux（直接运行二进制）、Docker Compose 与 fnOS FPK 均为一等支持；向量后端 zvec **0.9.0**，元数据镜像到 **PostgreSQL 18.7**（本地 JSON 为运行真源），不使用 MySQL。
 - 许可：Apache License 2.0，见 `LICENSE`；对标来源与第三方资产说明见 `NOTICE`。
 

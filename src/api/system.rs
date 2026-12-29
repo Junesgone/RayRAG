@@ -1359,6 +1359,11 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     if let Err(error) = &zvec {
         errors.push(format!("zvec: {error}"));
     }
+    if !errors.is_empty() {
+        // Keep internal error strings (storage paths, DSN fragments, versions)
+        // in the server log; the public readiness probe only reports a status.
+        tracing::warn!(?errors, "health check reported unhealthy components");
+    }
     let status = if errors.is_empty() {
         axum::http::StatusCode::OK
     } else {
@@ -1372,8 +1377,6 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> Response {
                 "status": if errors.is_empty() { "healthy" } else { "unhealthy" },
                 "postgres": match postgres { Ok(true) => "healthy", Ok(false) => "disabled", Err(_) => "unhealthy" },
                 "zvec": match zvec { Ok(true) => "healthy", Ok(false) => "disabled", Err(_) => "unhealthy" },
-                "zvec_version": crate::store::zvec_version(),
-                "errors": errors,
             }
         })),
     )

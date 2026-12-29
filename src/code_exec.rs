@@ -144,11 +144,13 @@ impl SandboxClient {
             || {
                 reqwest::Client::builder()
                     .timeout(crate::common::cmd_timeout::duration())
+                    .redirect(crate::common::cmd_timeout::safe_redirect_policy())
                     .build()
             },
             || {
                 reqwest::Client::builder()
                     .timeout(Duration::from_secs(timeout_secs))
+                    .redirect(crate::common::cmd_timeout::safe_redirect_policy())
                     .build()
             },
         );

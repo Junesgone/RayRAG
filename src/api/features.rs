@@ -5502,6 +5502,26 @@ impl TaskQueue {
         })
     }
 
+    /// Drop terminal tasks (`done`/`failed`/`cancelled`) whose document no
+    /// longer exists. Memory tasks are keyed by memory id and are kept. Live
+    /// orphan tasks are kept so the dispatcher can record their failure first;
+    /// they are pruned on a later startup. Returns the number removed.
+    pub fn prune_terminal_orphans(
+        &self,
+        live_doc_ids: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<usize> {
+        self.mutate_if_changed(|tasks| {
+            let before = tasks.len();
+            tasks.retain(|task| {
+                task.task_type == "memory"
+                    || live_doc_ids.contains(&task.doc_id)
+                    || !matches!(task.status.as_str(), "done" | "failed" | "cancelled")
+            });
+            let removed = before.saturating_sub(tasks.len());
+            Ok((removed, removed > 0))
+        })
+    }
+
     fn mutate<T>(
         &self,
         mutation: impl FnOnce(&mut Vec<Task>) -> anyhow::Result<T>,
