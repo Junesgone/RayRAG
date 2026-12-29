@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-- 版本：**v0.130.146**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.117.3**（完整 ML 流水线 `docling-ml` 为可选特性）。
+- 版本：**v0.130.147**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.127.1**（完整 ML 流水线 `docling-ml` 为可选特性）。
 - 运行形态：纯 Linux（直接运行二进制）、Docker Compose 与 fnOS FPK 均为一等支持；向量后端 zvec **0.9.0**，元数据镜像到 **PostgreSQL 18.7**（本地 JSON 为运行真源），不使用 MySQL。
 - 许可：Apache License 2.0，见 `LICENSE`；对标来源与第三方资产说明见 `NOTICE`。
 
@@ -49,7 +49,7 @@ Document (.pdf/.docx/.xlsx/.pptx/.html/.md/.csv/.txt/图片/音视频)
 
 ### 默认解析器与格式支持
 
-- **Docling（默认版面解析器）**：新建知识库默认 `layout_recognize=Docling`。默认构建（仅 `pdf-text`）的嵌入式 Rust Docling 转换器（docling.rs 2.117.3）直接输出 Docling 文档模型与 Markdown，支持带文本层的 PDF 以及 DOCX、XLSX、PPTX、HTML、Markdown、email 等，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误。CSV 由独立解析器处理。
+- **Docling（默认版面解析器）**：新建知识库默认 `layout_recognize=Docling`。默认构建（仅 `pdf-text`）的嵌入式 Rust Docling 转换器（docling.rs 2.127.1）直接输出 Docling 文档模型与 Markdown，支持带文本层的 PDF 以及 DOCX、XLSX、PPTX、HTML、Markdown、email 等，无需 Python、PyTorch、ONNX Runtime 或模型下载；扫描件/纯图片 PDF 会返回明确错误。CSV 由独立解析器处理。
 - **可选 `docling-ml` 特性**：需要完整 layout/TableFormer/OCR 时显式启用 `docling-ml`（默认镜像与 FPK 包不启用，也不随附 ONNX Runtime 与模型）；模型查找顺序、单文件覆盖、无模型回退与 Docker 用法见下文 Docling 章节。需要完整 ML 解析但不想本地装模型时，可改用 `DOCLING_SERVER_URL` 指向远程 `docling-serve`。
 - **结构化解析方法（`chunk_method`）**：知识库 Configuration 可选择 General（naive）、Book、Email、Laws、Manual、One、Paper、Picture、Presentation、Q&A、Table、Tag、Resume（API 另接受 `knowledge_graph`、`audio`）；未知方法回退 General（naive）。Book/Paper/Laws/Manual 按标题层级、Email 按 RFC822/MIME、Presentation 按页、Q&A 按问答对、Table 按表头/行、Tag 按描述–标签对、Resume 按字段整理已提取文本；PDF/Office 仍先走版面/OCR 提取。Resume 默认使用内置中英文正则提取（管线另提供四个子任务的可选 LLM 抽取接口，失败时回退正则并记录 warning；当前生产解析流程尚未自动注入对话模型）；后处理包含来源文本校验、日期/电话/性别归一化、公司/日期重叠去重与必需字段补全，最终按基本信息、教育、技能与证书、工作概览及逐段经历切块。
 - **Office / CSV / 文本**：DOCX、XLSX、XLS（calamine 原生读取）、PPTX、HTML、Markdown、TXT、CSV、YAML/YML、TOML、EML；旧版 DOC 需先转换为 DOCX。CSV/XLS/XLSX 包含 1000 行之后的数据、全部工作表、可读日期时间和 True/False 布尔值。
@@ -508,7 +508,7 @@ docker compose --env-file .env up -d --build
 ## 依赖
 
 - [zvec-rust](https://github.com/zvec-ai/zvec-rust) — zvec 向量数据库 Rust 绑定（v0.9.0）
-- [docling.rs](https://github.com/docling-project/docling.rs) 2.117.3 — Docling 的 Rust 移植（可选 `docling-ml` 完整 ML 流水线）
+- [docling.rs](https://github.com/docling-project/docling.rs) 2.127.1 — Docling 的 Rust 移植（可选 `docling-ml` 完整 ML 流水线）
 - [lopdf](https://crates.io/crates/lopdf) — PDF 解析与 DocGenerator 纯 Rust 生成
 - [docx-rs](https://crates.io/crates/docx-rs) — DOCX 解析及生成结果回读验证
 - [leiden-rs](https://crates.io/crates/leiden-rs) 0.8.1 — GraphRAG hierarchical Leiden 社区发现

@@ -2053,6 +2053,109 @@ fn deref_with_id<'a>(
     }
 }
 
+/// Validate `/ToUnicode` mappings reachable from each page's Resources.
+///
+/// Docling's text-layer reader treats an unreadable CMap as absent and falls
+/// back to the font encoding; RayRAG's native parser reports the damaged
+/// mapping instead of guessing. Only structural CMap damage is checked here —
+/// unusual but decodable font encodings stay Docling's business.
+pub(crate) fn validate_font_mappings(doc: &Document) -> crate::Result<()> {
+    let limit = super::pdf_stream::stream_limit_bytes();
+    let cmap_dirs = super::pdf_render::ghostscript_cmap_dirs();
+    let mut output_bytes = limit;
+    let mut budget = PdfTextBudget {
+        limit,
+        font_mapping_bytes: limit,
+        run_bytes: limit,
+        output_bytes: &mut output_bytes,
+        cmap_dirs: &cmap_dirs,
+    };
+    let mut pages: Vec<(u32, lopdf::ObjectId)> = doc
+        .get_pages()
+        .iter()
+        .map(|(number, id)| (*number, *id))
+        .collect();
+    pages.sort_by_key(|(number, _)| *number);
+    for (number, page_id) in pages {
+        let resources = inherited(doc, page_id, b"Resources").and_then(|value| as_dict(doc, value));
+        let mut visited = std::collections::HashSet::new();
+        validate_resources_fonts(doc, resources, &mut budget, &mut visited, 0)
+            .map_err(|error| anyhow::anyhow!("PDF page {number}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn validate_resources_fonts(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    budget: &mut PdfTextBudget<'_>,
+    visited: &mut std::collections::HashSet<lopdf::ObjectId>,
+    depth: usize,
+) -> crate::Result<()> {
+    if depth > 32 {
+        return Ok(());
+    }
+    let Some(resources) = resources else {
+        return Ok(());
+    };
+    if let Some(fonts) = dict_entry(doc, resources, b"Font") {
+        for (name, value) in fonts.iter() {
+            let Some(font) = as_dict(doc, value) else {
+                continue;
+            };
+            validate_font_to_unicode(doc, font, budget).map_err(|error| {
+                anyhow::anyhow!("font {}: {error}", String::from_utf8_lossy(name))
+            })?;
+        }
+    }
+    if let Some(xobjects) = dict_entry(doc, resources, b"XObject") {
+        for (_name, value) in xobjects.iter() {
+            let Some((object_id, object)) = deref_with_id(doc, value) else {
+                continue;
+            };
+            if let Some(id) = object_id && !visited.insert(id) {
+                continue;
+            }
+            let Ok(stream) = object.as_stream() else {
+                continue;
+            };
+            let is_form = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .map(|name| name == b"Form")
+                .unwrap_or(false);
+            if !is_form {
+                continue;
+            }
+            let nested = dict_entry(doc, &stream.dict, b"Resources");
+            validate_resources_fonts(doc, nested, budget, visited, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_font_to_unicode(
+    doc: &Document,
+    font: &Dictionary,
+    budget: &mut PdfTextBudget<'_>,
+) -> crate::Result<()> {
+    let Ok(object) = font.get(b"ToUnicode") else {
+        return Ok(());
+    };
+    let (object_id, object) = deref_with_id(doc, object)
+        .ok_or_else(|| anyhow::anyhow!("PDF /ToUnicode CMap reference cannot be resolved"))?;
+    if matches!(object, Object::Null) {
+        return Ok(());
+    }
+    let stream = object
+        .as_stream()
+        .map_err(|error| anyhow::anyhow!("PDF /ToUnicode CMap is not a stream: {error}"))?;
+    let mut loader = CMapLoader::new(doc, CMapKind::Unicode, budget.limit, budget.cmap_dirs);
+    loader.parse_stream(stream, object_id, "PDF /ToUnicode", &mut budget.font_mapping_bytes)?;
+    Ok(())
+}
+
 fn font_metrics(
     doc: &Document,
     font: &Dictionary,

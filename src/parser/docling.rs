@@ -931,6 +931,47 @@ pub fn convert_embedded_with_method(
             "[Docling] conversion failed for {name}: {error}. Check that the file is a valid, unencrypted document; scanned PDFs need the full Docling pipeline ({EMBEDDED_SCANNED_GUIDANCE})."
         )
     })?;
+    // docling 2.127 records unreadable PDF pages as PageSkipped notices and
+    // returns PartialSuccess with the remaining pages. RayRAG must not hide a
+    // skipped page: fail the embedded path so the caller's PDF parser can
+    // report the exact page and repair guidance (or fall back to OCR).
+    if result.status != ::docling::ConversionStatus::Success {
+        let details = result
+            .errors
+            .iter()
+            .map(|error| error.describe())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let details = if details.is_empty() {
+            "conversion reported partial success".to_string()
+        } else {
+            details
+        };
+        if is_pdf || result.status == ::docling::ConversionStatus::Failure {
+            anyhow::bail!(
+                "[Docling] conversion did not complete for {name}: {details}. Repair or export the PDF with embedded fonts and a ToUnicode map, upload it again, or select a configured OCR parser."
+            );
+        }
+        tracing::warn!(
+            %name,
+            details = %details,
+            "Docling conversion completed partially; continuing with the parsed content"
+        );
+    }
+    // Docling 2.127's text-layer PDF path keeps sparse/broken pages instead of
+    // failing: damaged page streams, broken `/ToUnicode` maps and image-only
+    // pages are silently dropped or approximated. Validate those conditions
+    // with RayRAG's native PDF checker so the pipeline can fall back to the
+    // native parser and surface its exact repair guidance.
+    if is_pdf {
+        let allow_visual_pages = cfg!(feature = "docling-ml") && !layout_fallback;
+        crate::parser::pdf::validate_embedded_docling_pdf(
+            name,
+            data,
+            allow_visual_pages,
+            &result.empty_pages(),
+        )?;
+    }
     // PDF pages carry page boxes and element provenance; pass the PDF page
     // sizes so position tags can be emitted even when a document walks items
     // before its `PageInfo` marker. Other formats declare no geometry.
@@ -1156,15 +1197,15 @@ fn render_typed_markdown_with_method(
         parse_method,
         ParseMethod::Manual | ParseMethod::Pipeline | ParseMethod::Paper
     );
-    let typed = document.nodes.iter().any(node_has_typed_markup);
-    let located = document.nodes.iter().any(node_has_layout_provenance);
+    let typed = document.nodes().iter().any(node_has_typed_markup);
+    let located = document.nodes().iter().any(node_has_layout_provenance);
     if !typed && !located && !typed_sections {
         return document.export_to_markdown();
     }
     let mut layout = DoclingLayout::with_page_sizes(page_sizes);
     let mut blocks = Vec::new();
     collect_markdown_blocks(
-        &document.nodes,
+        document.nodes(),
         document,
         &mut layout,
         None,

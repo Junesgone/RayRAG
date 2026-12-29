@@ -2,6 +2,27 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.147] - 2026-12-30
+
+Dependency refresh and Docling compatibility update.
+
+### Docling
+
+- Upgraded the embedded Rust Docling crate from 2.117.3 to **2.127.1** (docling, docling-core, docling-onnx, docling-pdf); ONNX Runtime remains 2.0.0-rc.15.
+- Adapted to the newer `DoclingDocument::nodes()` accessor and the new `Table::exact_cell_boxes` field used by typed-markdown tests.
+- Docling 2.127's text-layer PDF path keeps sparse or skipped content instead of failing. After a successful embedded conversion, RayRAG now validates PDF page streams, `/ToUnicode` CMap structure and image-only pages with the native PDF checker; damaged files fall back to the native parser so the exact page, font and repair guidance is reported instead of silently dropping pages. Clean PDFs stay on the Docling path.
+- Docling parser suite plus PDF parser suite: **197 passed / 0 failed / 1 ignored**.
+
+### Toolchain notes
+
+- Rust remains on **1.101.0** (latest stable; the 0.102.0 figure in the channel manifest is Cargo's package version, not Rust).
+- zvec remains on 0.9.0 (latest upstream release). PostgreSQL remains 18.7: the server enforces the 18.x schema/version and FPK bundles 18.7; upgrading to PostgreSQL 19.0 requires a data-directory upgrade path and is tracked separately.
+
+### Verification
+
+- Full library test suite: **3246 passed / 0 failed / 34 ignored** (Rust 1.101.0).
+- Docling parser suite: **31 passed / 0 failed**.
+
 ## [0.130.146] - 2026-12-30
 
 Maintenance release: credential-redirect hardening, startup task cleanup, NLP helper parity and WhatsApp gateway lifecycle.

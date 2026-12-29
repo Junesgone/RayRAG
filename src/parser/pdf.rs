@@ -769,6 +769,56 @@ fn extract_text_layer(data: &[u8]) -> Result<TextLayerAnalysis> {
     })
 }
 
+/// Validate the parts of a PDF that Docling's text-layer reader accepts but
+/// RayRAG's native parser must report: undecodable page streams, structurally
+/// damaged `/ToUnicode` CMaps and (when Docling cannot run its ML/OCR layout
+/// pipeline) pages that carry only images or Form XObjects. The embedded
+/// Docling path calls this after a successful conversion; an error makes the
+/// pipeline fall back to the native parser and its actionable diagnostics.
+pub(crate) fn validate_embedded_docling_pdf(
+    name: &str,
+    data: &[u8],
+    allow_visual_pages: bool,
+    empty_pages: &[usize],
+) -> Result<()> {
+    let doc = super::pdf_stream::load_document(data)?;
+    let limit = super::pdf_stream::stream_limit_bytes();
+    let mut pages: Vec<(u32, lopdf::ObjectId)> = doc
+        .get_pages()
+        .iter()
+        .map(|(number, id)| (*number, *id))
+        .collect();
+    pages.sort_by_key(|(number, _)| *number);
+    let mut damaged = Vec::new();
+    for (number, page_id) in &pages {
+        let what = format!("PDF page {number} content");
+        if let Err(error) = super::pdf_stream::page_content_limited(&doc, *page_id, limit, &what) {
+            damaged.push(error.to_string());
+        }
+    }
+    if !damaged.is_empty() {
+        anyhow::bail!(
+            "{name}: unreadable PDF page content ({}). Repair or export the PDF and upload it again, or select a configured OCR parser.",
+            damaged.join("; ")
+        );
+    }
+    super::pdf_text::validate_font_mappings(&doc).map_err(|error| {
+        anyhow::anyhow!(
+            "{name}: damaged PDF font mapping ({error}). Repair or export the PDF with embedded fonts and upload it again, or select a configured OCR parser."
+        )
+    })?;
+    if !empty_pages.is_empty() {
+        let analysis = extract_text_layer(data)?;
+        if !analysis.visual_pages.is_empty() && !allow_visual_pages {
+            let page = analysis.visual_pages[0];
+            anyhow::bail!(
+                "No text extracted from PDF page {page} containing image or Form content. The built-in parser cannot render this page for OCR without a configured OCR client and Ghostscript (`gs`). Select an OCR document layout backend in the dataset parser settings (layout_recognize), configure its API URL, credentials and model, then reparse the whole document. A generic image OCR client does not provide PDF rendering. PDF 第 {page} 页含图像或 Form 内容但未提取到文字，请选择支持 PDF 的 OCR 文档解析后端并配置服务地址、凭据和模型后重新解析全文。"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn build_text_content(
     name: &str,
     lines: &[pdf_text::PositionedLine],
