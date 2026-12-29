@@ -1203,16 +1203,32 @@ if __name__ == \"__main__\":
 /// Runs the probe with the configured interpreter, bounded by the configured
 /// timeout, and reports the same fields upstream's `ExecutionResult` carries.
 async fn run_local_probe(config: &Map<String, Value>) -> Result<Value, String> {
+    if !crate::sandbox::local_sandbox_allowed_from_env() {
+        return Err(
+            "Connection test failed: local sandbox execution is disabled. Set RAYRAG_SANDBOX_ALLOW_LOCAL=1 on a trusted host, or choose another sandbox provider."
+                .to_string(),
+        );
+    }
     let python_bin = config
         .get("python_bin")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("python3");
-    let timeout_seconds = config
-        .get("timeout")
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .unwrap_or(30) as u64;
+    let timeout_seconds = match config.get("timeout") {
+        None | Some(Value::Null) => 30,
+        Some(value) => match value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|raw| raw.trim().parse::<u64>().ok()))
+        {
+            Some(seconds) if seconds > 0 => seconds,
+            _ => {
+                return Err(
+                    "Connection test failed: timeout must be a positive integer number of seconds"
+                        .to_string(),
+                );
+            }
+        },
+    };
     let started = Instant::now();
     let mut command = tokio::process::Command::new(python_bin);
     command
@@ -1220,11 +1236,21 @@ async fn run_local_probe(config: &Map<String, Value>) -> Result<Value, String> {
         .arg(local_probe_source())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let output = tokio::time::timeout(Duration::from_secs(timeout_seconds), command.output())
+        .stderr(std::process::Stdio::piped())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()))
+        .env("PYTHONUNBUFFERED", "1");
+    let output = crate::sandbox::run_local_process(command, timeout_seconds, 1024 * 1024)
         .await
-        .map_err(|_| format!("Connection test timed out after {timeout_seconds} seconds"))?
-        .map_err(|error| format!("Failed to start '{python_bin}': {error}"))?;
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("timed out") {
+                format!("Connection test timed out after {timeout_seconds} seconds")
+            } else {
+                format!("Connection test failed: {message}")
+            }
+        })?;
     let execution_time = started.elapsed().as_secs_f64();
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();

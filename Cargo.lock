@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "rayrag"
-version = "0.130.144"
+version = "0.130.145"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4363,6 +4363,7 @@ dependencies = [
  "indexmap",
  "leiden-rs",
  "lettre",
+ "libc",
  "lopdf 0.47.0",
  "md-5",
  "mime_guess",
@@ -4374,6 +4375,7 @@ dependencies = [
  "rand 0.9.4",
  "regex",
  "reqwest",
+ "ring",
  "rsa",
  "scraper 0.20.0",
  "serde",

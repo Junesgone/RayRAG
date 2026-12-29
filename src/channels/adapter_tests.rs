@@ -171,3 +171,32 @@ fn inbound_request(headers: &[(&str, &str)], body: &[u8]) -> InboundHttp {
 }
 
 
+
+fn feishu_encrypt_for_test(encrypt_key: &str, plaintext: &str) -> String {
+    use aes::Aes256;
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let key = sha2::Sha256::digest(encrypt_key.as_bytes());
+    let cipher = Aes256::new(GenericArray::from_slice(&key));
+    let iv = [0u8; 16];
+    let mut padded = plaintext.as_bytes().to_vec();
+    let padding = 16 - (padded.len() % 16);
+    padded.extend(std::iter::repeat_n(padding as u8, padding));
+    let mut previous = iv;
+    let mut output = Vec::new();
+    for chunk in padded.chunks_exact(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte ^= previous[index];
+        }
+        cipher.encrypt_block(&mut block);
+        output.extend_from_slice(&block);
+        previous.copy_from_slice(&block);
+    }
+    let mut full = iv.to_vec();
+    full.extend(output);
+    base64::engine::general_purpose::STANDARD.encode(full)
+}
+
+

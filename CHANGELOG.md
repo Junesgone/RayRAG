@@ -2,6 +2,35 @@
 
 All notable changes to RayRAG are documented in this file.
 
+## [0.130.145] - 2026-12-30
+
+Follow-up hardening release: sandbox process isolation, verified channel callbacks, startup task recovery and snapshot-mirror resilience.
+
+### Sandbox and code execution
+
+- Local sandbox timeouts now signal the whole process group and reap the child, so grandchildren spawned by user code cannot keep running; added a regression test that checks orphaned grandchildren are gone.
+- The admin sandbox connection probe now shares the `RAYRAG_SANDBOX_ALLOW_LOCAL` gate, clears the inherited environment, validates its timeout and uses the same process-group/timeout runner.
+- Removed the silent 2-hour fallback: `RAYRAG_SANDBOX_TIMEOUT` defaults to 30 seconds, malformed values are logged with an explicit error, and remote `/run` responses are capped at 16 MiB.
+
+### Channels
+
+- Discord inbound callbacks verify the Ed25519 `X-Signature-Ed25519`/`X-Signature-Timestamp` headers using the configured application `public_key`; interaction PING is answered with `{"type":1}`.
+- QQBot inbound callbacks verify Ed25519 signatures using the public key derived from the bot secret according to the QQ Open Platform guide.
+- Feishu events with an Encrypt Key now verify `X-Lark-Signature`, decrypt the AES-256-CBC `encrypt` payload (SHA-256 key, first 16 bytes as IV) and still support plaintext Verification Token challenges.
+- Persisted `chat_channel` records are reconciled every 10 seconds: unchanged credentials keep running, changed credentials rebuild only that account, removed records stop their account, and the managed WhatsApp gateway follows the live set.
+- The channel configuration form exposes Discord Public Key, Telegram Webhook Secret Token, Feishu Verification Token/Encrypt Key and DingTalk Sign Secret.
+
+### Runtime reliability
+
+- Document progress heartbeats log the first minute at INFO and later updates at DEBUG every five minutes; the full document snapshot is no longer rewritten every minute.
+- On startup, documents left RUNNING with only failed/cancelled/missing parse tasks are reconciled to FAILED/CANCELLED/DONE in a single batch snapshot write before workers start (no per-document full snapshot rewrite).
+- The PostgreSQL snapshot mirror worker uses a 10-second connect timeout, TCP keepalives and a 30-second statement timeout, and reconnects/retries once when a store, load or health request fails because the connection dropped.
+
+### Verification
+
+- Full library test suite: **3224 passed / 0 failed / 34 ignored** (Rust 1.101.0).
+- New regression tests cover process-group timeout cleanup, Discord/QQBot Ed25519 verification, encrypted Feishu events, channel record reconciliation and startup document recovery.
+
 ## [0.130.144] - 2026-12-29
 
 Security hotfix release: credential handling, authentication boundaries, webhook verification and runtime safety.

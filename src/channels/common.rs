@@ -63,6 +63,23 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Verify an Ed25519 signature represented as lowercase/uppercase hex over
+/// `message`. Returns false for malformed keys/signatures.
+pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature_hex: &str) -> bool {
+    let Ok(signature) = hex::decode(signature_hex.trim()) else {
+        return false;
+    };
+    let Ok(public_key) = <[u8; 32]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(signature) = <[u8; 64]>::try_from(signature) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(message, &signature)
+        .is_ok()
+}
+
 /// Percent-encode a single URL component (RFC 3986 unreserved set).
 pub fn percent_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());

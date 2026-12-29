@@ -41,6 +41,13 @@
    "placeholder": "1234567890",
    "required": false,
    "type": "text"
+  },
+  {
+   "label": "Public Key",
+   "name": "config.credential.public_key",
+   "placeholder": "Ed25519 public key from the Discord Developer Portal",
+   "required": false,
+   "type": "text"
   }
  ],
  "feishu": [

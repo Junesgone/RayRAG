@@ -676,6 +676,52 @@ mod postgres_backend {
         start_mirror(url, required_version, namespace).map(Some)
     }
 
+    /// Connect the snapshot worker with bounded connection setup and TCP
+    /// keepalives. Without these a dead network connection could block a
+    /// mirror write forever (and had to be restarted to recover).
+    fn connect_snapshot_client(
+        url: &str,
+        required_version: Option<&str>,
+    ) -> anyhow::Result<Client> {
+        let mut config: postgres::Config = url.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid PostgreSQL connection URL for the snapshot mirror at {}",
+                super::redact_dsn(url)
+            )
+        })?;
+        config
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .keepalives(true)
+            .keepalives_idle(std::time::Duration::from_secs(60))
+            .keepalives_interval(std::time::Duration::from_secs(10))
+            .keepalives_retries(3);
+        let mut client = config.connect(NoTls).map_err(|error| {
+            // The driver's own message is just "db error": name the endpoint and say what
+            // to do, otherwise a first deployment fails with nothing to act on.
+            anyhow::anyhow!(
+                "cannot connect to PostgreSQL at {}: {error}. Start the bundled database (`docker compose up -d postgres`), or point RAYRAG_POSTGRES_URL at a reachable server, or leave RAYRAG_POSTGRES_URL empty to use the built-in file store.",
+                super::redact_dsn(url)
+            )
+        })?;
+        let version_num: i32 = client
+            .query_one("SELECT current_setting('server_version_num')::int4", &[])?
+            .get(0);
+        let version: String = client.query_one("SHOW server_version", &[])?
+            .get(0);
+        if let Some(required) = required_version
+            && !version.starts_with(required)
+        {
+            anyhow::bail!("PostgreSQL version mismatch: server={version}, required={required}");
+        }
+        if version_num / 10_000 != 18 {
+            anyhow::bail!("Unsupported PostgreSQL server version: {version}; expected 18.x");
+        }
+        client.batch_execute(CREATE_TABLE)?;
+        // Bound lock/statement waits on this session so a stuck database cannot
+        // hold the worker (and every snapshot write) indefinitely.
+        client.batch_execute("SET statement_timeout = 30000")?;
+        Ok(client)
+    }
     fn start_mirror(
         url: String,
         required_version: Option<String>,
@@ -707,30 +753,7 @@ mod postgres_backend {
         receiver: mpsc::Receiver<DatabaseRequest>,
         ready: &mpsc::SyncSender<anyhow::Result<()>>,
     ) -> anyhow::Result<()> {
-        let mut client = Client::connect(url, NoTls).map_err(|error| {
-            // The driver's own message is just "db error": name the endpoint and say what
-            // to do, otherwise a first deployment fails with nothing to act on.
-            anyhow::anyhow!(
-                "cannot connect to PostgreSQL at {}: {error}. Start the bundled database \
-                 (`docker compose up -d postgres`), or point RAYRAG_POSTGRES_URL at a \
-                 reachable server, or leave RAYRAG_POSTGRES_URL empty to use the built-in \
-                 file store.",
-                super::redact_dsn(url)
-            )
-        })?;
-        let version_num: i32 = client
-            .query_one("SELECT current_setting('server_version_num')::int4", &[])?
-            .get(0);
-        let version: String = client.query_one("SHOW server_version", &[])?.get(0);
-        if let Some(required) = required_version
-            && !version.starts_with(required)
-        {
-            anyhow::bail!("PostgreSQL version mismatch: server={version}, required={required}");
-        }
-        if version_num / 10_000 != 18 {
-            anyhow::bail!("Unsupported PostgreSQL server version: {version}; expected 18.x");
-        }
-        client.batch_execute(CREATE_TABLE)?;
+        let mut client = connect_snapshot_client(url, required_version)?;
         ready
             .send(Ok(()))
             .map_err(|_| anyhow::anyhow!("PostgreSQL snapshot startup receiver stopped"))?;
@@ -742,19 +765,62 @@ mod postgres_backend {
                     response,
                 } => {
                     // Retry deadlock/serialization aborts with exponential
-                    // backoff (mirrors RAGFlow retry_deadlock_operation).
-                    let _ = response.send(retry_pg_write(|| {
+                    // backoff (mirrors RAGFlow retry_deadlock_operation), and
+                    // rebuild the session once if the connection went away.
+                    let first = retry_pg_write(|| {
                         store_snapshot(&mut client, &path_key, &payload)
-                    }));
+                    });
+                    let result = match first {
+                        Ok(()) => Ok(()),
+                        Err(first) => match connect_snapshot_client(url, required_version) {
+                            Ok(new_client) => {
+                                tracing::warn!(error = %first, "PostgreSQL snapshot store failed; reconnected and retrying");
+                                client = new_client;
+                                retry_pg_write(|| {
+                                    store_snapshot(&mut client, &path_key, &payload)
+                                })
+                            }
+                            Err(reconnect) => Err(anyhow::anyhow!(
+                                "snapshot mirror store failed: {first}; reconnect failed: {reconnect}"
+                            )),
+                        },
+                    };
+                    let _ = response.send(result);
                 }
                 DatabaseRequest::Load { path_key, response } => {
-                    let _ = response.send(load_snapshot(&mut client, &path_key));
+                    let result = match load_snapshot(&mut client, &path_key) {
+                        Ok(value) => Ok(value),
+                        Err(first) => match connect_snapshot_client(url, required_version) {
+                            Ok(new_client) => {
+                                tracing::warn!(error = %first, "PostgreSQL snapshot load failed; reconnected and retrying");
+                                client = new_client;
+                                load_snapshot(&mut client, &path_key)
+                            }
+                            Err(reconnect) => Err(anyhow::anyhow!(
+                                "snapshot mirror load failed: {first}; reconnect failed: {reconnect}"
+                            )),
+                        },
+                    };
+                    let _ = response.send(result);
                 }
                 DatabaseRequest::Health { response } => {
-                    let result = client
+                    let first = client
                         .simple_query("SELECT 1")
                         .map(|_| ())
                         .map_err(anyhow::Error::from);
+                    let result = match first {
+                        Ok(()) => Ok(()),
+                        Err(first) => match connect_snapshot_client(url, required_version) {
+                            Ok(new_client) => {
+                                tracing::warn!(error = %first, "PostgreSQL snapshot health check failed; reconnected");
+                                client = new_client;
+                                Ok(())
+                            }
+                            Err(reconnect) => Err(anyhow::anyhow!(
+                                "snapshot mirror health check failed: {first}; reconnect failed: {reconnect}"
+                            )),
+                        },
+                    };
                     let _ = response.send(result);
                 }
             }

@@ -18,6 +18,7 @@ use crate::channels::{
 use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use ring::signature::KeyPair as _;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -33,6 +34,9 @@ pub struct QQBotChannel {
     account_id: String,
     app_id: String,
     client_secret: String,
+    /// Ed25519 public key derived from the bot secret as specified by the
+    /// QQ Open Platform callback signature guide.
+    inbound_public_key: Option<[u8; 32]>,
     base_url: String,
     token_url: String,
     attempts: u32,
@@ -48,6 +52,19 @@ fn id_string(value: Option<&Value>) -> String {
         Some(Value::Number(number)) => number.to_string(),
         _ => String::new(),
     }
+}
+
+fn derive_inbound_public_key(secret: &str) -> Option<[u8; 32]> {
+    let bytes = secret.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    for (index, byte) in seed.iter_mut().enumerate() {
+        *byte = bytes[index % bytes.len()];
+    }
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).ok()?;
+    pair.public_key().as_ref().try_into().ok()
 }
 
 /// Split an outbound chat id into `(chat_type, peer_id)`
@@ -251,10 +268,12 @@ impl QQBotChannel {
         let token_url = credential_str(cfg, &["token_url", "token_api_url"])
             .unwrap_or_else(|| DEFAULT_TOKEN_URL.to_string());
         let timeout = timeout_secs(cfg, 60);
+        let inbound_public_key = derive_inbound_public_key(&client_secret);
         Ok(Self {
             account_id: account_id.to_string(),
             app_id,
             client_secret,
+            inbound_public_key,
             base_url,
             token_url,
             attempts: retry_attempts(cfg),
@@ -406,13 +425,36 @@ impl Channel for QQBotChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
-        // QQBot webhook events use Ed25519 signatures; until that verifier is
-        // implemented, reject unverified callbacks instead of dispatching them.
-        let _ = request;
-        Err(super::common::inbound_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "qqbot inbound webhooks are disabled: use the gateway connection",
-        ))
+        let Some(public_key) = self.inbound_public_key.as_ref() else {
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::FORBIDDEN,
+                "qqbot inbound webhook is disabled: client_secret is missing or cannot derive a verification key",
+            ));
+        };
+        let signature = request.header("x-signature-ed25519").unwrap_or_default();
+        let timestamp = request.header("x-signature-timestamp").unwrap_or_default();
+        if signature.is_empty() || timestamp.is_empty() {
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "qqbot signature verification failed: missing X-Signature-Ed25519/X-Signature-Timestamp",
+            ));
+        }
+        let mut message = Vec::with_capacity(timestamp.len() + request.body.len());
+        message.extend_from_slice(timestamp.as_bytes());
+        message.extend_from_slice(&request.body);
+        if !super::common::verify_ed25519(public_key, &message, &signature) {
+            tracing::warn!("[qqbot:{}] rejected inbound with invalid Ed25519 signature", self.account_id);
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "qqbot signature verification failed",
+            ));
+        }
+        let payload = request.body_json()?;
+        let reply = self.handle_raw(&payload).await?;
+        Ok(match reply {
+            Some(reply) => InboundReply::Json(reply),
+            None => InboundReply::Json(json!({ "code": 0, "message": "ok" })),
+        })
     }
 }
 

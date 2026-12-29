@@ -3569,8 +3569,10 @@ async fn process_document_with_range(
     let heartbeat_doc_id = doc.id.clone();
     let heartbeat_started = std::time::Instant::now();
     let mut progress_heartbeat = HeartbeatTask::spawn(tokio::spawn(async move {
+        let mut minute = 0u64;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            minute += 1;
             let elapsed = heartbeat_started.elapsed().as_secs();
             let still_running = heartbeat_state
                 .docs
@@ -3579,20 +3581,34 @@ async fn process_document_with_range(
             if !still_running {
                 break;
             }
-            tracing::warn!(
-                doc_id = %heartbeat_doc_id,
-                elapsed_secs = elapsed,
-                "Document processing is still running; local model requests have no total timeout"
-            );
-            let _ = heartbeat_state.docs.update_status(
-                &heartbeat_doc_id,
-                "RUNNING",
-                0.05,
-                &format!(
-                    "Processing {}s (parse/chunk/embed; local models have no timeout)",
-                    elapsed
-                ),
-            );
+            // A long-running local model is expected to take minutes; do not
+            // rewrite the full docs snapshot every minute. Report the first
+            // minute and then every five minutes, with the verbose line at
+            // debug level so INFO/WARN logs stay readable.
+            if minute == 1 || minute.is_multiple_of(5) {
+                if minute == 1 {
+                    tracing::info!(
+                        doc_id = %heartbeat_doc_id,
+                        elapsed_secs = elapsed,
+                        "Document processing is running; local model requests have no total timeout"
+                    );
+                } else {
+                    tracing::debug!(
+                        doc_id = %heartbeat_doc_id,
+                        elapsed_secs = elapsed,
+                        "Document processing is still running"
+                    );
+                }
+                let _ = heartbeat_state.docs.update_status(
+                    &heartbeat_doc_id,
+                    "RUNNING",
+                    0.05,
+                    &format!(
+                        "Processing {}s (parse/chunk/embed; local models have no timeout)",
+                        elapsed
+                    ),
+                );
+            }
         }
     }));
     let processing = async {
@@ -4722,6 +4738,87 @@ fn start_mirror_repair(state: Arc<AppState>) {
             }
         }
     });
+}
+
+/// Startup repair for documents left RUNNING by a task that can no longer make
+/// progress. TaskQueue::new already converts expired running tasks to pending
+/// (retry) or failed (retry limit); failed/cancelled tasks used to leave the
+/// document row RUNNING forever because the dispatcher only visits pending
+/// tasks. Reconcile those rows once, before any worker starts.
+fn reconcile_startup_document_tasks(state: &AppState) -> usize {
+    let tasks = state.tasks.list();
+    let mut by_doc: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
+    for task in &tasks {
+        if task.task_type == "document_parse" || task.task_type.is_empty() {
+            by_doc.entry(task.doc_id.as_str()).or_default().push(task);
+        }
+    }
+    let mut updates: Vec<(String, String, f32, String)> = Vec::new();
+    for doc in state.docs.list_all() {
+        if doc.run != "RUNNING" {
+            continue;
+        }
+        let Some(related) = by_doc.get_mut(doc.id.as_str()) else {
+            updates.push((
+                doc.id,
+                "FAILED".into(),
+                1.0,
+                "No active processing task was found after restart; parse the document again".into(),
+            ));
+            continue;
+        };
+        related.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        // A pending/running task (including one just requeued by TaskQueue::new)
+        // still owns the document; the dispatcher will process it.
+        if related.iter().any(|task| {
+            matches!(task.status.as_str(), "pending" | "running" | "staging")
+        }) {
+            continue;
+        }
+        let (run, progress, message) = match related.last() {
+            Some(task) if task.status == "failed" => (
+                "FAILED",
+                1.0,
+                if task.message.trim().is_empty() {
+                    "Recovered failed task after startup".to_string()
+                } else {
+                    task.message.clone()
+                },
+            ),
+            Some(task) if task.status == "cancelled" => (
+                "CANCELLED",
+                1.0,
+                if task.message.trim().is_empty() {
+                    "Processing cancelled".to_string()
+                } else {
+                    task.message.clone()
+                },
+            ),
+            Some(task) if task.status == "done" => {
+                ("DONE", 1.0, "Indexed document".to_string())
+            }
+            _ => (
+                "FAILED",
+                1.0,
+                "No active processing task was found after restart; parse the document again".to_string(),
+            ),
+        };
+        updates.push((doc.id, run.to_string(), progress, message));
+    }
+    if updates.is_empty() {
+        return 0;
+    }
+    match state.docs.update_status_batch(&updates) {
+        Ok(reconciled) => reconciled,
+        Err(error) => {
+            tracing::error!(%error, pending = updates.len(), "Failed to reconcile documents left RUNNING at startup");
+            0
+        }
+    }
 }
 
 fn start_document_task_dispatcher(state: Arc<AppState>) {
@@ -6905,6 +7002,39 @@ fn channel_message_handler(
             handle_channel_message(&state, &registry, &env_routes, &sessions, message).await;
         })
     })
+}
+
+/// Periodic reconciliation of persisted chat_channel rows (RAGFlow bootstrap
+/// loop): every 10 seconds rebuild only accounts whose credential fingerprint
+/// changed, stop rows that were deleted, and keep the managed WhatsApp gateway
+/// in sync with the live running set.
+fn start_channel_reconcile(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut whatsapp_active = state.channels.has_running_platform("whatsapp").await;
+        loop {
+            interval.tick().await;
+            let records = state.chat_channels.list_all();
+            let (started, stopped) = state.channels.reconcile_records(&records).await;
+            for (platform, account) in started {
+                tracing::info!(platform, account, "chat channel started by reconcile");
+            }
+            for (platform, account) in stopped {
+                tracing::info!(platform, account, "chat channel stopped by reconcile");
+            }
+            let active = state.channels.has_running_platform("whatsapp").await;
+            if active != whatsapp_active {
+                whatsapp_active = active;
+                if let Err(error) =
+                    crate::channels::gateway::sync_whatsapp_gateway(whatsapp_active).await
+                {
+                    tracing::warn!(%error, "failed to sync WhatsApp gateway after channel reconcile");
+                }
+            }
+        }
+    });
 }
 
 async fn chat_completion(
@@ -9843,6 +9973,13 @@ pub async fn run(
         memory_commit_lock: Arc::new(std::sync::Mutex::new(())),
     });
 
+    let reconciled = reconcile_startup_document_tasks(&state);
+    if reconciled > 0 {
+        tracing::warn!(
+            reconciled,
+            "Reconciled documents left RUNNING by failed or missing tasks at startup"
+        );
+    }
     start_document_task_dispatcher(state.clone());
     start_data_source_refresh(state.clone());
     start_mirror_repair(state.clone());
@@ -9868,6 +10005,7 @@ pub async fn run(
             channel_env_routes,
         ))
         .await;
+    let channel_reconcile_state = state.clone();
     let router = build_router(state);
 
     // Chat channel start hook (RAGFlow `bootstrap.run_channels`): build + start
@@ -9880,9 +10018,13 @@ pub async fn run(
     // Upstream bootstrap reconciles the `chat_channel` table: start every
     // persisted bot too (account_id == chat_channel.id, credential =
     // config.credential). Errors are isolated per channel.
-    let started_from_store = channels.start_from_records(&channel_records).await;
+    let (started_from_store, stopped_from_store) =
+        channels.reconcile_records(&channel_records).await;
     for (platform, account) in &started_from_store {
         tracing::info!(platform, account, "chat channel started from store");
+    }
+    for (platform, account) in &stopped_from_store {
+        tracing::info!(platform, account, "chat channel stopped from store");
     }
     // WhatsApp needs the external gateway process whenever any WhatsApp bot is
     // active (RAGFlow `sync_whatsapp_gateway`).
@@ -9893,6 +10035,7 @@ pub async fn run(
     if let Err(error) = crate::channels::gateway::sync_whatsapp_gateway(whatsapp_active).await {
         tracing::warn!(%error, "failed to sync WhatsApp gateway");
     }
+    start_channel_reconcile(channel_reconcile_state);
 
     // Memory tokenized-field repair hook (upstream
     // `memory_message_service.fix_missing_tokenized_memory`): the repair only

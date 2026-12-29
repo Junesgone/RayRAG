@@ -46,7 +46,7 @@ use axum::{
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -306,6 +306,21 @@ pub struct ChannelRegistry {
     builders: RwLock<HashMap<String, ChannelBuilder>>,
     running: RwLock<HashMap<String, Arc<dyn Channel>>>,
     handler: RwLock<Option<MessageHandler>>,
+    /// Fingerprints of the last `chat_channel` record configuration applied by
+    /// the periodic reconciler (platform + credential).
+    record_fingerprints: RwLock<HashMap<String, String>>,
+    /// Accounts this registry started from persisted `chat_channel` records, so
+    /// removing a record can stop exactly the accounts it owns.
+    record_accounts: RwLock<HashSet<String>>,
+}
+
+fn channel_record_fingerprint(platform: &str, credential: &serde_json::Value) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(platform.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(credential.to_string().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 impl ChannelRegistry {
@@ -489,6 +504,97 @@ impl ChannelRegistry {
             }
         }
         started
+    }
+
+    /// Reconcile persisted `chat_channel` rows with the running set, mirroring
+    /// RAGFlow `bootstrap.py`'s periodic check: unchanged credentials keep
+    /// their live channel, changed credentials restart only that account, and
+    /// removed rows stop the account they previously started. Returns
+    /// `(started, stopped)` `(platform, account_id)` pairs.
+    pub async fn reconcile_records(
+        &self,
+        records: &[crate::api::chat_channel_mgr::ChatChannelRecord],
+    ) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let mut desired: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+        for record in records {
+            let credential = record
+                .config
+                .get("credential")
+                .cloned()
+                .unwrap_or_else(|| record.config.clone());
+            desired.insert(record.id.clone(), (record.channel.clone(), credential));
+        }
+        let mut started = Vec::new();
+        let mut stopped = Vec::new();
+
+        // Stop accounts that were started from a record which no longer exists.
+        let removed: Vec<String> = {
+            let managed = self.record_accounts.read().await;
+            managed
+                .iter()
+                .filter(|account_id| !desired.contains_key(*account_id))
+                .cloned()
+                .collect()
+        };
+        for account_id in removed {
+            if let Some(channel) = self.running.write().await.remove(&account_id) {
+                let platform = channel.channel_id().to_string();
+                match channel.stop().await {
+                    Ok(()) => {
+                        info!("stopped chat channel {platform}:{account_id} after its record was removed");
+                        stopped.push((platform, account_id.clone()));
+                    }
+                    Err(error) => error!("failed to stop removed chat channel {platform}:{account_id}: {error:#}"),
+                }
+            }
+            self.record_accounts.write().await.remove(&account_id);
+            self.record_fingerprints.write().await.remove(&account_id);
+        }
+        // Forget failed/stale fingerprints for rows that also disappeared.
+        {
+            let mut fingerprints = self.record_fingerprints.write().await;
+            fingerprints.retain(|account_id, _| desired.contains_key(account_id));
+        }
+
+        for (account_id, (platform, credential)) in desired {
+            let fingerprint = channel_record_fingerprint(&platform, &credential);
+            let already_applied = self
+                .record_fingerprints
+                .read()
+                .await
+                .get(&account_id)
+                .is_some_and(|previous| previous == &fingerprint);
+            if already_applied {
+                // Either still running, or the last attempt failed and the
+                // configuration has not changed; retry only when it changes.
+                continue;
+            }
+            let running = self.get_running(&account_id).await.is_some();
+            let ok = self.start_account(&account_id, &platform, &credential).await;
+            self.record_fingerprints
+                .write()
+                .await
+                .insert(account_id.clone(), fingerprint);
+            if ok {
+                self.record_accounts.write().await.insert(account_id.clone());
+                started.push((platform, account_id));
+            } else if running {
+                // A previous channel kept running after a failed rebuild; make
+                // sure a later record removal can still stop it.
+                self.record_accounts.write().await.insert(account_id);
+            }
+        }
+        (started, stopped)
+    }
+
+    /// Whether any running channel belongs to `platform` (used to sync the
+    /// managed WhatsApp gateway after reconciles).
+    pub async fn has_running_platform(&self, platform: &str) -> bool {
+        self.running
+            .read()
+            .await
+            .values()
+            .any(|channel| channel.channel_id() == platform)
     }
 
     /// Runtime status snapshot for `account_id` when the platform exposes one.
@@ -971,6 +1077,68 @@ pub struct FeishuChannel {
 /// Refresh the cached tenant_access_token slightly before Feishu's 2h expiry.
 const FEISHU_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(7_000);
 
+/// Check the verification token carried either by a v1/challenge payload or by
+/// a v2 event header.
+fn feishu_payload_token(payload: &serde_json::Value) -> &str {
+    payload
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("header")
+                .and_then(|header| header.get("token"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or_default()
+}
+
+/// Decrypt a Feishu `encrypt` field: base64(AES-256-CBC(key=SHA256(encrypt_key),
+/// iv=first 16 bytes, PKCS#7)). Mirrors the official Python/Java examples.
+fn feishu_decrypt_payload(
+    encrypt_key: &str,
+    encrypted: &str,
+) -> anyhow::Result<serde_json::Value> {
+    use aes::Aes256;
+    use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encrypted.trim())
+        .map_err(|error| anyhow::anyhow!("invalid base64: {error}"))?;
+    if decoded.len() < 32 || !(decoded.len() - 16).is_multiple_of(16) {
+        anyhow::bail!("invalid encrypted payload length");
+    }
+    let key = sha2::Sha256::digest(encrypt_key.as_bytes());
+    let cipher = Aes256::new(GenericArray::from_slice(&key));
+    let mut previous = [0u8; 16];
+    previous.copy_from_slice(&decoded[..16]);
+    let mut plaintext = Vec::with_capacity(decoded.len() - 16);
+    for chunk in decoded[16..].chunks_exact(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte ^= previous[index];
+        }
+        plaintext.extend_from_slice(&block);
+        previous.copy_from_slice(chunk);
+    }
+    let Some(&padding) = plaintext.last() else {
+        anyhow::bail!("empty decrypted payload");
+    };
+    let padding = padding as usize;
+    if padding == 0
+        || padding > 16
+        || padding > plaintext.len()
+        || !plaintext[plaintext.len() - padding..]
+            .iter()
+            .all(|byte| *byte as usize == padding)
+    {
+        anyhow::bail!("invalid PKCS#7 padding");
+    }
+    let plain = &plaintext[..plaintext.len() - padding];
+    serde_json::from_slice(plain).map_err(|error| anyhow::anyhow!("invalid JSON: {error}"))
+}
+
 impl FeishuChannel {
     pub fn new(account_id: &str, cfg: &serde_json::Value) -> anyhow::Result<Self> {
         let app_id = cfg
@@ -1182,13 +1350,7 @@ impl Channel for FeishuChannel {
         &self,
         request: &common::InboundHttp,
     ) -> anyhow::Result<common::InboundReply> {
-        let payload: serde_json::Value = request.body_json()?;
-        if payload.get("encrypt").is_some() {
-            return Err(common::inbound_error(
-                StatusCode::BAD_REQUEST,
-                "encrypted Feishu events are not supported; disable Encrypt Key or use Feishu persistent connection",
-            ));
-        }
+        let mut payload: serde_json::Value = request.body_json()?;
         if let Some(encrypt_key) = &self.encrypt_key {
             let timestamp = request.header("x-lark-request-timestamp").unwrap_or_default();
             let nonce = request.header("x-lark-request-nonce").unwrap_or_default();
@@ -1216,17 +1378,37 @@ impl Channel for FeishuChannel {
                     "feishu signature verification failed",
                 ));
             }
+            if let Some(encrypted) = payload.get("encrypt").and_then(serde_json::Value::as_str) {
+                payload = feishu_decrypt_payload(encrypt_key, encrypted).map_err(|error| {
+                    common::inbound_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("feishu encrypted event could not be decrypted: {error}"),
+                    )
+                })?;
+            }
+            if let Some(token) = &self.verification_token {
+                let supplied = feishu_payload_token(&payload);
+                if supplied.is_empty()
+                    || !common::constant_time_eq(supplied.as_bytes(), token.as_bytes())
+                {
+                    warn!(
+                        "[feishu:{}] rejected inbound with invalid verification token",
+                        self.account_id
+                    );
+                    return Err(common::inbound_error(
+                        StatusCode::UNAUTHORIZED,
+                        "feishu verification token check failed",
+                    ));
+                }
+            }
         } else if let Some(token) = &self.verification_token {
-            let supplied = payload
-                .get("token")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    payload
-                        .get("header")
-                        .and_then(|header| header.get("token"))
-                        .and_then(serde_json::Value::as_str)
-                })
-                .unwrap_or_default();
+            if payload.get("encrypt").is_some() {
+                return Err(common::inbound_error(
+                    StatusCode::FORBIDDEN,
+                    "feishu encrypted events require encrypt_key to be configured",
+                ));
+            }
+            let supplied = feishu_payload_token(&payload);
             if supplied.is_empty()
                 || !common::constant_time_eq(supplied.as_bytes(), token.as_bytes())
             {

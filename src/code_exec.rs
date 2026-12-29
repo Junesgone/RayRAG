@@ -21,6 +21,32 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// Default per-run sandbox timeout (RAGFlow executor_manager default: 30s).
+pub const DEFAULT_SANDBOX_TIMEOUT_SECS: u64 = 30;
+/// Hard cap for one `/run` response body; a misbehaving executor must not be
+/// able to make RayRAG buffer unbounded data.
+const MAX_SANDBOX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read `RAYRAG_SANDBOX_TIMEOUT`, surfacing malformed values in the log instead
+/// of silently ignoring them and falling back to the 2-hour command timeout.
+fn env_sandbox_timeout() -> Option<u64> {
+    let raw = std::env::var("RAYRAG_SANDBOX_TIMEOUT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Some(seconds),
+        _ => {
+            tracing::error!(
+                value = %raw,
+                "RAYRAG_SANDBOX_TIMEOUT must be a positive integer number of seconds; using the default of {DEFAULT_SANDBOX_TIMEOUT_SECS}s"
+            );
+            None
+        }
+    }
+}
+
 /// 系统保留输出键（对齐上游 SYSTEM_OUTPUT_KEYS）。
 const SYSTEM_OUTPUT_KEYS: &[&str] = &[
     "content",
@@ -91,9 +117,7 @@ impl Default for SandboxClient {
                 })
             })
             .unwrap_or_else(|| "http://127.0.0.1:9385".to_string());
-        let timeout = std::env::var("RAYRAG_SANDBOX_TIMEOUT")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
+        let timeout = env_sandbox_timeout()
             .or_else(|| {
                 setting.as_ref().and_then(|config| {
                     config
@@ -102,27 +126,35 @@ impl Default for SandboxClient {
                         .and_then(json_u64)
                 })
             })
-            .unwrap_or(crate::common::cmd_timeout::seconds());
+            .unwrap_or(DEFAULT_SANDBOX_TIMEOUT_SECS);
         Self::with_timeout(&url, timeout)
     }
 }
 
 impl SandboxClient {
     pub fn new(base_url: &str) -> Self {
-        let timeout_secs = std::env::var("RAYRAG_SANDBOX_TIMEOUT")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(crate::common::cmd_timeout::seconds());
+        let timeout_secs = env_sandbox_timeout().unwrap_or(DEFAULT_SANDBOX_TIMEOUT_SECS);
         Self::with_timeout(base_url, timeout_secs)
     }
 
     pub fn with_timeout(base_url: &str, timeout_secs: u64) -> Self {
+        let timeout_secs = timeout_secs.max(1);
+        let http = crate::common::cmd_timeout::build_client_or_fallback(
+            "sandbox http client",
+            || {
+                reqwest::Client::builder()
+                    .timeout(crate::common::cmd_timeout::duration())
+                    .build()
+            },
+            || {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .build()
+            },
+        );
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            http: reqwest::Client::builder()
-                .timeout(crate::common::cmd_timeout::duration())
-                .build()
-                .expect("sandbox http client"),
+            http,
             timeout: Duration::from_secs(timeout_secs),
         }
     }
@@ -170,7 +202,22 @@ impl SandboxClient {
         if !response.status().is_success() {
             bail!("Sandbox HTTP {}", response.status());
         }
-        let body: Value = response.json().await?;
+        use futures_util::StreamExt as _;
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                anyhow::anyhow!("Sandbox response read failed: {error}")
+            })?;
+            if body.len().saturating_add(chunk.len()) > MAX_SANDBOX_RESPONSE_BYTES {
+                bail!(
+                    "Sandbox response exceeds the maximum allowed size of {MAX_SANDBOX_RESPONSE_BYTES} bytes"
+                );
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&body)
+            .map_err(|error| anyhow::anyhow!("Sandbox response was not valid JSON: {error}"))?;
         Ok(parse_run_response(&body))
     }
 }

@@ -260,6 +260,39 @@ impl DocStore {
         })
     }
 
+    /// Apply many document run-status updates in **one** snapshot write.
+    /// Startup reconciliation can touch thousands of rows; calling
+    /// `update_status` in a loop rewrites the full docs snapshot per row and
+    /// made the service take minutes to bind its port.
+    pub fn update_status_batch(
+        &self,
+        updates: &[(String, String, f32, String)],
+    ) -> anyhow::Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        self.mutate_if_changed(|docs| {
+            let mut changed = 0usize;
+            for (id, run, progress, msg) in updates {
+                let Some(doc) = docs.get_mut(id) else {
+                    continue;
+                };
+                if doc.run == *run
+                    && doc.progress_msg == *msg
+                    && (doc.progress - *progress).abs() < f32::EPSILON
+                {
+                    continue;
+                }
+                doc.run = run.clone();
+                doc.progress = *progress;
+                doc.progress_msg = msg.clone();
+                doc.updated_at = now_ms();
+                changed += 1;
+            }
+            Ok((changed, changed > 0))
+        })
+    }
+
     pub fn update_parse_result(
         &self,
         id: &str,

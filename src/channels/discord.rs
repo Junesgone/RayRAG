@@ -22,13 +22,16 @@ use serde_json::{Value, json};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const DEFAULT_BASE_URL: &str = "https://discord.com/api/v10";
 
 pub struct DiscordChannel {
     account_id: String,
     token: String,
+    /// Discord application public key (Ed25519, 32 bytes) used to verify
+    /// interaction callbacks.
+    public_key: Option<[u8; 32]>,
     base_url: String,
     attempts: u32,
     client: reqwest::Client,
@@ -151,10 +154,29 @@ impl DiscordChannel {
             .ok_or_else(|| anyhow::anyhow!("discord account '{account_id}' is missing token"))?;
         let base_url = credential_str(cfg, &["base_url", "api_base_url"])
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let public_key = match credential_str(
+            cfg,
+            &["public_key", "publicKey", "application_public_key"],
+        ) {
+            None => None,
+            Some(value) => {
+                let decoded = hex::decode(value.trim()).map_err(|_| {
+                    anyhow::anyhow!(
+                        "discord account '{account_id}' public_key must be a 64-character hex Ed25519 key"
+                    )
+                })?;
+                Some(<[u8; 32]>::try_from(decoded).map_err(|_| {
+                    anyhow::anyhow!(
+                        "discord account '{account_id}' public_key must be a 64-character hex Ed25519 key"
+                    )
+                })?)
+            }
+        };
         let timeout = timeout_secs(cfg, 30);
         Ok(Self {
             account_id: account_id.to_string(),
             token,
+            public_key,
             base_url,
             attempts: retry_attempts(cfg),
             client: http_client(timeout),
@@ -268,12 +290,39 @@ impl Channel for DiscordChannel {
     }
 
     async fn handle_inbound(&self, request: &InboundHttp) -> anyhow::Result<InboundReply> {
-        // Discord interactions are signed with Ed25519; without a verified
-        // public key we must not dispatch unsigned webhook JSON.
-        let _ = request;
-        Err(super::common::inbound_error(
-            axum::http::StatusCode::FORBIDDEN,
-            "discord inbound webhooks are disabled: use the gateway bot connection",
-        ))
+        let Some(public_key) = self.public_key.as_ref() else {
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::FORBIDDEN,
+                "discord inbound webhooks are disabled: configure the application public_key (Ed25519, 64 hex characters) from the Discord Developer Portal",
+            ));
+        };
+        let signature = request.header("x-signature-ed25519").unwrap_or_default();
+        let timestamp = request.header("x-signature-timestamp").unwrap_or_default();
+        if signature.is_empty() || timestamp.is_empty() {
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "discord signature verification failed: missing X-Signature-Ed25519/X-Signature-Timestamp",
+            ));
+        }
+        let mut message = Vec::with_capacity(timestamp.len() + request.body.len());
+        message.extend_from_slice(timestamp.as_bytes());
+        message.extend_from_slice(&request.body);
+        if !super::common::verify_ed25519(public_key, &message, &signature) {
+            warn!("[discord:{}] rejected inbound with invalid Ed25519 signature", self.account_id);
+            return Err(super::common::inbound_error(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "discord signature verification failed",
+            ));
+        }
+        let payload = request.body_json()?;
+        // Interaction PING must be answered with the same type.
+        if payload.get("type").and_then(Value::as_u64) == Some(1) {
+            return Ok(InboundReply::Json(json!({ "type": 1 })));
+        }
+        let reply = self.handle_raw(&payload).await?;
+        Ok(match reply {
+            Some(reply) => InboundReply::Json(reply),
+            None => InboundReply::Json(json!({ "code": 0, "message": "ok" })),
+        })
     }
 }

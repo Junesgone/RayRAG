@@ -87,9 +87,59 @@ fn local_sandbox_allowed(raw: Option<&str>) -> bool {
     })
 }
 
-fn local_sandbox_allowed_from_env() -> bool {
+pub(crate) fn local_sandbox_allowed_from_env() -> bool {
     let raw = std::env::var("RAYRAG_SANDBOX_ALLOW_LOCAL").ok();
     local_sandbox_allowed(raw.as_deref())
+}
+
+/// Run a sandbox child in its own process group and enforce the timeout,
+/// output cap and process-group kill consistently for local code execution and
+/// the admin connection probe. On timeout the whole group is signalled so
+/// grandchildren spawned by user code cannot keep running.
+pub(crate) async fn run_local_process(
+    mut command: Command,
+    timeout_seconds: u64,
+    max_output_bytes: usize,
+) -> Result<std::process::Output> {
+    if timeout_seconds == 0 {
+        bail!("Execution timeout must be greater than 0 seconds");
+    }
+    command.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("Spawn failed: {error}"))?;
+    let pid = child.id();
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    match tokio::time::timeout(Duration::from_secs(timeout_seconds), &mut wait).await {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            validate_output_size(&stdout, &stderr, max_output_bytes)?;
+            Ok(output)
+        }
+        Ok(Err(error)) => Err(anyhow::anyhow!("Execution failed: {error}")),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                // SAFETY: kill(2) with a negative pid signals the process group
+                // created by process_group(0) above; the pid belongs to our child.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+            // Reap the child (and any still-closing pipes) before returning.
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+            bail!("Execution timed out after {timeout_seconds} seconds")
+        }
+    }
 }
 
 impl LocalSandbox {
@@ -174,28 +224,13 @@ impl LocalSandbox {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()))
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // 进程组：超时 kill 整个组（对齐 killpg）
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            wrapped.process_group(0);
-        }
-
-        let started = wrapped
-            .spawn()
-            .map_err(|error| anyhow::anyhow!("Spawn failed: {error}"))?;
-        let timeout = Duration::from_secs(self.limits.timeout_seconds);
-        let output = tokio::time::timeout(timeout, started.wait_with_output())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Execution timed out after {} seconds",
-                    self.limits.timeout_seconds
-                )
-            })?
-            .map_err(|error| anyhow::anyhow!("Execution failed: {error}"))?;
+            .stderr(std::process::Stdio::piped());
+        let output = run_local_process(
+            wrapped,
+            self.limits.timeout_seconds,
+            self.limits.max_output_bytes,
+        )
+        .await?;
 
         let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();

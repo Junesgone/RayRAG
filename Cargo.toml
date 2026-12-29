@@ -1,6 +1,6 @@
 [package]
 name = "rayrag"
-version = "0.130.144"
+version = "0.130.145"
 edition = "2024"
 rust-version = "1.101"
 description = "RayRAG: RAGFlow parsing pipeline rewritten in Rust, powered by zvec"
@@ -118,6 +118,8 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart", "cookie
 h2 = "0.4"
 futures-util = "0.3"
 tokio-stream = "0.1"
+libc = "0.2"
+ring = "0.17"
 encoding_rs = "0.8" # GBK decoding for Tencent Finance quotes
 
 # Image processing (optional, for OCR)

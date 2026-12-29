@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-- 版本：**v0.130.144**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.117.3**（完整 ML 流水线 `docling-ml` 为可选特性）。
+- 版本：**v0.130.145**（见 `Cargo.toml` 与 `CHANGELOG.md`）；默认 Rust 工具链 **1.101.0**；嵌入式 Docling **2.117.3**（完整 ML 流水线 `docling-ml` 为可选特性）。
 - 运行形态：纯 Linux（直接运行二进制）、Docker Compose 与 fnOS FPK 均为一等支持；向量后端 zvec **0.9.0**，元数据镜像到 **PostgreSQL 18.7**（本地 JSON 为运行真源），不使用 MySQL。
 - 许可：Apache License 2.0，见 `LICENSE`；对标来源与第三方资产说明见 `NOTICE`。
 
@@ -235,16 +235,16 @@ RAYRAG_PASSWORD_PRIVATE_KEY_FILE=/run/secrets/rayrag-password-private.pem
 用户设置侧边栏的 **Chat channels（聊天渠道）** 页面（`/user-setting/chat-channel`）保存机器人凭据并随服务启动适配器。记录持久化到 `chat_channels.json`（位于静态目录上一级，随数据卷保存），按用户/租户隔离；接口为 `GET/POST /api/v1/chat-channels`、`GET/PATCH/DELETE /api/v1/chat-channels/{id}`、`GET /api/v1/chat-channels/{id}/runtime`（仅 WhatsApp）。
 
 - **内置运行适配器（9 个）**：`webhook`、`feishu`、`dingtalk`、`discord`、`line`、`qqbot`、`telegram`、`wecom`、`whatsapp`。页面卡片对齐 RAGFlow 共 23 种平台；当前未内置 builder 的平台可以保存配置，但启动时会记录 `no builder registered for channel ...` 并跳过，其余渠道不受影响。
-- **配置**：`RAYRAG_CHANNELS_CONFIG`（完整 JSON，优先级高于单项变量，形如 `{"channels":{"feishu":{"enabled":true,"app_id":"...","app_secret":"..."}}}`；非法 JSON 记录 warning 并回退单项变量）或各平台单项环境变量；页面保存的记录在启动时按 `account_id = 记录 id`、凭据取 `config.credential` 启动。同一平台所需凭据/地址齐全才启用；Webhook 还需 `callback_url`。页面修改后需重启服务生效（WhatsApp 运行时快照除外）。渠道启动/停止失败按渠道隔离记录日志，不会中断 API 服务。
+- **配置**：`RAYRAG_CHANNELS_CONFIG`（完整 JSON，优先级高于单项变量，形如 `{"channels":{"feishu":{"enabled":true,"app_id":"...","app_secret":"..."}}}`；非法 JSON 记录 warning 并回退单项变量）或各平台单项环境变量；页面保存的记录在启动时按 `account_id = 记录 id`、凭据取 `config.credential` 启动。同一平台所需凭据/地址齐全才启用；Webhook 还需 `callback_url`。页面保存的 `chat_channel` 记录由后台每 10 秒按平台+凭据指纹协调：修改凭据自动重启对应账号，删除记录自动停止；环境变量配置修改仍需重启服务生效（WhatsApp 运行时快照除外）。渠道启动/停止失败按渠道隔离记录日志，不会中断 API 服务。
 - **环境变量**：`RAYRAG_CHANNELS_CONFIG`；`RAYRAG_WEBHOOK_CALLBACK_URL` / `RAYRAG_WEBHOOK_TOKEN`；`RAYRAG_FEISHU_APP_ID` / `RAYRAG_FEISHU_APP_SECRET` / `RAYRAG_FEISHU_DOMAIN`；`RAYRAG_TELEGRAM_BOT_TOKEN` / `RAYRAG_TELEGRAM_BASE_URL`；`RAYRAG_DISCORD_BOT_TOKEN` / `RAYRAG_DISCORD_BASE_URL`；`RAYRAG_DINGTALK_CLIENT_ID` / `RAYRAG_DINGTALK_CLIENT_SECRET` / `RAYRAG_DINGTALK_SESSION_WEBHOOK` / `RAYRAG_DINGTALK_SIGN_SECRET`；`RAYRAG_LINE_CHANNEL_SECRET` / `RAYRAG_LINE_CHANNEL_ACCESS_TOKEN`；`RAYRAG_QQBOT_APP_ID` / `RAYRAG_QQBOT_CLIENT_SECRET` / `RAYRAG_QQBOT_BASE_URL`；`RAYRAG_WECOM_CORP_ID` / `RAYRAG_WECOM_AGENT_ID` / `RAYRAG_WECOM_SECRET` / `RAYRAG_WECOM_TOKEN` / `RAYRAG_WECOM_AES_KEY` / `RAYRAG_WECOM_BOT_ID`；`RAYRAG_WHATSAPP_GATEWAY_BASE_URL`（旧别名 `RAYRAG_WHATSAPP_GATEWAY_URL`）/ `RAYRAG_WHATSAPP_GATEWAY_TOKEN`。默认端点：Telegram `https://api.telegram.org`、Discord `https://discord.com/api/v10`、QQ Bot `https://api.sgroup.qq.com`、WhatsApp 网关 `http://127.0.0.1:3005`。
 - **入站回调**（平台回调不需要 RayRAG API token；未运行对应账号时返回 404）：
   - `POST /api/v1/channels/{platform}/{account_id}/inbound`、`.../callback`（企业微信另支持 `GET` 做 URL 验证）、`.../webhook`、`.../events`、`.../event`（平台通用单数事件路径）；
   - `POST /api/v1/channels/webhook/{account_id}/inbound`（通用 Webhook JSON）；
   - `POST /api/v1/channels/feishu/{account_id}/event`（飞书 URL challenge 与 v2.0 消息事件，无需 API token）。
-  - 适配器按平台协议处理可用的校验/解密（LINE 签名、企业微信 AES 与 `msg_signature`、飞书 URL challenge 等），把原始载荷归一化为 `IncomingMessage`；出站通过 `send_text` / `send_markdown` 合同。
+  - 适配器按平台协议校验入站：LINE 签名、企业微信 AES 与 `msg_signature`、Telegram `X-Telegram-Bot-Api-Secret-Token`、钉钉 timestamp+sign、WhatsApp `X-Hub-Signature-256`、飞书 Verification Token 或 Encrypt Key 签名+AES-256-CBC 解密、Discord/QQBot Ed25519；未配置校验凭据的入站请求按 fail-closed 拒绝（错误信息说明需配置的字段）。原始载荷归一化为 `IncomingMessage`；出站通过 `send_text` / `send_markdown` 合同。
 - **WhatsApp 外部网关**：本仓库不内置 `gateway-node`；`WHATSAPP_GATEWAY_COMMAND`（支持引号与转义的空格分隔命令行；命令为空时只记录一次 warning）、`WHATSAPP_GATEWAY_WORKDIR`（默认 `src/channels/whatsapp-gateway`）、`WHATSAPP_GATEWAY_ENABLED`（默认 `true`）控制外部进程；有 WhatsApp 账号运行/停止时自动拉起/停止。`GET /api/v1/chat-channels/{id}/runtime` 返回网关状态/二维码快照，未启动时为 `waiting`。
 - **消息路由与自动回复**：服务启动时注册生产消息处理器；入站消息按渠道记录/环境配置查找目标 Agent——`config.agent_id`（也接受 `agentId`/`agent`；非 WeCom 平台也接受 `config.credential.agent_id`；WeCom 的 `agent_id` 是公司应用 Agent ID，不作为目标），记录的 `chat_id` 若指向已存在 Agent 也作为候选；环境配置可用 `channels.<platform>.accounts.<id>.agent_id` 或平台级 `agent_id`。未配置目标且无候选时：若 `LLM_*` 或租户默认对话模型已配置，回退内置 `default` Agent，否则回复 `This bot is not connected to an agent target yet.`。找到目标后以非流式调用 Agent 完成接口，按 `(account_id, chat_id, sender_id)` 复用会话；成功把 `answer` 发回渠道（空答复返回明确提示），失败记录日志并回复 `Sorry, this bot could not process your message right now.`；目标不存在或无权限时记录 warning 并尝试后续候选/回退。页面用于管理凭据，Agent 绑定可通过环境配置或 `PATCH /api/v1/chat-channels/{id}` 的 `config.agent_id` / `chat_id` 设置。
-- **传输边界**：Discord/QQ Bot 的 gateway WebSocket 与微信智能机器人 WebSocket 传输未内置，事件需由外部转发到上述入站回调路径（或由适配器返回明确错误）；当前支持的是各平台 webhook/callback 模式与 WhatsApp 外部网关模式。
+- **传输边界**：Discord/QQ Bot 的 gateway WebSocket 与微信智能机器人 WebSocket 传输未内置，事件需由外部转发到上述入站回调路径（或由适配器返回明确错误）；当前支持的是各平台 webhook/callback 模式与 WhatsApp 外部网关模式。2026-12-30 起 Discord 入站支持 `public_key`（Ed25519，Developer Portal 应用公钥，支持 PING `{"type":1}`）与 QQBot 入站 Ed25519（公钥由 `client_secret` 按官方规则派生）；飞书支持 Encrypt Key 加密事件。
 
 ## UI 与 OpenAI 兼容层
 
